@@ -38,7 +38,7 @@ def build(directory, env):
                    cwd=directory, env=env, check=True)
 
 
-def stage(directory, env, app, args, key):
+def stage(directory, env, app, args, key, *, timeout_ms=None):
     root = directory / 'iso'
     for name in ('bin', 'dev', 'run', 'sys', 'proc'):
         (root / name).mkdir(parents=True)
@@ -60,7 +60,10 @@ def stage(directory, env, app, args, key):
         (root / dest).chmod(0o755)
     (root / 'key').write_bytes(key)
     (root / 'args').write_text(json.dumps(args))
-    (root / 'profile').write_text(json.dumps(PROFILE))
+    profile = dict(PROFILE)
+    if timeout_ms is not None:
+        profile['timeout_ms'] = timeout_ms
+    (root / 'profile').write_text(json.dumps(profile))
     subprocess.run(['tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.'],
                    env=env, cwd=directory, check=True)
 
