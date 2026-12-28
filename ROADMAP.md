@@ -140,5 +140,6 @@ M3 を優先し、OCI 対応は障害注入や再生の前提にしない。各�
 ## M16 — 実行間の差分と回帰判定
 
 - [x] `tera scenario compare BEFORE AFTER` で2組のレポートをオフラインで比較する。期待値の合否が変わった試行、出力やファイルだけが変わった試行、設定変更、追加・削除を区別する。
+- [x] `--regressions-only` で既知の失敗や改善を新しい回帰と分け、条件の違うレポートでは判定を拒否する。
 
 [判定と終了値](docs/scenarios.md) · `cargo test --locked` と `python3 -B tests/vm.py scenario` · 時間差の無視、同じパスの内容変更、回帰・改善、ID不正、成果物破損時の拒否を検証する。

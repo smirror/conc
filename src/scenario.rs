@@ -20,7 +20,7 @@ use std::{
 
 mod checks;
 
-const USAGE: &str = "tera scenario test BASE SPEC NEW_REPORT | diff REPORT ID ID | compare BEFORE AFTER | replay BASE REPORT ID NEW_REPORT";
+const USAGE: &str = "tera scenario test BASE SPEC NEW_REPORT | diff REPORT ID ID | compare [--regressions-only] BEFORE AFTER | replay BASE REPORT ID NEW_REPORT";
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned())
 }

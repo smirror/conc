@@ -130,11 +130,20 @@ fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
     )
 }
 
-pub(super) fn run(before: &Path, after: &Path) -> io::Result<u8> {
+pub(super) fn cli(args: &[String]) -> io::Result<u8> {
+    let (before, after, regressions_only) = match args {
+        [a, b] if !a.starts_with("--") => (a, b, false),
+        [flag, a, b] if flag == "--regressions-only" => (a, b, true),
+        _ => {
+            return Err(invalid(
+                "tera scenario compare [--regressions-only] BEFORE AFTER",
+            ))
+        }
+    };
     let read =
         |root: &Path| read_report(root).map_err(|e| invalid(&format!("{}: {e}", root.display())));
-    let left = read(before)?;
-    let right = read(after)?;
+    let left = read(Path::new(before))?;
+    let right = read(Path::new(after))?;
     let mut differences = Vec::new();
     for (id, old) in &left {
         match right.get(id) {
@@ -145,10 +154,33 @@ pub(super) fn run(before: &Path, after: &Path) -> io::Result<u8> {
     for id in right.keys().filter(|id| !left.contains_key(*id)) {
         differences.push(json!({"id":id,"kind":"added"}));
     }
+    // Do not let an omitted or redefined case hide a regression in CI.
+    // Plain comparison still reports these as ordinary differences.
+    if regressions_only
+        && differences.iter().any(|d| {
+            matches!(
+                d["kind"].as_str(),
+                Some("case_changed" | "added" | "removed")
+            )
+        })
+    {
+        return Err(invalid("different trial sets or case definitions; compare without --regressions-only for details"));
+    }
     let equal = differences.is_empty();
+    let regressions = differences
+        .iter()
+        .filter(|d| d["kind"] == "regression")
+        .count();
     println!(
         "{}",
-        json!({"equal":equal,"before_count":left.len(),"after_count":right.len(),"differences":differences})
+        json!({
+            "equal": equal, "before_count": left.len(), "after_count": right.len(),
+            "regressions": regressions, "differences": differences
+        })
     );
-    Ok(u8::from(!equal))
+    Ok(u8::from(if regressions_only {
+        regressions != 0
+    } else {
+        !equal
+    }))
 }

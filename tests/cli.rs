@@ -100,6 +100,16 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
     let diff: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
     assert_eq!(diff["differences"][0]["fields"], json!(["stdout_sha256"]));
     assert!(!diff.to_string().contains("private text"));
+    let gate = tera(&[
+        "scenario",
+        "compare",
+        "--regressions-only",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+    ]);
+    assert!(gate.status.success());
+    assert_eq!(gate.stdout, changed.stdout);
+    assert_eq!(diff["regressions"], 0);
     for ids in [["0001", "0001"], ["0001", "../x"], ["0001", "0003"]] {
         let trials = ids.map(|id| json!({"id":id,"matched":true}));
         fs::write(

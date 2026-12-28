@@ -32,7 +32,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera trials BASE REPORT_DIR
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
-       tera scenario compare BEFORE AFTER
+       tera scenario compare [--regressions-only] BEFORE AFTER
        tera scenario replay BASE REPORT ID NEW_REPORT
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
        tera stream record ROOTFS TRACE -- /bin/count INPUT ...
@@ -75,9 +75,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 .map(|s| s.into_string().map_err(|_| usage()))
                 .collect::<io::Result<Vec<_>>>()?;
             return match (verb, args.as_slice()) {
-                ("scenario", [op, before, after]) if op == "compare" => {
-                    compare::run(before.as_ref(), after.as_ref())
-                }
+                ("scenario", [op, rest @ ..]) if op == "compare" => compare::cli(rest),
                 #[cfg(target_os = "linux")]
                 ("scenario", _) => scenario::cli(&args),
                 #[cfg(target_os = "linux")]
