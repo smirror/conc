@@ -109,14 +109,25 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         init.created(pid as libc::pid_t)?;
         return Ok(0);
     }
+    let started = Instant::now();
+    let deadline = request
+        .config
+        .timeout_ms
+        .map(|ms| started + Duration::from_millis(ms.into()));
     // Keep short-lived trial workloads at the exec boundary while reading the
     // actual child state. EOF on either end aborts the launch, never bypasses it.
     if let Some((mut parent, child)) = audit {
         drop(child);
         let result = (|| {
             parent.set_read_timeout(Some(Duration::from_secs(5)))?;
-            parent.read_exact(&mut [0])?;
-            verify::audit(&request, pid as u32, request.audit.as_ref().unwrap())?;
+            let receipt: Option<access::Receipt> = serde_json::from_reader(&parent)?;
+            verify::audit(
+                &request,
+                pid as u32,
+                request.audit.as_ref().unwrap(),
+                receipt.as_ref(),
+                deadline.map(|at| at.duration_since(started)),
+            )?;
             parent.write_all(b"+")
         })();
         if let Err(err) = result {
@@ -129,12 +140,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
             return Err(err);
         }
     }
-    supervise(
-        pid as libc::pid_t,
-        &pidfd,
-        &signals,
-        request.config.timeout_ms,
-    )
+    supervise(pid as libc::pid_t, &pidfd, &signals, deadline)
 }
 
 fn start(
@@ -173,9 +179,12 @@ fn start(
     if let Some(service) = &request.config.service {
         service::start(service)?;
     }
-    if let Some(profile) = &request.config.access {
-        access::restrict(profile, request.config.service.as_ref())?;
-    }
+    let receipt = request
+        .config
+        .access
+        .as_ref()
+        .map(|profile| access::restrict(profile, request.config.service.as_ref()))
+        .transpose()?;
     // SAFETY: sigemptyset initializes the mask before it is installed.
     unsafe {
         let mut empty = std::mem::zeroed();
@@ -205,7 +214,11 @@ fn start(
     envp.extend(vars.iter().map(|v| v.as_ptr()));
     envp.push(ptr::null());
     if let Some(mut child) = audit {
-        child.write_all(b"+")?;
+        if let Some(receipt) = &receipt {
+            receipt.probe()?;
+        }
+        serde_json::to_writer(&child, &receipt)?;
+        child.shutdown(std::net::Shutdown::Write)?;
         child.read_exact(&mut [0])?;
     }
     if let Some(init) = init {
@@ -253,9 +266,8 @@ fn supervise(
     pid: libc::pid_t,
     pidfd: &OwnedFd,
     signals: &libc::sigset_t,
-    timeout: Option<u32>,
+    mut deadline: Option<Instant>,
 ) -> io::Result<u8> {
-    let mut deadline = timeout.map(|ms| Instant::now() + Duration::from_millis(ms.into()));
     let mut timed_out = false;
     loop {
         let mut status = 0;

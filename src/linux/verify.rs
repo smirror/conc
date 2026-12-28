@@ -89,7 +89,14 @@ fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)
     Ok((best.map_or_else(|| "max".into(), |n| n.to_string()), source))
 }
 
-fn observe(request: &Run, pid: u32) -> Vec<Observation> {
+mod constraints;
+
+fn observe(
+    request: &Run,
+    pid: u32,
+    receipt: Option<&super::access::Receipt>,
+    timeout: Option<std::time::Duration>,
+) -> Vec<Observation> {
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let mut rows = Vec::new();
     let mut namespaces = vec!["pid", "uts", "mnt", "ipc"];
@@ -124,11 +131,25 @@ fn observe(request: &Run, pid: u32) -> Vec<Observation> {
         Ok((has_proc.to_string(), file))
     })();
     rows.push(Observation::new("procfs", "true", result));
+    if let Some(parent) = &request.config.limits.parent {
+        let result = cgroup(&proc).and_then(|path| {
+            let actual = path
+                .parent()
+                .ok_or_else(|| io::Error::other("no cgroup parent"))?;
+            Ok((actual.display().to_string(), proc.join("cgroup")))
+        });
+        rows.push(Observation::new(
+            "cgroup.parent",
+            &parent.display().to_string(),
+            result,
+        ));
+    }
     for (key, n) in request.config.limits.controls() {
         let result =
             cgroup(&proc).and_then(|path| ceiling(&path, Path::new("/sys/fs/cgroup"), key));
         rows.push(Observation::new(key, &n.to_string(), result));
     }
+    constraints::append(&mut rows, &request.config, &proc, receipt, timeout);
     if request.config.access.is_some() {
         for (key, value) in [
             ("NoNewPrivs", "1"),
@@ -150,8 +171,14 @@ fn observe(request: &Run, pid: u32) -> Vec<Observation> {
     rows
 }
 
-pub(super) fn audit(request: &Run, pid: u32, path: &Path) -> io::Result<()> {
-    let rows = observe(request, pid);
+pub(super) fn audit(
+    request: &Run,
+    pid: u32,
+    path: &Path,
+    receipt: Option<&super::access::Receipt>,
+    timeout: Option<std::time::Duration>,
+) -> io::Result<()> {
+    let rows = observe(request, pid, receipt, timeout);
     let verified = rows.iter().all(|r| r.status == "match");
     let report = serde_json::json!({"verified":verified,"host_pid":pid,"checks":rows});
     serde_json::to_writer(fs::File::create_new(path)?, &report)?;
@@ -164,7 +191,7 @@ pub(super) fn audit(request: &Run, pid: u32, path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn verify(request: &Run, pid: u32, json: bool) -> io::Result<u8> {
-    let rows = observe(request, pid);
+    let rows = observe(request, pid, None, None);
     let ok = rows.iter().all(|r| r.status == "match");
     if json {
         println!("{}", serde_json::to_string(&rows)?);

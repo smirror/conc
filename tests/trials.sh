@@ -50,9 +50,11 @@ for name in success failure timeout; do
     report=$out/$name.json
     grep -Fq '"verified":true' "$report"
     grep -Fq '"service":null' "$report"
-    for key in cpu.max memory.max pids.max net NoNewPrivs Seccomp CapBnd; do
+    for key in cpu.max memory.max pids.max net NoNewPrivs Seccomp CapBnd access.read access.write access.execute access.tcp timeout_ms; do
         grep -Fq "\"property\":\"$key\"" "$report"
     done
+    grep -Fq '"observed":"denied","property":"access.tcp"' "$report"
+    grep -Fq 'Landlock grants + restricted child probes' "$report"
     pids=$(grep -o '"host_pid":[0-9]*' "$report" | cut -d: -f2)
     [ -n "$pids" ]
     for pid in $pids; do [ ! -d "/proc/$pid" ]; done

@@ -45,6 +45,10 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 `plan` は JSON、`explain` は理由付きのテキストを出す。どちらもコンテナや cgroup を作成しない。`verify` は検証元との Namespace の違い、ルートの同一性、`/proc`、要求した上限を観測する。`--json` を外すとテキスト表示。全項目一致は終了 0、差異 (`different`) や確認不能 (`unknown`) があれば 1。CPU は 100 ms 当たりの µs に換算し、見えている祖先を含めた最小の上限を示す。空き容量や性能の保証ではない。
 
+`verify` は `/proc/PID/root/scratch` に対する `statvfs` とマウント情報から tmpfs 容量を調べ、`/proc/PID/net/tcp` から TCP 待ち受け先を確認する。待ち受けと接続許可は別の条件。既存プロセスの Landlock 許可先や監督側の期限は `/proc` から復元できないため `unknown` とする。
+
+これらも確認するには `conc run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app` を使う。`execve` 前にカーネルが受理した許可内容と制約適用後の子によるディレクトリ・TCP 検査を親へ渡し、観測結果と監督側の期限を照合する。記録先は `rootfs` 外の新規ファイルに限る。書き込み許可の検査には無名一時ファイル (`O_TMPFILE`) が必要。応答遅延・切断・DNS のように別途クライアント試験が必要な条件を含め、差異や確認不能がある場合、`--audit` はアプリを起動しない。
+
 ## 実行環境に障害を起こす
 
 `--config FILE` で次の設定を組み合わせられる。すべて任意。`python3 tests/vm.py faults` で正常系と障害系を比較する。
@@ -121,7 +125,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings
 cargo test --locked
-python3 tests/vm.py busybox preflight limits faults access branches replay trials oci containerd
+python3 tests/vm.py busybox preflight limits constraints faults access branches replay trials oci containerd
 ```
 
 ## 参考資料

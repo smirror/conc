@@ -39,7 +39,8 @@ verify "$child"
 grep -F "memory.max: different requested=536870912 observed=268435456 source=$parent/memory.max" "$root/report"
 grep 'cpu.max: match' "$root/report"
 grep 'pids.max: match' "$root/report"
-[ "$(grep -c ': match' "$root/report")" = 8 ]
+grep -F "cgroup.parent: match requested=$parent observed=$parent" "$root/report"
+[ "$(grep -c ': match' "$root/report")" = 9 ]
 verify "$child" --json
 grep -q '"observed":"268435456".*"status":"different"' "$root/report"
 echo max > "$parent/memory.max"

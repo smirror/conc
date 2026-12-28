@@ -90,7 +90,53 @@ fn allow_dir(rules: &OwnedFd, path: &Path, rights: u64) -> io::Result<()> {
     }
 }
 
-pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result<()> {
+// Generated in the trusted child, from the rules that the kernel accepted.
+// This is sent before exec only; it is not an assertion by the workload.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Receipt {
+    pub read: Vec<std::path::PathBuf>,
+    pub write: Vec<std::path::PathBuf>,
+    pub execute: Vec<std::path::PathBuf>,
+    pub tcp: Option<u16>,
+}
+
+impl Receipt {
+    pub fn probe(&self) -> io::Result<()> {
+        // Check access after restrict_self, not just the original rule arguments.
+        // O_TMPFILE exercises the writable grant without changing the visible tree.
+        for dir in self.read.iter().chain(&self.write).chain(&self.execute) {
+            fs::read_dir(dir)?;
+        }
+        for dir in &self.write {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_TMPFILE)
+                .open(dir)?;
+            std::io::Write::write_all(&mut file, b"probe")?;
+        }
+        if !matches!(fs::read_dir("/"),Err(e) if e.kind()==io::ErrorKind::PermissionDenied) {
+            return Err(io::Error::other("ungranted root is readable"));
+        }
+        let denied = if let Some(port) = self.tcp {
+            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+            if port == 1 {
+                2
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        if !matches!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,denied)),Err(e) if e.kind()==io::ErrorKind::PermissionDenied)
+        {
+            return Err(io::Error::other("ungranted TCP port was not denied"));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result<Receipt> {
+    let mut installed = Receipt::default();
     let attr = Ruleset {
         fs: HANDLED_FS,
         net: 3,
@@ -114,6 +160,14 @@ pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result
     ] {
         for path in paths {
             allow_dir(&rules, path, rights)?;
+            let grants = if rights & EXECUTE != 0 {
+                &mut installed.execute
+            } else if rights & WRITE != 0 {
+                &mut installed.write
+            } else {
+                &mut installed.read
+            };
+            grants.push(path.clone());
         }
     }
     if let Some(service) = service {
@@ -128,6 +182,7 @@ pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result
                 "Landlock TCP grant",
             )?;
         }
+        installed.tcp = Some(rule.port as u16);
     }
     // SAFETY: only the single-threaded workload child is affected. Before exec,
     // empty the capability bounding set, disable root's implicit privileges and
@@ -156,7 +211,8 @@ pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result
             "apply Landlock",
         )?;
     }
-    filter_sockets(service.is_some())
+    filter_sockets(service.is_some())?;
+    Ok(installed)
 }
 
 // Landlock limits TCP ports, not other socket types. In a private network

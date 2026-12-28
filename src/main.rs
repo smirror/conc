@@ -13,6 +13,7 @@ mod replay;
 mod trials;
 
 const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       conc run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
        conc plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        conc verify ROOTFS --pid HOST_PID [--config FILE] [--json]
        conc record ROOTFS TRACE --time SECONDS --random BYTE [--enospc N]
@@ -82,6 +83,18 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         match args.next().as_deref().and_then(|v| v.to_str()) {
             Some("--config") => {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
+            }
+            #[cfg(target_os = "linux")]
+            Some("--audit") if verb == "run" => {
+                let file = PathBuf::from(args.next().ok_or_else(usage)?);
+                let name = file.file_name().ok_or_else(usage)?;
+                let path = std::path::absolute(&file)?;
+                let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
+                request.rootfs = request.rootfs.canonicalize()?;
+                if parent.starts_with(&request.rootfs) {
+                    return Err(io::Error::other("audit must be outside rootfs"));
+                }
+                request.audit = Some(parent.join(name));
             }
             Some("--pid") if verb == "verify" => {
                 pid = Some(
