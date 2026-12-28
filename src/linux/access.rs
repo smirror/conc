@@ -102,6 +102,51 @@ pub(super) struct Receipt {
     pub probe_error: Option<String>,
 }
 
+fn effective_access(path: &Path, mode: libc::c_int, operation: &str) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: terminated path. AT_EACCESS uses the restricted child's effective IDs.
+    unsafe {
+        check(
+            libc::syscall(
+                libc::SYS_faccessat2,
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                mode,
+                libc::AT_EACCESS,
+            ),
+            operation,
+        )
+    }
+}
+
+// Listing names (r) does not imply the right to look them up (x). Check
+// the entire declared input tree without following links or consuming data.
+fn probe_input(root: &Path) -> io::Result<()> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        effective_access(&dir, libc::R_OK | libc::X_OK, "input directory read/search")?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(entry.path())
+                    .map_err(|e| io::Error::new(e.kind(), format!("input file open: {e}")))?;
+            } else {
+                return Err(io::Error::other(
+                    "cannot verify links or special files in a read grant",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Receipt {
     pub fn probe(&mut self, executable: &Path) -> io::Result<()> {
         use std::io::{Read, Write};
@@ -111,27 +156,26 @@ impl Receipt {
         {
             return Err(io::Error::other("command not covered by an execute grant"));
         }
-        use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::CString::new(program.as_os_str().as_bytes())?;
-        // SAFETY: NUL-terminated path. AT_EACCESS uses the effective IDs, not a privileged parent.
-        unsafe {
-            check(
-                libc::syscall(
-                    libc::SYS_faccessat2,
-                    libc::AT_FDCWD,
-                    name.as_ptr(),
-                    libc::X_OK,
-                    libc::AT_EACCESS,
-                ),
-                "executable access",
-            )?;
+        effective_access(&program, libc::X_OK, "executable access")?;
+        for dir in &self.read {
+            probe_input(dir)?;
         }
-        // Check access after restrict_self, not just the original rule arguments.
-        // O_TMPFILE exercises the writable grant without changing the visible tree.
-        for dir in self.read.iter().chain(&self.write).chain(&self.execute) {
+        for dir in &self.execute {
+            effective_access(
+                dir,
+                libc::R_OK | libc::X_OK,
+                "executable directory read/search",
+            )?;
             fs::read_dir(dir)?;
         }
+        // O_TMPFILE exercises the writable grant without changing the visible tree.
         for dir in &self.write {
+            effective_access(
+                dir,
+                libc::R_OK | libc::W_OK | libc::X_OK,
+                "output directory read/write/search",
+            )?;
+            fs::read_dir(dir)?;
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .custom_flags(libc::O_TMPFILE)

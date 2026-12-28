@@ -48,6 +48,38 @@ for mode in 0700 0555 0755; do
     fi
 done
 
+# Directory enumeration, lookup and opening the actual file are separate
+# checks. Hold the grant and program fixed, change only the input's DAC.
+mkdir -p "$root/input/nested"
+printf 'fixture\n' > "$root/input/nested/file"
+echo '{"access":{"execute":["/bin"],"read":["/input"]}}' > "$work/read-config"
+for row in '0555 0555 0444 allow' '0444 0555 0444 reject' '0555 0444 0444 reject' '0555 0555 0000 reject'; do
+    set -- $row
+    chmod "$1" "$root/input"
+    chmod "$2" "$root/input/nested"
+    chmod "$3" "$root/input/nested/file"
+    audit=$work/read-$1-$2-$3
+    direct=0; audited=0
+    "$conc" run "$root" --config "$work/read-config" -- /bin/busybox cat /input/nested/file > "$work/read" 2> "$work/denial" || direct=$?
+    "$conc" run "$root" --config "$work/read-config" --audit "$audit" -- /bin/busybox sh -ec \
+        'echo started; busybox cat /input/nested/file' > "$work/observed" 2> "$work/error" || audited=$?
+    if [ "$4" = allow ]; then
+        [ "$direct" = 0 ] && [ "$audited" = 0 ] || exit 1
+        grep -Fq '"verified":true' "$audit"
+        grep -qx fixture "$work/read"
+        printf 'started\nfixture\n' > "$work/want"
+        cmp "$work/want" "$work/observed"
+        echo "read DAC $1/$2/$3: direct read OK, verified=true, audited read OK"
+    else
+        [ "$direct" != 0 ] && [ "$audited" = 125 ] && [ ! -s "$work/observed" ] || exit 1
+        grep -Fq 'Permission denied' "$work/denial"
+        grep -Fq '"verified":false' "$audit"
+        grep -Fq '"observed":null,"property":"access.read"' "$audit"
+        grep -Eq 'input (directory read/search|file open): Permission denied' "$audit"
+        echo "read DAC $1/$2/$3: direct read denied, verified=false, exec blocked (125), no marker"
+    fi
+done
+
 for actual in false true; do
     case $actual in false) response='HTTP 200';; true) response=disconnect;; esac
     audit=$work/http-$actual

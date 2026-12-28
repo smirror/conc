@@ -47,7 +47,7 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 `verify` は `/proc/PID/root/scratch` に対する `statvfs` とマウント情報から tmpfs 容量を調べ、`/proc/PID/net/tcp` から TCP 待ち受け先を確認する。待ち受けと接続許可は別の条件。既存プロセスの Landlock 許可先や監督側の期限は `/proc` から復元できないため `unknown` とする。
 
-これらも確認するには `conc run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app` を使う。`execve` 前にカーネルが受理した許可内容と制約適用後の子によるディレクトリ・TCP 検査を親へ渡し、観測結果と監督側の期限を照合する。記録先は `rootfs` 外の新規ファイルに限る。書き込み許可の検査には無名一時ファイル (`O_TMPFILE`) が必要。`access` 付きの `--audit` は制約適用後の子から専用サービスに HTTP リクエストを送り、正常応答と切断を区別する。遅延・DNS はこの検査では保証しない。外部からの `verify` では応答を試さず、既定の正常応答を要求した場合も含め `service.behavior` を `unknown` とする。差異や確認不能がある場合、`--audit` はアプリを起動しない。
+これらも確認するには `conc run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app` を使う。`execve` 前にカーネルが受理した許可内容と制約適用後の子によるディレクトリ・TCP 検査を親へ渡し、観測結果と監督側の期限を照合する。記録先は `rootfs` 外の新規ファイルに限る。`access.read` の検査では、権限を落とした子が入力ツリー内の各ディレクトリの一覧・検索権限を確認し、通常ファイルを読み取り専用で開く。内容は記録せず、リンクや特殊ファイルは確認不能として拒否する。対象は `execve` 直前の状態に限る。書き込み許可の検査には無名一時ファイル (`O_TMPFILE`) が必要。`access` 付きの `--audit` は制約適用後の子から専用サービスに HTTP リクエストを送り、正常応答と切断を区別する。遅延・DNS はこの検査では保証しない。外部からの `verify` では応答を試さず、既定の正常応答を要求した場合も含め `service.behavior` を `unknown` とする。差異や確認不能がある場合、`--audit` はアプリを起動しない。
 
 ## 実行環境に障害を起こす
 

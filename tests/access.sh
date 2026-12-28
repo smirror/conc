@@ -30,6 +30,28 @@ run
 [ "$(cat "$root/input/file")" = source ]
 [ "$(cat "$root/out/file")" = result ]
 [ "$(stat -c %u "$root/out/file")" = 65534 ]
+mkdir "$work/reports"
+chown 65534:65534 "$work/reports"
+for mode in 0555 0444; do
+    chmod "$mode" "$root/input"
+    audit=$work/reports/read-$mode
+    direct=0; audited=0
+    su nobody -s /bin/sh -c "exec $conc run $root --config $work/config -- /bin/busybox cat /input/file" > "$work/direct" 2> "$work/direct-err" || direct=$?
+    su nobody -s /bin/sh -c "exec $conc run $root --config $work/config --audit $audit -- /bin/busybox sh -ec 'echo started; busybox cat /input/file'" > "$work/audited" 2> "$work/err" || audited=$?
+    if [ "$mode" = 0555 ]; then
+        [ "$direct" = 0 ] && [ "$audited" = 0 ] || { cat "$work/err"; exit 1; }
+        grep -q '"verified":true' "$audit"
+        grep -qx source "$work/direct"
+        grep -qx source "$work/audited"
+    else
+        [ "$direct" != 0 ] && [ "$audited" = 125 ] && [ ! -s "$work/audited" ] || exit 1
+        grep -q 'Permission denied' "$work/direct-err"
+        grep -q '"verified":false' "$audit"
+        grep -q 'input directory read/search: Permission denied' "$audit"
+    fi
+    echo "rootless read $mode: direct=$direct audited=$audited"
+done
+chmod 755 "$root/input"
 echo "{$profile,\"service\":{\"port\":8080}}" > "$work/config"
 cat > "$root/bin/test" <<'SH'
 set -eu
