@@ -75,6 +75,10 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 [記録・再生の手順](docs/replay.md) では、同じ動的リンク版 `/bin/save` に合成時刻とテスト用の乱数を渡し、指定した一時ファイルへの2回目の `write` だけを失敗させる。注入の発火、終了コード、元データ保全を別々に確認し、対象を初期状態に戻して `replay` する。`python3 tests/vm.py replay` で10回の再生と入力を変えた対照実験を行う。これは単一スレッドの保存テスト専用で、静的バイナリや任意のプログラム全体の再生ではない。
 
+## OCI・containerd との連携
+
+[対応している OCI Bundle と5操作](docs/oci.md) を使えば、シナリオを用意せずに `create`・`start`・`state`・`kill`・`delete` を実行できる。[実機テスト](docs/oci-tests.md) では containerd の `io.containerd.runc.v2` shim に `/conc` を指定する。対応は非端末・UID/GID 0・専用の4つの Namespace などに限定され、**汎用の runc 互換実装ではない**。OCI Runtime Tools は BusyBox 用の入力で13件合格、上流の既定入力では `process.capabilities` が未対応で失敗した。
+
 ## BusyBox で確認すること
 
 [統合テスト](tests/busybox.sh) は一時的な `rootfs` を作り、シェルなしでの直接実行と、`/bin/sh` を追加した後の次の挙動を確認する。

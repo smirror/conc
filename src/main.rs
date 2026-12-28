@@ -4,6 +4,8 @@ use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 mod branch;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod oci;
 mod plan;
 #[cfg(target_os = "linux")]
 mod replay;
@@ -15,7 +17,8 @@ const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command
        conc inject ROOTFS --time SECONDS --random BYTE --enospc N
        conc replay ROOTFS TRACE
        conc branch create [--copy] BASE WORKSPACE
-       conc branch diff|discard WORKSPACE";
+       conc branch diff|discard WORKSPACE
+       conc [--root STATE_DIR] create|start|state|kill|delete ...";
 const RUNTIME_ERROR: u8 = 125;
 
 #[derive(Default)]
@@ -46,6 +49,15 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),
+        #[cfg(target_os = "linux")]
+        "create" | "start" | "state" | "kill" | "delete" | "features" | "--version" | "-v"
+        | "--root" | "--log" | "--log-format" | "--rootless" => {
+            return oci::cli(std::iter::once(verb.into()).chain(args).collect())
+        }
+        #[cfg(target_os = "linux")]
+        v if v.starts_with("--root=") || v.starts_with("--log=") => {
+            return oci::cli(std::iter::once(verb.into()).chain(args).collect())
+        }
         "run" | "plan" | "explain" | "verify" => (),
         _ => return Err(usage()),
     }

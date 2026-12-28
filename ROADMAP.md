@@ -79,10 +79,10 @@ M3 を優先し、OCI 対応は障害注入や再生の前提にしない。各�
 
 ## 互換性 — OCI Runtime と containerd
 
-- [ ] OCI Bundle の `config.json` と `rootfs` を M2 の実行計画に変換する。独自のテストシナリオは任意とし、通常の OCI 実行に要求しない。
-- [ ] `create`・`start`・`state`・`kill`・`delete` と状態遷移を実装し、[OCI Runtime Tools](https://github.com/opencontainers/runtime-tools) の適合性テストで対応範囲を記録する。
-- [ ] containerd の shim 経由で `runc` の代わりに呼び出し、起動・停止・削除を確認する。
+- [x] OCI Bundle の `config.json` と `rootfs` を M2 の実行計画に変換する。独自のテストシナリオは任意とし、通常の OCI 実行に要求しない。
+- [x] `create`・`start`・`state`・`kill`・`delete` と状態遷移を実装し、[OCI Runtime Tools](https://github.com/opencontainers/runtime-tools) の適合性テストで対応範囲を記録する。
+- [x] containerd の shim 経由で `runc` の代わりに呼び出し、起動・停止・削除を確認する。
 
-**完了条件**：同じ BusyBox の処理を単体と containerd 経由で実行し、出力・終了ステータス・削除後の状態を比較できる。未対応の仕様や未実施のテストを合格と区別する。
+**検証**：[対応範囲と未対応項目](docs/oci-tests.md)。同じ BusyBox の処理を単体と containerd 経由で実行し、出力・終了ステータス・削除後の状態を比較できる。未対応の仕様や未実施のテストを合格と区別する。
 
 レジストリとの通信やイメージの取得・展開は、低レベルランタイムの必須範囲に含めない。

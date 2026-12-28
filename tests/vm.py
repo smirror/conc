@@ -23,7 +23,7 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
-def stage(root, suites):
+def stage(root, suites, upstream):
     for directory in ['bin', 'proc', 'tmp', 'run', 'var', 'sys', 'dev', 'etc', 'tests', 'root']:
         (root / directory).mkdir(parents=True)
     package = run('curl', '-fsSL', '--max-time', '30', BUSYBOX, stdout=subprocess.PIPE).stdout
@@ -54,18 +54,20 @@ def stage(root, suites):
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
     for suite, helper in [('containerd', 'oci'), ('replay', 'replay')]:
         if suite in suites:
-            run(sys.executable, TESTS / f'{helper}-assets.py', root, cwd=REPO)
+            flags = ['--upstream-defaults'] if upstream and helper == 'oci' else []
+            run(sys.executable, TESTS / f'{helper}-assets.py', root, *flags, cwd=REPO)
     (root / 'stage').write_text('SUITES="' + ' '.join(suites) + '"\n' + (TESTS / 'guest.sh').read_text())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
     parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
     parser.add_argument('suites', nargs='+', choices=sorted(p.stem for p in TESTS.glob('*.sh') if p.stem != 'guest'))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
-        stage(d / 'iso', args.suites)
+        stage(d / 'iso', args.suites, args.upstream_defaults)
         run('tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.',
             cwd=d, env=dict(os.environ, COPYFILE_DISABLE='1'))
         (d / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))

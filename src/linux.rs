@@ -29,6 +29,14 @@ fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
 
 // This CLI stays single-threaded from startup through clone3 and exec.
 pub(super) fn run(request: Run) -> io::Result<u8> {
+    launch(request, None)
+}
+
+pub(crate) fn run_oci(request: Run, init: &crate::oci::Init<'_>) -> io::Result<u8> {
+    launch(request, Some(init))
+}
+
+fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     // Validate the directory we entered, not a second lookup of the CLI path.
     env::set_current_dir(&request.rootfs).map_err(|err| {
         io::Error::new(
@@ -77,7 +85,7 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
         "clone3 (requires Linux namespace support and CAP_SYS_ADMIN)",
     )?;
     if pid == 0 {
-        let code = match start(&request, mapping) {
+        let code = match start(&request, mapping, init) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("conc: {err}");
@@ -89,6 +97,10 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
     }
     // SAFETY: CLONE_PIDFD returned a new descriptor in the parent only.
     let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if let Some(init) = init {
+        init.created(pid as libc::pid_t)?;
+        return Ok(0);
+    }
     supervise(
         pid as libc::pid_t,
         &pidfd,
@@ -97,18 +109,29 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
     )
 }
 
-fn start(request: &Run, mapping: Option<access::Mapping>) -> io::Result<u8> {
+fn start(
+    request: &Run,
+    mapping: Option<access::Mapping>,
+    init: Option<&crate::oci::Init<'_>>,
+) -> io::Result<u8> {
     if let Some(mapping) = mapping {
         mapping.install()?;
     }
     // SAFETY: these operations affect only the new process and its private fd table.
     unsafe {
+        // OCI create exits before start. The init must survive that exit and
+        // retain its readiness sockets only until exec (CLOSE_RANGE_CLOEXEC).
+        let flags = if init.is_some() {
+            libc::CLOSE_RANGE_CLOEXEC
+        } else {
+            check(
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) as _,
+                "prctl",
+            )?;
+            0
+        };
         check(
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) as _,
-            "prctl",
-        )?;
-        check(
-            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32),
+            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, flags),
             "close_range",
         )?;
     }
@@ -139,17 +162,26 @@ fn start(request: &Run, mapping: Option<access::Mapping>) -> io::Result<u8> {
         .collect::<Result<Vec<_>, _>>()?;
     let mut argv: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
     argv.push(ptr::null());
-    let vars = request
-        .env
+    let vars = init
+        .map_or(&request.env, |init| &init.env)
         .iter()
         .map(|s| CString::new(s.as_bytes()))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut envp = vec![c"PATH=/bin:/usr/bin:/sbin:/usr/sbin".as_ptr()];
+    let mut envp = Vec::new();
+    if init.is_none() {
+        envp.push(c"PATH=/bin:/usr/bin:/sbin:/usr/sbin".as_ptr());
+    }
     envp.extend(vars.iter().map(|v| v.as_ptr()));
     envp.push(ptr::null());
+    if let Some(init) = init {
+        init.before_exec()?;
+    }
     // SAFETY: both vectors are null-terminated and args/vars own their strings until exec.
     unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
     let err = io::Error::last_os_error();
+    if let Some(init) = init {
+        init.exec_failed(&err);
+    }
     eprintln!("conc: exec {}: {err}", request.command.display());
     Ok(if err.kind() == io::ErrorKind::NotFound {
         127
