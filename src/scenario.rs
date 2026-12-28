@@ -1,6 +1,6 @@
 //! Each trial gets a fresh OverlayFS view. Never run the namespace supervisor
 //! in this (possibly multithreaded) coordinator: it changes cwd and signals.
-use crate::compare::digest;
+use crate::artifact::digest;
 use crate::{
     plan::Config,
     replay::Scenario,

@@ -1,11 +1,10 @@
 //! Offline comparison of completed `scenario test` reports. Never run a command
 //! from a report, or resolve any path described by the workload itself.
+use crate::artifact::{digest, input};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io,
     path::Path,
 };
@@ -31,19 +30,6 @@ type Report = BTreeMap<String, Entry>;
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
-}
-
-fn input(path: &Path) -> io::Result<File> {
-    if !path.symlink_metadata()?.is_file() {
-        return Err(invalid("expected a regular report file"));
-    }
-    File::open(path)
-}
-
-pub(super) fn digest(path: &Path) -> io::Result<String> {
-    let mut h = Sha256::new();
-    io::copy(&mut input(path)?, &mut h)?;
-    Ok(format!("{:x}", h.finalize()))
 }
 
 fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {

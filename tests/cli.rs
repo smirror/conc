@@ -47,7 +47,9 @@ fn rejects_ambiguous_commands_before_setup() {
 #[test]
 fn compare_is_offline_and_does_not_execute_recorded_commands() {
     use serde_json::json;
-    use sha2::{Digest, Sha256};
+    // Independent SHA-256 fixtures retain the original lowercase report format.
+    const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const PRIVATE: &str = "66c279b1e928c2dd31a931998f6239872230eb459535a6ae9ccef3b5dcb8c99c";
     use std::{fs, path::PathBuf};
 
     struct Scratch(PathBuf);
@@ -69,9 +71,8 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
             after.to_str().unwrap(),
         ])
     };
-    let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
     let mut result = json!({"exit":0,"matched":true,"changes":{},"contents":{},
-                            "stdout_sha256":digest(b""),"stderr_sha256":digest(b"")});
+                            "stdout_sha256":EMPTY,"stderr_sha256":EMPTY});
     for (time, root) in [(1, &before), (999, &after)] {
         let dir = root.join("0001");
         fs::create_dir_all(&dir).unwrap();
@@ -92,7 +93,7 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
     let invalid = run();
     assert_eq!(invalid.status.code(), Some(2));
     assert!(invalid.stdout.is_empty());
-    result["stdout_sha256"] = digest(b"private text").into();
+    result["stdout_sha256"] = PRIVATE.into();
     fs::write(dir.join("result.json"), result.to_string()).unwrap();
     let changed = run();
     assert_eq!(changed.status.code(), Some(1));

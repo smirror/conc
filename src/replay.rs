@@ -1,8 +1,8 @@
 //! Opt-in, single-process musl save fixture. No general process tracing.
+use crate::artifact::digest;
 use crate::Run;
 use serde::{de::IntoDeserializer, Deserialize, Deserializer, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -226,7 +226,7 @@ fn hashes(root: &Path, files: &[&str]) -> io::Result<Hashes> {
     for &file in files {
         let path = root.join(&file[1..]);
         let hash = match fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() => Some(format!("{:x}", Sha256::digest(fs::read(path)?))),
+            Ok(m) if m.is_file() => Some(digest(&path)?),
             Ok(_) => return Err(io::Error::other(format!("expected regular file: {file}"))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
