@@ -39,6 +39,17 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
         return Err(io::Error::other("use a new report directory outside BASE"));
     }
 
+    defer_signals()?;
+    fs::DirBuilder::new().mode(0o700).create(&out)?;
+    let result = suite(&base, &out).and_then(|_| uninterrupted());
+    // Never recursively delete a possibly mounted workspace if discard failed.
+    if result.is_err() && !out.join(".work").try_exists()? {
+        fs::remove_dir_all(&out)?;
+    }
+    result.map(|_| 0)
+}
+
+pub(super) fn defer_signals() -> io::Result<()> {
     // SAFETY: the single-threaded CLI initializes the set before blocking.
     // Defer shutdown until the bounded supervisor reaps its child and we
     // discard the mount. The runtime unblocks signals before workload exec.
@@ -52,16 +63,10 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
             return Err(io::Error::last_os_error());
         }
     }
-    fs::DirBuilder::new().mode(0o700).create(&out)?;
-    let result = suite(&base, &out).and_then(|_| uninterrupted());
-    // Never recursively delete a possibly mounted workspace if discard failed.
-    if result.is_err() && !out.join(".work").try_exists()? {
-        fs::remove_dir_all(&out)?;
-    }
-    result.map(|_| 0)
+    Ok(())
 }
 
-fn uninterrupted() -> io::Result<()> {
+pub(super) fn uninterrupted() -> io::Result<()> {
     // SAFETY: sigpending initializes the set before it is read.
     unsafe {
         let mut pending = std::mem::zeroed();
@@ -79,7 +84,7 @@ fn uninterrupted() -> io::Result<()> {
 }
 
 // Capture the branch CLI's JSON without redirecting this process's stdout.
-fn branch(op: &str, args: &[&Path]) -> io::Result<Vec<u8>> {
+pub(super) fn branch(op: &str, args: &[&Path]) -> io::Result<Vec<u8>> {
     let output = Command::new("/proc/self/exe")
         .args(["branch", op])
         .args(args)

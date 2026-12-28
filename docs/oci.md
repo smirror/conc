@@ -1,8 +1,8 @@
 # OCI ライフサイクルの対応範囲
 
-`tera` の Linux バックエンドを `create` と `start` に分けて呼び出す。`runc`、`crun` などの実行ファイルには委譲しない。containerd では `io.containerd.runc.v2` は **shim の名前**であり、低レベルランタイムに `tera` を指定する。
+[Terrarium](https://github.com/smirror/terrarium) の CLI `tera` から Linux バックエンドを `create` と `start` に分けて呼び出す。`runc`、`crun` などの実行ファイルには委譲しない。containerd では `io.containerd.runc.v2` は **shim の名前**であり、低レベルランタイムに `tera` を指定する。
 
-**破棄できる Linux VM で信頼できる Bundle だけを使う。** root 権限、`clone3`、pidfd、`close_range` の `CLOSE_RANGE_CLOEXEC`（Linux 5.11 以降）、ホストの `/proc` が必要。ホストとユーザー・ネットワーク・cgroup を共有し、コンテナの root にホスト側の強い権限が残る。任意のイメージを安全に実行する環境ではない。
+**破棄できる Linux VM で信頼できる Bundle だけを使う。** root 権限、`clone3`、pidfd、`close_range` の `CLOSE_RANGE_CLOEXEC`（Linux 5.11 以降）、ホストの `/proc` が必要。ユーザー Namespace は共有し、下の最小例ではネットワーク・cgroup も共有する。Capabilities を省略するとコンテナの root にホスト側の強い権限が残る。任意のイメージを安全に実行する環境ではない。
 
 ## Bundle と操作例
 
@@ -47,8 +47,11 @@ rm init.pid
 
 ## 制約と検証
 
-- 対象は UTF-8 の設定、`ociVersion` 1.0.0～1.0.2、1.1.0、1.2.0～1.2.1、1.3.0～1.3.1。`root.path` は Bundle 相対または絶対。書き込み可能な rootfs、絶対パスの実行ファイルと既存の `cwd`、非端末、UID/GID 0、追加グループなしに限定する。`env` は指定した `名前=値` だけを渡す。`hostname`、`noNewPrivileges`、文字列の `annotations` に対応する。
-- 新規の PID・Mount・IPC・UTS Namespace を各 1 個指定する。`/proc` は常に `nosuid,nodev,noexec` でマウントする。明示する場合は `type` と `source` が `proc`、`destination` が `/proc`、オプションはこの 3 種のみ。
-- 未対応の設定を黙って捨てない。例えば、読み取り専用 rootfs、他のマウント、Namespace への参加、ネットワーク隔離、UID/GID マッピング、Capabilities、seccomp、LSM、各種リソース制限、デバイス、hooks は `create` で拒否する。TTY、rootless、`exec`、チェックポイント、イメージ取得にも未対応。作成中にランタイム自体が強制終了した場合の状態復旧は保証しない。
+- 対象は UTF-8 の設定、`ociVersion` 1.0.0～1.0.2、1.1.0、1.2.0～1.2.1、1.3.0～1.3.1。`root.path` は Bundle 相対または絶対。書き込み可能な rootfs、絶対パスの既存の `cwd`、非端末、UID/GID 0、追加グループなしに限定する。`env` は指定した `名前=値` だけを渡す。実行ファイルは絶対パス、または `/` を含まない名前。後者は `env` に一つだけ指定した `PATH` を新しいルート内で検索し、`argv[0]` は変更しない。シェルへのフォールバックはない。`hostname`、`noNewPrivileges`、文字列の `annotations` に対応する。
+- 新規の PID・Mount・IPC・UTS Namespace を各 1 個指定する。新規の Network Namespace も指定できる。`/proc` は常に `nosuid,nodev,noexec` でマウントする。追加マウントは [対応表](../src/oci/mounts.rs) の `/dev`（tmpfs と標準デバイス）、`/dev/pts`（独立した devpts）、`/dev/shm`、`/dev/mqueue`、読み取り専用 `/sys` に限定する。`/dev` と `/dev/pts` はこの順で両方を指定する。
+- `process.capabilities` を指定するときは `bounding` が必須。通常ファイルの実行時に UID 0 の権限が復活しないよう、`effective`・`permitted` と `bounding` は同じ集合に限定する。`inheritable` はその部分集合、`ambient` はさらに `inheritable` の部分集合とする。集合を空にするには `{"bounding":[]}` を指定する。[対応する14種](../src/oci/capabilities.rs) 以外や適用できない指定は拒否する。`process.rlimits` は `RLIMIT_NOFILE` 1 件に対応する。`start` の接続を受け付けるファイル記述子を確保できない上限は `create` で拒否する。
+- `linux.resources.devices` は `[{"allow":false,"access":"rwm"}]` のみ。専用 cgroup v2 にデバイス操作を拒否する BPF を設定し、待機中の init を移してから作成を確定する。継承済みの標準入出力はそのまま使える。削除時と作成失敗時に専用 cgroup を回収する。
+- `linux.seccomp` は little-endian arm64 上で `SCMP_ARCH_AARCH64`（`SCMP_ARCH_ARM` の併記可）、既定 `SCMP_ACT_ERRNO`（EPERM）、[対応するシステムコール](../src/oci/syscalls.rs) の `SCMP_ACT_ALLOW` に限定する。各規則は無条件か、引数 1 個の `SCMP_CMP_EQ` または `SCMP_CMP_MASKED_EQ`。起動手続きに必要な呼び出しを許可しない設定は拒否し、暗黙の許可を追加しない。
+- 読み取り専用 rootfs、他のマウント、既存 Namespace への参加、UID/GID マッピング、LSM、他のリソース制限、デバイスの追加、hooks は `create` で拒否する。TTY、rootless、`exec`、チェックポイント、イメージ取得にも未対応。作成中にランタイム自体が強制終了した場合の状態復旧は保証しない。
 - [単体試験](../tests/oci.sh) はゲストで `sh /tests/oci.sh /tera` を実行する。開始前の待機、状態遷移、シグナル、設定の拒否、起動失敗、削除を検査する。[shim 経由の試験](../tests/containerd.sh) は同じ BusyBox 処理で出力、終了コード、削除後の状態を比較する。
-- OCI Runtime Tools の標準 Linux 設定には追加マウント、ネットワーク分離、Capabilities、seccomp などがあり、この範囲には収まらない。BusyBox 用に入力を変更したライフサイクル試験と上流の既定設定での実行は別に記録する。未実施の試験や非対応設定の拒否は適合試験の合格に数えない。
+- [上流の既定設定と BusyBox 用入力での検証結果](oci-tests.md) は分けて記録する。4スイートの通過は全面適合を意味しない。

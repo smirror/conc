@@ -52,8 +52,11 @@ def stage(root, suites, upstream):
             shutil.copy(item['executable'], root / 'unit')
     for suite in suites:
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
+    for suite in ('apps', 'stream', 'checkpoint'):
+        if suite in suites:
+            run(sys.executable, TESTS / f'{suite}-assets.py', root, cwd=REPO)
     for suite, helper in [('containerd', 'oci'), ('replay', 'replay')]:
-        if suite in suites or (suite == 'replay' and 'trials' in suites):
+        if suite in suites or (suite == 'replay' and {'trials', 'scenario'}.intersection(suites)):
             flags = ['--upstream-defaults'] if upstream and helper == 'oci' else []
             run(sys.executable, TESTS / f'{helper}-assets.py', root, *flags, cwd=REPO)
     (root / 'stage').write_text('SUITES="' + ' '.join(suites) + '"\n' + (TESTS / 'guest.sh').read_text())

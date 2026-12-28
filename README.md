@@ -95,9 +95,20 @@ tera verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 `tera trials BASE REPORT_DIR` は、信頼できる保存プログラムと BusyBox を含む同じ初期ツリーから、保存成功・保存失敗・タイムアウトの3試行を順に分岐する。各試行で `execve` の直前に親から子の実効状態を検査し、確認できない場合は実行を拒否する。失敗した保存は別の新しい分岐で再生する。`REPORT_DIR/review/data/value` に成功した変更だけを出力し、元のツリーには適用しない。[準備とレポートの読み方](docs/trials.md) を参照。任意のエージェントを実行するものではない。
 
-## OCI・containerd との連携
+## シナリオ、記録、復元を使い分ける
 
-[対応している OCI Bundle と5操作](docs/oci.md) を使えば、シナリオを用意せずに `create`・`start`・`state`・`kill`・`delete` を実行できる。[実機テスト](docs/oci-tests.md) では containerd の `io.containerd.runc.v2` shim に `/tera` を指定する。対応は非端末・UID/GID 0・専用の4つの Namespace などに限定され、**汎用の runc 互換実装ではない**。OCI Runtime Tools は BusyBox 用の入力で13件合格、上流の既定入力では `process.capabilities` が未対応で失敗した。
+| 目的 | 入口と条件 |
+|---|---|
+| 実行条件と期待値を JSON で指定して比較する | [M8 シナリオ](docs/scenarios.md) — `tera scenario test BASE suite.json REPORT`。ケースごとにファイルツリーを分岐。`diff REPORT 0001 0002` で比較し、保存アプリの記録は `replay BASE REPORT 0002 NEW_REPORT` で再生する。 |
+| 実アプリの故障時の挙動を確認する | [M9 実例](docs/apps.md) — Python の展開時に容量不足、Node.js の取得中に切断、Rust のスレッド作成時に PID 不足を発生させる。 |
+| 読み取ったデータを再生する | [M10 ファイル入力](docs/stream.md) — `tera stream record ROOTFS TRACE -- /bin/count /data/a` と `tera stream replay ROOTFS TRACE`。トレースには入力内容が入る。 |
+| 実行途中から分岐する | [M11 チェックポイント](docs/checkpoint.md) — `tera checkpoint BASE OUT -- /absolute/program`。受注集計の途中から追加注文と返品を比較する例など、協調する単一スレッドのアプリに限定。保持プロセスが必要で、VM 再起動後は復元できない。 |
+| 実モデルで修正案を比較する | [M12 ローカルエージェント](docs/agents.md) — 同一の Go 関数を2件並列で修正。各候補を個別の VM でテストして合格した1件だけを取り出す。元には適用しない。 |
+| M14 使い捨て VM で実行する | [オフライン VM](docs/isolation.md) — `python3 -B tools/isolate.py APP`。Apple Silicon ホストから Linux/arm64 の静的実行ファイルを渡す。ホスト共有や NIC は設けない。未信頼コードに対する安全性保証ではない。 |
+
+## OCI・containerd との連携（M13）
+
+[対応している OCI Bundle と5操作](docs/oci.md) を使えば、シナリオを用意せずに `create`・`start`・`state`・`kill`・`delete` を実行できる。[実機テスト](docs/oci-tests.md) では containerd の `io.containerd.runc.v2` shim に `/tera` を指定する。対応は非端末・UID/GID 0 などに限定され、**汎用の runc 互換実装ではない**。Capabilities などの指定を適用し、BusyBox 用の入力に加え、上流の既定入力でも対象4スイート13件の合格を確認した。seccomp の対応はリトルエンディアンの arm64 のみ。
 
 ## BusyBox で確認すること
 
@@ -138,6 +149,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings
 cargo test --locked
 python3 tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
+python3 tests/vm.py scenario apps stream checkpoint
+python3 tests/vm.py --upstream-defaults containerd
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --locked --target aarch64-unknown-linux-musl --bin tera
+python3 -B tests/isolate_vm.py
+# Python 3.11+ と llama-completion が必要。既存のモデルを使う場合は TERA_MODEL で指定。
+# 未指定ならホストで固定版の GGUF（約491 MB）を一時取得し、検証後に片付ける。
+python3 -B tests/agent_trials.py NEW_AGENT_REPORT
 ```
 
 ## 参考資料

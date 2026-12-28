@@ -92,6 +92,11 @@ impl Limits {
 impl Config {
     pub fn load(file: &Path) -> io::Result<Self> {
         let config: Self = serde_json::from_slice(&fs::read(file)?)?;
+        config.validated()
+    }
+
+    pub(crate) fn validated(self) -> io::Result<Self> {
+        let config = self;
         if config.scratch_bytes == Some(0)
             || config.timeout_ms == Some(0)
             || config.service.as_ref().is_some_and(|s| s.port == 0)

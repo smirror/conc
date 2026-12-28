@@ -58,7 +58,7 @@ fn string_enum<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Scenario {
+pub(crate) struct Scenario {
     #[serde(deserialize_with = "string_enum")]
     target: Target,
     nth_write: NonZeroU32,
@@ -68,6 +68,13 @@ struct Scenario {
 }
 
 impl Scenario {
+    pub(crate) fn valid(&self) -> bool {
+        self.nth_write
+            .get()
+            .checked_add(self.count.get() - 1)
+            .is_some()
+    }
+
     fn load(path: &OsStr) -> io::Result<Self> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::new(
@@ -113,7 +120,14 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
     let [verb, root, rest @ ..] = args.as_slice() else {
         return Err(usage());
     };
+    let (config, rest) = match rest {
+        [flag, file, rest @ ..] if flag == "--config" => {
+            (crate::plan::Config::load(Path::new(file))?, rest)
+        }
+        _ => (Default::default(), rest),
+    };
     let request = Run {
+        config,
         rootfs: root.into(),
         command: PROGRAM.into(),
         ..Run::default()
@@ -311,7 +325,7 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
         || request.command != Path::new(PROGRAM)
         || !request.args.is_empty()
         || !request.env.is_empty()
-        || scenario.is_some_and(|s| s.nth_write.get().checked_add(s.count.get() - 1).is_none())
+        || scenario.is_some_and(|s| !s.valid())
     {
         return Err(usage());
     }

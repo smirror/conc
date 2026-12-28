@@ -1,0 +1,131 @@
+"""Run one static Linux/arm64 executable under tera in a disposable offline VM."""
+import argparse
+import hmac
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parents[1]
+KERNEL = Path('/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
+TARGET = Path(os.environ.get('CARGO_TARGET_DIR', REPO / 'target')).resolve()
+TERA = TARGET / 'aarch64-unknown-linux-musl/debug/tera'
+PROFILE = {
+    'access': {'execute': ['/bin'], 'write': ['/out']},
+    'limits': {'cpu_quota_us': 100000, 'memory_bytes': 268435456, 'pids': 64},
+}
+
+
+def build(directory, env):
+    # vm.swift boots /bin/sh as PID 1. Install a fixed supervisor there, not a shell.
+    guest = dict(env, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0',
+                 GOTOOLCHAIN='local', GOPROXY='off', GOWORK='off')
+    subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-o', 'init',
+                    Path(__file__).with_name('isolate-init.go').resolve()],
+                   cwd=directory, check=True, env=guest)
+    (directory / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
+    subprocess.run(['swiftc', REPO / 'tests/vm.swift', '-module-cache-path', 'modules', '-o', 'vm'],
+                   cwd=directory, env=env, check=True)
+    subprocess.run(['codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm'],
+                   cwd=directory, env=env, check=True)
+
+
+def stage(directory, env, app, args, key, *, timeout_ms=None):
+    root = directory / 'iso'
+    for name in ('bin', 'dev', 'run', 'sys', 'proc'):
+        (root / name).mkdir(parents=True)
+    # Never archive the host path itself, its attributes or adjacent files.
+    if not stat.S_ISREG(app.lstat().st_mode):
+        raise ValueError('expected a regular executable, not a link or device')
+    with os.fdopen(os.open(app, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as src:
+        info = os.fstat(src.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 64 * 1024 * 1024:
+            raise ValueError('expected a regular executable of at most 64 MiB')
+        header = src.read(20)
+        if not header.startswith(b'\x7fELF\x02\x01') or header[18:] != b'\xb7\x00':
+            raise ValueError('expected a Linux/arm64 ELF executable')
+        with (root / 'app').open('wb') as dst:
+            dst.write(header)
+            shutil.copyfileobj(src, dst)
+    for source, dest in [(TERA, 'tera'), (directory / 'init', 'bin/sh')]:
+        shutil.copyfile(source, root / dest)
+        (root / dest).chmod(0o755)
+    (root / 'key').write_bytes(key)
+    (root / 'args').write_text(json.dumps(args))
+    profile = dict(PROFILE)
+    if timeout_ms is not None:
+        profile['timeout_ms'] = timeout_ms
+    (root / 'profile').write_text(json.dumps(profile))
+    subprocess.run(['tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.'],
+                   env=env, cwd=directory, check=True)
+
+
+def authenticate(console, key):
+    records = [line.rstrip(b'\r') for line in console.split(b'\n') if line.startswith(b'TERA-RESULT ')]
+    if len(records) != 1:
+        raise ValueError('missing or ambiguous VM result')
+    _, tag, body = records[0].split(b' ', 2)
+    expected = hmac.digest(key, body, 'sha256').hex().encode()
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError('unauthenticated VM result')
+    report = json.loads(body)
+    if report.get('verified') is not True:
+        raise ValueError('guest isolation failed: ' + json.dumps(report['output']))
+    return report
+
+
+def isolate(options):
+    if sys.platform != 'darwin' or platform.machine() != 'arm64':
+        raise ValueError('requires Apple Silicon macOS and Virtualization.framework')
+    kernel = options.kernel.resolve(strict=True)
+    if not kernel.is_file() or not TERA.is_file():
+        raise ValueError('missing Linux kernel or Linux/arm64 tera build')
+    if not 1 <= options.timeout <= 300:
+        raise ValueError('VM timeout must be 1..300 seconds')
+    with tempfile.TemporaryDirectory(prefix='tera-isolate-') as tmp:
+        directory = Path(tmp)
+        env = {'HOME': tmp, 'TMPDIR': tmp, 'PATH': os.environ['PATH'], 'COPYFILE_DISABLE': '1'}
+        build(directory, env)
+        key = secrets.token_bytes(32)
+        stage(directory, env, options.app, options.args, key)
+        # run kills and waits on timeout/exception. VM ownership ends with this
+        # process; only guestDidStop exits successfully in the Swift launcher.
+        vm = subprocess.run(['./vm', kernel], cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, timeout=options.timeout, check=True)
+        return authenticate(vm.stdout, key)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--kernel', type=Path, default=KERNEL)
+    parser.add_argument('--timeout', type=int, default=30, help='VM wall time in seconds (default: 30)')
+    parser.add_argument('app', type=Path)
+    parser.add_argument('args', nargs=argparse.REMAINDER)
+    options = parser.parse_args()
+    try:
+        report = isolate(options)
+    except subprocess.TimeoutExpired:
+        print('isolate: VM deadline exceeded; launcher killed and reaped', file=sys.stderr)
+        return 124
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f'isolate: {error}', file=sys.stderr)
+        return 125
+    print(json.dumps(report))
+    return report['status']
+
+
+if __name__ == '__main__':
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
+    sys.exit(main())
