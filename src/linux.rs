@@ -104,7 +104,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         let code = match start(&request, mapping, init, child, deadline) {
             Ok(code) => code,
             Err(err) => {
-                eprintln!("conc: {err}");
+                eprintln!("tera: {err}");
                 RUNTIME_ERROR
             }
         };
@@ -154,7 +154,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
                 }
             }
             if timed_out {
-                eprintln!("conc: deadline exceeded during audit; reaped child {pid}");
+                eprintln!("tera: deadline exceeded during audit; reaped child {pid}");
                 return Ok(124);
             }
             return Err(err);
@@ -284,7 +284,7 @@ fn start(
     // The parent may be descheduled after its last check, or the child may
     // not consume the launch token immediately. The token itself never extends it.
     if expired(deadline) {
-        eprintln!("conc: deadline exceeded before exec");
+        eprintln!("tera: deadline exceeded before exec");
         return Ok(124);
     }
     // SAFETY: both vectors are null-terminated and args/vars own their strings until exec.
@@ -293,7 +293,7 @@ fn start(
     if let Some(init) = init {
         init.exec_failed(&err);
     }
-    eprintln!("conc: exec {}: {err}", request.command.display());
+    eprintln!("tera: exec {}: {err}", request.command.display());
     Ok(if err.kind() == io::ErrorKind::NotFound {
         127
     } else {
@@ -339,7 +339,7 @@ fn supervise(
         check(result as _, "waitpid")?;
         if result == pid {
             if timed_out {
-                eprintln!("conc: deadline exceeded");
+                eprintln!("tera: deadline exceeded");
                 return Ok(124);
             }
             return Ok(if libc::WIFEXITED(status) {

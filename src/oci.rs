@@ -1,4 +1,4 @@
-//! OCI create/start split for conc's single-threaded clone3 backend.
+//! OCI create/start split for tera's single-threaded clone3 backend.
 mod config;
 mod state;
 
@@ -369,7 +369,7 @@ pub(crate) fn cli(args: Vec<OsString>) -> io::Result<u8> {
     let result = match command.as_str() {
         "-v" | "--version" if args.len() == 0 => {
             println!(
-                "conc version {}\nspec: 1.3.1 (subset)",
+                "tera version {}\nspec: 1.3.1 (subset)",
                 env!("CARGO_PKG_VERSION")
             );
             Ok(())

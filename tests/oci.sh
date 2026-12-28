@@ -1,7 +1,7 @@
 #!/bin/sh
 # Root in a disposable Linux guest, with a statically linked BusyBox.
 set -eu
-conc=${1:-/conc}
+conc=${1:-/tera}
 busybox=${2:-/bin/busybox}
 work=$(mktemp -d)
 bundle=$work/bundle
@@ -62,7 +62,7 @@ cat >"$work/good" <<'EOF'
 EOF
 config=$bundle/config.json
 export HOST_ONLY=secret
-oci -v | grep -q 'conc version'
+oci -v | grep -q 'tera version'
 oci features | grep -q 'ociVersionMin'
 reject state missing
 reject delete ../outside

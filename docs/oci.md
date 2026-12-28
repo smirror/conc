@@ -1,6 +1,6 @@
 # OCI ライフサイクルの対応範囲
 
-`conc` の Linux バックエンドを `create` と `start` に分けて呼び出す。`runc`、`crun` などの実行ファイルには委譲しない。containerd では `io.containerd.runc.v2` は **shim の名前**であり、低レベルランタイムに `conc` を指定する。
+`tera` の Linux バックエンドを `create` と `start` に分けて呼び出す。`runc`、`crun` などの実行ファイルには委譲しない。containerd では `io.containerd.runc.v2` は **shim の名前**であり、低レベルランタイムに `tera` を指定する。
 
 **破棄できる Linux VM で信頼できる Bundle だけを使う。** root 権限、`clone3`、pidfd、`close_range` の `CLOSE_RANGE_CLOEXEC`（Linux 5.11 以降）、ホストの `/proc` が必要。ホストとユーザー・ネットワーク・cgroup を共有し、コンテナの root にホスト側の強い権限が残る。任意のイメージを安全に実行する環境ではない。
 
@@ -25,30 +25,30 @@
 ```
 
 ```sh
-# Bundle 直下で root として実行。/conc は実際のバイナリのパスに置き換える。
-/conc create --bundle . --pid-file init.pid demo
-/conc state demo     # created
-/conc start demo
-/conc state demo     # running
-/conc kill demo KILL
+# Bundle 直下で root として実行。/tera は実際のバイナリのパスに置き換える。
+/tera create --bundle . --pid-file init.pid demo
+/tera state demo     # created
+/tera start demo
+/tera state demo     # running
+/tera kill demo KILL
 # kill は非同期。state が stopped になるのを確認してから削除する。
-/conc state demo
-/conc delete demo
+/tera state demo
+/tera delete demo
 rm init.pid
 ```
 
 - `create` は `root.path`、`process.args` を通常の `Run` に変換する。Namespace の作成、`pivot_root`、`/proc` のマウント、作業ディレクトリなどの準備を済ませ、アプリを実行する前に待機する。`--pid-file` にはホスト PID を書く。既存のファイルは上書きしない。削除は呼び出し側が行う。
 - `start` は待機中の PID 1 に Unix ソケットで一度だけ実行を許可する。`execve` の失敗は `start` に返す。標準入出力は `start` ではなく `create` のものを引き継ぐ。出力を捕捉する場合は `create` にファイルを渡すか、パイプを継続して読み出す。
-- init の親である `conc create` が終了すると、shim などの subreaper（なければホストの PID 1）が init を引き取り、終了を回収する。`start` の終了コードは起動操作の結果で、アプリの終了コードではない。アプリの終了コードは shim または単体の `conc run` で確認する。
+- init の親である `tera create` が終了すると、shim などの subreaper（なければホストの PID 1）が init を引き取り、終了を回収する。`start` の終了コードは起動操作の結果で、アプリの終了コードではない。アプリの終了コードは shim または単体の `tera run` で確認する。
 - `state` は Bundle の絶対パス、ID、バージョン、annotations、状態、ホスト PID（停止後は 0）を JSON で出力する。起動時の boot ID と `/proc/PID/stat` の開始時刻を照合し、pidfd で終了を判定する。実行途中の `config.json` の変更は取り込まない。
 - `kill` は pidfd 経由で init にシグナルを送る。番号または `TERM`（既定）、`KILL`、`INT`、`QUIT`、`HUP`、`USR1/2`、`STOP`、`CONT` に対応し、`SIG` 接頭辞も使える。PID 1 が無視するシグナルもある。`--all` は PID Namespace 全体を終了させる `KILL` のみ。`delete` は停止済み、または `created` の init を終了させて削除する。実行中は `--force` が必要。
 
-状態の保存先は `--root`（既定 `/run/conc`）。root 所有でグループや他ユーザーが書き込めない専用ディレクトリを使い、全操作で同じパスを指定する。`--log FILE --log-format json` は shim 向けにエラーを追記する。`-v` / `--version` は `conc` 自身の版、`features` はこの限定プロファイルを示す。OCI バージョンの表示は全面適合の宣言ではない。
+状態の保存先は `--root`（既定 `/run/conc`）。root 所有でグループや他ユーザーが書き込めない専用ディレクトリを使い、全操作で同じパスを指定する。`--log FILE --log-format json` は shim 向けにエラーを追記する。`-v` / `--version` は `tera` 自身の版、`features` はこの限定プロファイルを示す。OCI バージョンの表示は全面適合の宣言ではない。
 
 ## 制約と検証
 
 - 対象は UTF-8 の設定、`ociVersion` 1.0.0～1.0.2、1.1.0、1.2.0～1.2.1、1.3.0～1.3.1。`root.path` は Bundle 相対または絶対。書き込み可能な rootfs、絶対パスの実行ファイルと既存の `cwd`、非端末、UID/GID 0、追加グループなしに限定する。`env` は指定した `名前=値` だけを渡す。`hostname`、`noNewPrivileges`、文字列の `annotations` に対応する。
 - 新規の PID・Mount・IPC・UTS Namespace を各 1 個指定する。`/proc` は常に `nosuid,nodev,noexec` でマウントする。明示する場合は `type` と `source` が `proc`、`destination` が `/proc`、オプションはこの 3 種のみ。
 - 未対応の設定を黙って捨てない。例えば、読み取り専用 rootfs、他のマウント、Namespace への参加、ネットワーク隔離、UID/GID マッピング、Capabilities、seccomp、LSM、各種リソース制限、デバイス、hooks は `create` で拒否する。TTY、rootless、`exec`、チェックポイント、イメージ取得にも未対応。作成中にランタイム自体が強制終了した場合の状態復旧は保証しない。
-- [単体試験](../tests/oci.sh) はゲストで `sh /tests/oci.sh /conc` を実行する。開始前の待機、状態遷移、シグナル、設定の拒否、起動失敗、削除を検査する。[shim 経由の試験](../tests/containerd.sh) は同じ BusyBox 処理で出力、終了コード、削除後の状態を比較する。
+- [単体試験](../tests/oci.sh) はゲストで `sh /tests/oci.sh /tera` を実行する。開始前の待機、状態遷移、シグナル、設定の拒否、起動失敗、削除を検査する。[shim 経由の試験](../tests/containerd.sh) は同じ BusyBox 処理で出力、終了コード、削除後の状態を比較する。
 - OCI Runtime Tools の標準 Linux 設定には追加マウント、ネットワーク分離、Capabilities、seccomp などがあり、この範囲には収まらない。BusyBox 用に入力を変更したライフサイクル試験と上流の既定設定での実行は別に記録する。未実施の試験や非対応設定の拒否は適合試験の合格に数えない。

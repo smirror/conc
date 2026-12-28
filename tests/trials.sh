@@ -1,7 +1,7 @@
 #!/bin/sh
 # Disposable offline guest with the M6 rootfs staged on the ISO.
 set -eu
-conc=${1:-/conc}
+conc=${1:-/tera}
 bb=${2:-/bin/busybox}
 cg=/sys/fs/cgroup
 tmp=$(mktemp -d /tmp/conc-trials.XXXXXX)
@@ -41,7 +41,7 @@ for controller in cpu memory pids; do
 done
 echo '+cpu +memory +pids' > "$cg/cgroup.subtree_control"
 "$conc" trials --help > "$tmp/help"
-grep -Fq 'conc trials BASE REPORT_DIR' "$tmp/help"
+grep -Fq 'tera trials BASE REPORT_DIR' "$tmp/help"
 "$conc" trials "$base" "$out" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
 clean
 grep -Fq 'deadline exceeded' "$tmp/log"

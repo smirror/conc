@@ -12,28 +12,28 @@ root=$(mktemp -d /tmp/conc-demo.XXXXXX)
 mkdir -p "$root/base/bin" "$root/base/proc"
 cp /bin/busybox "$root/base/bin/busybox"
 echo old >"$root/base/state"
-/conc branch create "$root/base" "$root/a"
-/conc branch create "$root/base" "$root/b"
-/conc run "$root/a/merged" -- /bin/busybox sh -c 'echo new > /state'
-/conc run "$root/b/merged" -- /bin/busybox rm /state
-/conc branch diff "$root/a"     # {"state":"modified"}
-/conc branch diff "$root/b"     # {"state":"deleted"}
-/conc branch discard "$root/a"
-/conc branch discard "$root/b"
+/tera branch create "$root/base" "$root/a"
+/tera branch create "$root/base" "$root/b"
+/tera run "$root/a/merged" -- /bin/busybox sh -c 'echo new > /state'
+/tera run "$root/b/merged" -- /bin/busybox rm /state
+/tera branch diff "$root/a"     # {"state":"modified"}
+/tera branch diff "$root/b"     # {"state":"deleted"}
+/tera branch discard "$root/a"
+/tera branch discard "$root/b"
 cat "$root/base/state"          # old
 rm "$root/base/state" "$root/base/bin/busybox"
 rmdir "$root/base/bin" "$root/base/proc" "$root/base" "$root"
 ```
 
-- `conc branch create BASE WORKSPACE` は `BASE` を読み取り専用の下層として共有する。各分岐の `upper/` に変更を保存し、`work/` は OverlayFS が使う。実行に使うのは合成結果の `merged/` だけ。成功時の標準出力は絶対パス `merged` と準備時間 `prepare_ns` を含む JSON 1 行。マウント失敗時に別方式で続行しない。比較用に `create --copy BASE WORKSPACE` を明示した場合だけ `/bin/busybox cp -a` で `merged/` に全コピーする。
-- `conc branch diff WORKSPACE` は元と合成結果を再帰的に比較し、相対パスをキー、`added`・`modified`・`deleted` を値とする JSON を返す。変更なしは `{}`。削除を表す OverlayFS の内部ファイルではなく、実際に見えるツリーを比べる。通常ファイルの内容、リンク先、種別・モード・所有者・デバイス番号が対象。リンクはたどらない。時刻、拡張属性、ハードリンクの関係は比較しない。差分の取得にはツリー全体の読み取りが必要で、準備時間には含めない。
-- `conc branch discard WORKSPACE` は分岐をアンマウントして専用領域を削除する。元への反映は行わない。管理情報、ディレクトリの識別子、マウントが一致しない場合や、未知のマウント・直下のファイルがある場合は破棄を拒否する。実行をすべて終了してから比較・破棄する。使用中などで失敗した場合はマウントを確認し、`merged/` を再帰削除しない。
+- `tera branch create BASE WORKSPACE` は `BASE` を読み取り専用の下層として共有する。各分岐の `upper/` に変更を保存し、`work/` は OverlayFS が使う。実行に使うのは合成結果の `merged/` だけ。成功時の標準出力は絶対パス `merged` と準備時間 `prepare_ns` を含む JSON 1 行。マウント失敗時に別方式で続行しない。比較用に `create --copy BASE WORKSPACE` を明示した場合だけ `/bin/busybox cp -a` で `merged/` に全コピーする。
+- `tera branch diff WORKSPACE` は元と合成結果を再帰的に比較し、相対パスをキー、`added`・`modified`・`deleted` を値とする JSON を返す。変更なしは `{}`。削除を表す OverlayFS の内部ファイルではなく、実際に見えるツリーを比べる。通常ファイルの内容、リンク先、種別・モード・所有者・デバイス番号が対象。リンクはたどらない。時刻、拡張属性、ハードリンクの関係は比較しない。差分の取得にはツリー全体の読み取りが必要で、準備時間には含めない。
+- `tera branch discard WORKSPACE` は分岐をアンマウントして専用領域を削除する。元への反映は行わない。管理情報、ディレクトリの識別子、マウントが一致しない場合や、未知のマウント・直下のファイルがある場合は破棄を拒否する。実行をすべて終了してから比較・破棄する。使用中などで失敗した場合はマウントを確認し、`merged/` を再帰削除しない。
 
 `BASE` と作業先は別のツリーに置く。親は信頼できる既存ディレクトリを使い、bind mount による別名や入れ子のマウントは使わない。下層はホスト側から書き込み禁止になるわけではない。分岐中はホストから元や管理用ディレクトリを変更せず、同一分岐の管理操作を並行させない。パスは UTF-8 とし、`BASE`・`WORKSPACE` の絶対パスには ASCII 空白・制御文字、`,`、`:`、`\` を含めない。
 
 ## 並列実行と全コピーの再測定
 
-`python3 tests/vm.py branches` で Linux arm64 VM の `/tmp` に 512 MiB の tmpfs を用意し、`/bin/busybox sh /tests/branches.sh /conc` を実行する。[テスト](../tests/branches.sh) の実測例（Linux 7.0.14-linuxkit、元データ 34,680,832 bytes、各20件）：
+`python3 tests/vm.py branches` で Linux arm64 VM の `/tmp` に 512 MiB の tmpfs を用意し、`/bin/busybox sh /tests/branches.sh /tera` を実行する。[テスト](../tests/branches.sh) の実測例（Linux 7.0.14-linuxkit、元データ 34,680,832 bytes、各20件）：
 
 | 方式 | 準備時間中央値 (ns) | p95 (ns) | 2分岐の追加容量平均 (bytes) |
 |---|---:|---:|---:|

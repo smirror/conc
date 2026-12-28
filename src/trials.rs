@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "Usage: conc trials BASE REPORT_DIR";
+const USAGE: &str = "Usage: tera trials BASE REPORT_DIR";
 const SLEEP_TIMEOUT_MS: u32 = 1000;
 const SIGNALS: [i32; 4] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
 

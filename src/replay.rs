@@ -14,9 +14,9 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: conc record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
-       conc inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
-       conc replay ROOTFS TRACE [--scenario FILE]";
+    "Usage: tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
+       tera replay ROOTFS TRACE [--scenario FILE]";
 const FORMAT: &str = "conc.save.v2";
 const PROGRAM: &str = "/bin/save";
 const TEMP: &str = "/data/value.tmp";

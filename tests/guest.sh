@@ -17,6 +17,6 @@ uname -sr
 /cli --test-threads=1
 for suite in $SUITES; do
     echo "== $suite =="
-    timeout -s KILL 90 sh "/tests/$suite.sh" /conc /bin/busybox
+    timeout -s KILL 90 sh "/tests/$suite.sh" /tera /bin/busybox
 done
 echo VM-TEST-PASS

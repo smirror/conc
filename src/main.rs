@@ -12,17 +12,17 @@ mod replay;
 #[cfg(target_os = "linux")]
 mod trials;
 
-const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
-       conc run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
-       conc plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
-       conc verify ROOTFS --pid HOST_PID [--config FILE] [--json]
-       conc record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
-       conc inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
-       conc replay ROOTFS TRACE [--scenario FILE]
-       conc branch create [--copy] BASE WORKSPACE
-       conc branch diff|discard WORKSPACE
-       conc trials BASE REPORT_DIR
-       conc [--root STATE_DIR] create|start|state|kill|delete ...";
+const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       tera run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
+       tera plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       tera verify ROOTFS --pid HOST_PID [--config FILE] [--json]
+       tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
+       tera replay ROOTFS TRACE [--scenario FILE]
+       tera branch create [--copy] BASE WORKSPACE
+       tera branch diff|discard WORKSPACE
+       tera trials BASE REPORT_DIR
+       tera [--root STATE_DIR] create|start|state|kill|delete ...";
 const RUNTIME_ERROR: u8 = 125;
 
 #[derive(Default)]
@@ -148,7 +148,7 @@ fn execute(request: Run) -> io::Result<u8> {
     }
     if pid == 0 {
         let code = run(request).unwrap_or_else(|e| {
-            eprintln!("conc: {e}");
+            eprintln!("tera: {e}");
             RUNTIME_ERROR
         });
         // SAFETY: exit only the forked supervisor, without flushing inherited streams.
@@ -176,7 +176,7 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(err) => {
-            eprintln!("conc: {err}");
+            eprintln!("tera: {err}");
             ExitCode::from(RUNTIME_ERROR)
         }
     }

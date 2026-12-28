@@ -1,7 +1,11 @@
 [package]
-name = "conc"
+name = "terrarium"
 version = "0.1.0"
 edition = "2021"
+
+[[bin]]
+name = "tera"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
