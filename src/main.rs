@@ -1,6 +1,8 @@
 use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 #[cfg(target_os = "linux")]
+mod branch;
+#[cfg(target_os = "linux")]
 mod linux;
 mod plan;
 #[cfg(target_os = "linux")]
@@ -11,7 +13,9 @@ const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command
        conc verify ROOTFS --pid HOST_PID [--config FILE] [--json]
        conc record ROOTFS TRACE --time SECONDS --random BYTE [--enospc N]
        conc inject ROOTFS --time SECONDS --random BYTE --enospc N
-       conc replay ROOTFS TRACE";
+       conc replay ROOTFS TRACE
+       conc branch create [--copy] BASE WORKSPACE
+       conc branch diff|discard WORKSPACE";
 const RUNTIME_ERROR: u8 = 125;
 
 #[derive(Default)]
@@ -40,6 +44,8 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         "record" | "replay" | "inject" => {
             return replay::cli(std::iter::once(verb.into()).chain(args).collect())
         }
+        #[cfg(target_os = "linux")]
+        "branch" => return branch::cli(args.collect()),
         "run" | "plan" | "explain" | "verify" => (),
         _ => return Err(usage()),
     }

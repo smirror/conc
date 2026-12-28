@@ -67,6 +67,10 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 非特権ユーザーからの実行は User Namespace で呼び出し元の UID/GID だけを 0 にマップする。Linux Capabilities の上限を空にし、`no_new_privs`、Landlock ABI 4 以上、seccomp を適用する。通信は専用 Network Namespace 内に限り、`service` がある場合だけ指定したループバックの TCP サービスへの接続を許す。このモードで UDP DNS は非対応。制約を強制できない場合は起動しない。継承した標準入出力は対象外で、ファイルのメタデータも隠さない。`python3 tests/vm.py access` で権限の付与・拒否を試せる。
 
+## 同じ初期状態から分岐する
+
+`conc branch create BASE WORKSPACE` で `WORKSPACE/merged` に独立した OverlayFS の実行環境を作る。`conc branch diff WORKSPACE` で追加・変更・削除を確認し、`conc branch discard WORKSPACE` で破棄する。下層の `BASE` は使用中に変更しない。[並列実行と全コピーの比較](docs/branches.md) に手順と計測結果を記載している。
+
 ## 特定の書き込みの失敗と再生
 
 [記録・再生の手順](docs/replay.md) では、同じ動的リンク版 `/bin/save` に合成時刻とテスト用の乱数を渡し、指定した一時ファイルへの2回目の `write` だけを失敗させる。注入の発火、終了コード、元データ保全を別々に確認し、対象を初期状態に戻して `replay` する。`python3 tests/vm.py replay` で10回の再生と入力を変えた対照実験を行う。これは単一スレッドの保存テスト専用で、静的バイナリや任意のプログラム全体の再生ではない。
