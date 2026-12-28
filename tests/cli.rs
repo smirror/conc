@@ -45,6 +45,83 @@ fn rejects_ambiguous_commands_before_setup() {
 }
 
 #[test]
+fn compare_is_offline_and_does_not_execute_recorded_commands() {
+    use serde_json::json;
+    // Independent SHA-256 fixtures retain the original lowercase report format.
+    const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const PRIVATE: &str = "66c279b1e928c2dd31a931998f6239872230eb459535a6ae9ccef3b5dcb8c99c";
+    use std::{fs, path::PathBuf};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let root = std::env::temp_dir().join(format!("tera-compare-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let tmp = Scratch(root);
+    let before = tmp.0.join("before");
+    let after = tmp.0.join("after");
+    let run = || {
+        tera(&[
+            "scenario",
+            "compare",
+            before.to_str().unwrap(),
+            after.to_str().unwrap(),
+        ])
+    };
+    let mut result = json!({"exit":0,"matched":true,"changes":{},"contents":{},
+                            "stdout_sha256":EMPTY,"stderr_sha256":EMPTY});
+    for (time, root) in [(1, &before), (999, &after)] {
+        let dir = root.join("0001");
+        fs::create_dir_all(&dir).unwrap();
+        let summary = json!({"matched":true,"trials":[{"id":"0001","matched":true,"start_us":0,"end_us":time}]});
+        let case =
+            json!({"command":["/nonexistent/app"],"config":{"timeout_ms":100},"expect":{"exit":0}});
+        fs::write(root.join("summary.json"), summary.to_string()).unwrap();
+        fs::write(dir.join("case.json"), case.to_string()).unwrap();
+        fs::write(dir.join("config.json"), case["config"].to_string()).unwrap();
+        fs::write(dir.join("result.json"), result.to_string()).unwrap();
+        for stream in ["stdout", "stderr"] {
+            fs::write(dir.join(stream), b"").unwrap();
+        }
+    }
+    assert!(run().status.success());
+    let dir = after.join("0001");
+    fs::write(dir.join("stdout"), b"private text").unwrap();
+    let invalid = run();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    result["stdout_sha256"] = PRIVATE.into();
+    fs::write(dir.join("result.json"), result.to_string()).unwrap();
+    let changed = run();
+    assert_eq!(changed.status.code(), Some(1));
+    let diff: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert_eq!(diff["differences"][0]["fields"], json!(["stdout_sha256"]));
+    assert!(!diff.to_string().contains("private text"));
+    let gate = tera(&[
+        "scenario",
+        "compare",
+        "--regressions-only",
+        before.to_str().unwrap(),
+        after.to_str().unwrap(),
+    ]);
+    assert!(gate.status.success());
+    assert_eq!(gate.stdout, changed.stdout);
+    assert_eq!(diff["regressions"], 0);
+    for ids in [["0001", "0001"], ["0001", "../x"], ["0001", "0003"]] {
+        let trials = ids.map(|id| json!({"id":id,"matched":true}));
+        fs::write(
+            after.join("summary.json"),
+            json!({"matched":true,"trials":trials}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(run().status.code(), Some(2));
+    }
+}
+
+#[test]
 fn never_falls_back_to_running_on_the_host() {
     let output = tera(&["run", "/", "--", "/bin/echo", "must not run"]);
     assert_eq!(output.status.code(), Some(125));

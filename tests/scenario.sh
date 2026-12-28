@@ -79,7 +79,60 @@ for rule in 's/"parallel":2/"parallel":0/' 's/"pids":8/"pids":0/' 's/"nth_write"
     expect test "$base" "$work/invalid" "$work/bad"
     [ "$code" = 2 ] && [ ! -e "$work/bad" ] || exit 1
 done
+# Compare independently executed reports, not only two IDs in the same suite.
+# The suite includes recordings and file expectations. Durations are not results.
+run test "$base" "$work/suite" "$work/rerun" > /dev/null
+run compare "$out" "$work/rerun" | grep -Fq '"equal":true'
+cat > "$work/regression" <<'JSON'
+{"count":1,"parallel":1,"cases":[
+ {"command":["/bin/busybox","sh","-ec","busybox cat /data/input > /data/output"],"config":{"timeout_ms":2000},"expect":{"exit":0}},
+ {"command":["/bin/busybox","sh","-ec","busybox cat /data/input; echo status >&2; busybox grep -qx good /data/input"],"config":{"timeout_ms":2000},"expect":{"exit":0}}
+]}
+JSON
+cp -a "$base" "$work/version"
+echo good > "$work/version/data/input"
+run test "$work/version" "$work/regression" "$work/before" > /dev/null
+echo bad > "$work/version/data/input"
+expect test "$work/version" "$work/regression" "$work/after"
+[ "$code" = 1 ]
+expect compare "$work/before" "$work/after"
+[ "$code" = 1 ]
+grep -Fq '"kind":"changed","paths":["data/output"]' "$work/result"
+grep -Fq '"kind":"regression"' "$work/result"
+grep -Fq '"stdout_sha256"' "$work/result"
+expect compare "$work/after" "$work/before"
+[ "$code" = 1 ]
+grep -Fq '"kind":"fixed"' "$work/result"
+expect compare "$work/before" "$work/clean"
+[ "$code" = 1 ]
+grep -Fq '"kind":"case_changed"' "$work/result"
+grep -Fq '"kind":"removed"' "$work/result"
+expect compare "$work/clean" "$work/before"
+grep -Fq '"kind":"added"' "$work/result"
+# CI: a pass-to-fail transition fails the gate; improvements and changed
+# output still appear in the report but do not reject the build.
+expect compare --regressions-only "$work/before" "$work/after"
+[ "$code" = 1 ]
+grep -Fq '"regressions":1' "$work/result"
+run compare --regressions-only "$work/after" "$work/before" > "$work/result"
+grep -Fq '"kind":"fixed"' "$work/result"
+grep -Fq '"regressions":0' "$work/result"
+run compare --regressions-only "$work/after" "$work/after" | grep -Fq '"equal":true'
+expect compare --regressions-only "$work/before" "$work/clean"
+[ "$code" = 2 ] && [ ! -s "$work/result" ] || exit 1
+expect compare --regressions-only "$work/clean" "$work/paid"
+[ "$code" = 2 ] && grep -Fq 'case definitions' "$work/err" || exit 1
+# Incomplete reports and modified captured bytes are errors, not regressions.
+expect compare "$work/before" "$work/replayed"
+[ "$code" = 2 ] && [ ! -s "$work/result" ] || exit 1
+printf x >> "$work/after/0001/stderr"
+expect compare "$work/before" "$work/after"
+[ "$code" = 2 ] && grep -q 'stderr digest mismatch' "$work/err" || exit 1
 printf x >> "$out/0002/trace.json"
+expect compare "$out" "$work/rerun"
+[ "$code" = 2 ] && grep -q 'inconsistent recording' "$work/err" || exit 1
+echo 'compare: repeated reports, same-path byte change, regression/fix, case change, added/removed, incomplete and corrupt artifacts: OK'
+echo 'CI gate: regression=1, fixed=0, unchanged failure=0, incomparable trials=2: OK'
 expect replay "$base" "$out" 0002 "$work/corrupt"
 [ ! -e "$work/corrupt" ]
 echo '{"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","true"],"config":{"timeout_ms":500},"expect":{"exit":1}}]}' > "$work/mismatch"

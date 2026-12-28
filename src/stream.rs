@@ -1,8 +1,8 @@
 //! Bounded input replay for the offline musl count utility, separate from save.
+use crate::artifact::digest;
 use crate::Run;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -109,10 +109,7 @@ fn identity(root: &Path) -> io::Result<BTreeMap<String, String>> {
     for file in [PROGRAM, ADAPTER, "/lib/ld-musl-aarch64.so.1"] {
         let path = root.join(&file[1..]);
         regular(&path, 8 * 1024 * 1024)?;
-        hashes.insert(
-            file.into(),
-            format!("{:x}", Sha256::digest(fs::read(path)?)),
-        );
+        hashes.insert(file.into(), digest(&path)?);
     }
     Ok(hashes)
 }

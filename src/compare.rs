@@ -1,0 +1,186 @@
+//! Offline comparison of completed `scenario test` reports. Never run a command
+//! from a report, or resolve any path described by the workload itself.
+use crate::artifact::{digest, input};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+};
+
+#[derive(Deserialize)]
+struct Summary {
+    matched: bool,
+    trials: Vec<Trial>,
+}
+
+#[derive(Deserialize)]
+struct Trial {
+    id: String,
+    matched: bool,
+}
+
+struct Entry {
+    case: Value,
+    result: Value,
+}
+
+type Report = BTreeMap<String, Entry>;
+
+fn invalid(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(invalid("expected a real trial directory"));
+    }
+    let read =
+        |name: &str| -> io::Result<Value> { Ok(serde_json::from_reader(input(&dir.join(name))?)?) };
+    let case = read("case.json")?;
+    let result = read("result.json")?;
+    if !case["command"]
+        .as_array()
+        .is_some_and(|args| !args.is_empty() && args.iter().all(Value::is_string))
+        || !case["config"].is_object()
+        || case["config"] != read("config.json")?
+        || !case["expect"]["exit"].as_u64().is_some_and(|n| n <= 255)
+        || !result["exit"].as_u64().is_some_and(|n| n <= 255)
+        || !result["changes"].is_object()
+        || !result["contents"].is_object()
+        || result["matched"] != trial.matched
+    {
+        return Err(invalid("incomplete or inconsistent case/result"));
+    }
+    for name in ["stdout", "stderr"] {
+        if result[format!("{name}_sha256")] != digest(&dir.join(name))? {
+            return Err(invalid(&format!("{name} digest mismatch")));
+        }
+    }
+    let recorded = !case["record"].is_null() || result.get("trace_sha256").is_some();
+    if recorded
+        && (!case["record"].is_object()
+            || result["trace_sha256"] != digest(&dir.join("trace.json"))?
+            || !result["fired_count"].is_u64()
+            || !result["application_exit"].is_u64()
+            || !result["files"].is_object())
+    {
+        return Err(invalid("missing or inconsistent recording"));
+    }
+    Ok(Entry { case, result })
+}
+
+fn read_report(root: &Path) -> io::Result<Report> {
+    let summary: Summary = serde_json::from_reader(input(&root.join("summary.json"))?)?;
+    let count = summary.trials.len();
+    if !(1..=256).contains(&count) || summary.matched != summary.trials.iter().all(|t| t.matched) {
+        return Err(invalid("inconsistent scenario summary"));
+    }
+    let mut entries = Report::new();
+    for trial in summary.trials {
+        let id = &trial.id;
+        if id.len() != 4
+            || !id.bytes().all(|b| b.is_ascii_digit())
+            || !(1..=count).contains(&id.parse::<usize>().unwrap_or(0))
+            || entries.contains_key(id)
+        {
+            return Err(invalid("expected unique consecutive four-digit trial IDs"));
+        }
+        let entry =
+            load(&root.join(id), &trial).map_err(|e| invalid(&format!("trial {id}: {e}")))?;
+        entries.insert(trial.id, entry);
+    }
+    Ok(entries)
+}
+
+fn changed_keys<'a>(before: &'a Value, after: &'a Value) -> BTreeSet<&'a str> {
+    [before, after]
+        .into_iter()
+        .filter_map(Value::as_object)
+        .flat_map(|o| o.keys())
+        .map(String::as_str)
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect()
+}
+
+fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
+    if old.case != new.case {
+        // A changed invocation or expectation isn't evidence of a regression.
+        return Some(
+            json!({"id":id,"kind":"case_changed","fields":changed_keys(&old.case,&new.case)}),
+        );
+    }
+    let (a, b) = (&old.result, &new.result);
+    if a == b {
+        return None;
+    }
+    let kind = match (a["matched"].as_bool(), b["matched"].as_bool()) {
+        (Some(true), Some(false)) => "regression",
+        (Some(false), Some(true)) => "fixed",
+        _ => "changed",
+    };
+    let mut paths = BTreeSet::new();
+    for key in ["changes", "contents", "files"] {
+        paths.extend(changed_keys(&a[key], &b[key]));
+    }
+    Some(
+        json!({"id":id,"kind":kind,"fields":changed_keys(a,b),"paths":paths,
+        "before_exit":a["exit"],"after_exit":b["exit"]}),
+    )
+}
+
+pub(super) fn cli(args: &[String]) -> io::Result<u8> {
+    let (before, after, regressions_only) = match args {
+        [a, b] if !a.starts_with("--") => (a, b, false),
+        [flag, a, b] if flag == "--regressions-only" => (a, b, true),
+        _ => {
+            return Err(invalid(
+                "tera scenario compare [--regressions-only] BEFORE AFTER",
+            ))
+        }
+    };
+    let read =
+        |root: &Path| read_report(root).map_err(|e| invalid(&format!("{}: {e}", root.display())));
+    let left = read(Path::new(before))?;
+    let right = read(Path::new(after))?;
+    let mut differences = Vec::new();
+    for (id, old) in &left {
+        match right.get(id) {
+            Some(new) => differences.extend(difference(id, old, new)),
+            None => differences.push(json!({"id":id,"kind":"removed"})),
+        }
+    }
+    for id in right.keys().filter(|id| !left.contains_key(*id)) {
+        differences.push(json!({"id":id,"kind":"added"}));
+    }
+    // Do not let an omitted or redefined case hide a regression in CI.
+    // Plain comparison still reports these as ordinary differences.
+    if regressions_only
+        && differences.iter().any(|d| {
+            matches!(
+                d["kind"].as_str(),
+                Some("case_changed" | "added" | "removed")
+            )
+        })
+    {
+        return Err(invalid("different trial sets or case definitions; compare without --regressions-only for details"));
+    }
+    let equal = differences.is_empty();
+    let regressions = differences
+        .iter()
+        .filter(|d| d["kind"] == "regression")
+        .count();
+    println!(
+        "{}",
+        json!({
+            "equal": equal, "before_count": left.len(), "after_count": right.len(),
+            "regressions": regressions, "differences": differences
+        })
+    );
+    Ok(u8::from(if regressions_only {
+        regressions != 0
+    } else {
+        !equal
+    }))
+}

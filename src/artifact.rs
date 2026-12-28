@@ -1,0 +1,37 @@
+//! Stable on-disk fingerprints shared by recordings and scenario reports.
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write,
+    fs::File,
+    io::{self, BufRead, BufReader},
+    path::Path,
+};
+
+pub(super) fn input(path: &Path) -> io::Result<File> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular artifact file",
+        ));
+    }
+    File::open(path)
+}
+
+pub(super) fn digest(path: &Path) -> io::Result<String> {
+    let mut reader = BufReader::new(input(path)?);
+    let mut hash = Sha256::new();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        hash.update(chunk);
+        let n = chunk.len();
+        reader.consume(n);
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(hex, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    Ok(hex)
+}

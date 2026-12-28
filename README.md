@@ -101,6 +101,7 @@ tera verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 |---|---|
 | 実行条件と期待値を JSON で指定して比較する | [M8 シナリオ](docs/scenarios.md) — `tera scenario test BASE suite.json REPORT`。ケースごとにファイルツリーを分岐。`diff REPORT 0001 0002` で比較し、保存アプリの記録は `replay BASE REPORT 0002 NEW_REPORT` で再生する。 |
 | 障害後に余分なファイルが残っていないか検査する | [M15 ファイル差分の期待値](docs/scenarios.md#m15--障害後のファイル差分を検査する) — `expect.changes` に変更の全リストを指定する。`[]` は変更なし。作成・変更ファイルは SHA-256 も照合できる。 |
+| 変更前後の結果を比較する | [M16 レポート比較](docs/scenarios.md#m16--実行前後のレポートを比較する) — `tera scenario compare BEFORE AFTER`。Linux・macOS でアプリを再実行せずに比較できる。通常は一致で終了0、差異は1、不完全なレポートは2。`compare --regressions-only BEFORE AFTER` は同一条件の新しい失敗だけを終了1とし、比較条件が違う場合は終了2。 |
 | 実アプリの故障時の挙動を確認する | [M9 実例](docs/apps.md) — Python の展開時に容量不足、Node.js の取得中に切断、Rust のスレッド作成時に PID 不足を発生させる。 |
 | 読み取ったデータを再生する | [M10 ファイル入力](docs/stream.md) — `tera stream record ROOTFS TRACE -- /bin/count /data/a` と `tera stream replay ROOTFS TRACE`。トレースには入力内容が入る。 |
 | 実行途中から分岐する | [M11 チェックポイント](docs/checkpoint.md) — `tera checkpoint BASE OUT -- /absolute/program`。受注集計の途中から追加注文と返品を比較する例など、協調する単一スレッドのアプリに限定。保持プロセスが必要で、VM 再起動後は復元できない。 |

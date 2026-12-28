@@ -1,9 +1,11 @@
 use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
+mod artifact;
 #[cfg(target_os = "linux")]
 mod branch;
 #[cfg(target_os = "linux")]
 mod checkpoint;
+mod compare;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -30,6 +32,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera trials BASE REPORT_DIR
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
+       tera scenario compare [--regressions-only] BEFORE AFTER
        tera scenario replay BASE REPORT ID NEW_REPORT
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
        tera stream record ROOTFS TRACE -- /bin/count INPUT ...
@@ -67,15 +70,19 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),
-        #[cfg(target_os = "linux")]
         "scenario" | "stream" | "checkpoint" => {
             let args = args
                 .map(|s| s.into_string().map_err(|_| usage()))
                 .collect::<io::Result<Vec<_>>>()?;
-            return match verb {
-                "scenario" => scenario::cli(&args),
-                "stream" => stream::cli(&args),
-                _ => checkpoint::cli(&args),
+            return match (verb, args.as_slice()) {
+                ("scenario", [op, rest @ ..]) if op == "compare" => compare::cli(rest),
+                #[cfg(target_os = "linux")]
+                ("scenario", _) => scenario::cli(&args),
+                #[cfg(target_os = "linux")]
+                ("stream", _) => stream::cli(&args),
+                #[cfg(target_os = "linux")]
+                ("checkpoint", _) => checkpoint::cli(&args),
+                _ => Err(usage()),
             };
         }
         #[cfg(target_os = "linux")]
