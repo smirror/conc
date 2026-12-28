@@ -3,10 +3,15 @@ use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod linux;
 mod plan;
+#[cfg(target_os = "linux")]
+mod replay;
 
 const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        conc plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
-       conc verify ROOTFS --pid HOST_PID [--config FILE] [--json]";
+       conc verify ROOTFS --pid HOST_PID [--config FILE] [--json]
+       conc record ROOTFS TRACE --time SECONDS --random BYTE [--enospc N]
+       conc inject ROOTFS --time SECONDS --random BYTE --enospc N
+       conc replay ROOTFS TRACE";
 const RUNTIME_ERROR: u8 = 125;
 
 #[derive(Default)]
@@ -30,6 +35,10 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        "record" | "replay" | "inject" => {
+            return replay::cli(std::iter::once(verb.into()).chain(args).collect())
         }
         "run" | "plan" | "explain" | "verify" => (),
         _ => return Err(usage()),
@@ -89,6 +98,36 @@ fn verify(_: &Run, _: u32, _: bool) -> io::Result<u8> {
         io::ErrorKind::Unsupported,
         "Linux namespaces are required; run inside a Linux VM",
     ))
+}
+
+// The supervisor changes cwd and signal masks. Keep the recorder outside it.
+#[cfg(target_os = "linux")]
+fn execute(request: Run) -> io::Result<u8> {
+    // SAFETY: this CLI is single-threaded; the child never returns to the caller.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        let code = run(request).unwrap_or_else(|e| {
+            eprintln!("conc: {e}");
+            RUNTIME_ERROR
+        });
+        // SAFETY: exit only the forked supervisor, without flushing inherited streams.
+        unsafe { libc::_exit(code.into()) }
+    }
+    let mut status = 0;
+    // SAFETY: status is writable; pid is the supervisor we just created.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    if !libc::WIFEXITED(status) {
+        return Err(io::Error::other("supervisor terminated by signal"));
+    }
+    Ok(libc::WEXITSTATUS(status) as u8)
 }
 
 fn main() -> ExitCode {
