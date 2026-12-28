@@ -11,6 +11,10 @@ use std::{
 
 #[derive(Deserialize)]
 struct Summary {
+    #[serde(default = "legacy_version")]
+    format_version: usize,
+    #[serde(default)]
+    case_count: usize,
     matched: bool,
     trials: Vec<Trial>,
 }
@@ -21,12 +25,23 @@ struct Trial {
     matched: bool,
 }
 
+fn legacy_version() -> usize {
+    1
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Position(String),
+    Named(String, usize),
+}
+
 struct Entry {
+    id: String,
     case: Value,
     result: Value,
 }
 
-type Report = BTreeMap<String, Entry>;
+type Report = BTreeMap<Key, Entry>;
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
@@ -68,28 +83,59 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     {
         return Err(invalid("missing or inconsistent recording"));
     }
-    Ok(Entry { case, result })
+    Ok(Entry {
+        id: trial.id.clone(),
+        case,
+        result,
+    })
 }
 
 fn read_report(root: &Path) -> io::Result<Report> {
-    let summary: Summary = serde_json::from_reader(input(&root.join("summary.json"))?)?;
+    let mut summary: Summary = serde_json::from_reader(input(&root.join("summary.json"))?)?;
     let count = summary.trials.len();
     if !(1..=256).contains(&count) || summary.matched != summary.trials.iter().all(|t| t.matched) {
         return Err(invalid("inconsistent scenario summary"));
     }
+    use crate::scenario::{valid_name, FORMAT_VERSION};
+    let width = match (summary.format_version, summary.case_count) {
+        (1, 0) => count,
+        (FORMAT_VERSION, n) if n > 0 && count.is_multiple_of(n) => n,
+        _ => return Err(invalid("unsupported format_version or invalid case_count")),
+    };
+    // Trial directories always use the numeric id, never a user-provided name.
+    summary.trials.sort_by(|a, b| a.id.cmp(&b.id));
     let mut entries = Report::new();
-    for trial in summary.trials {
+    let mut first = Vec::new();
+    let mut named = None;
+    for (i, trial) in summary.trials.into_iter().enumerate() {
         let id = &trial.id;
-        if id.len() != 4
-            || !id.bytes().all(|b| b.is_ascii_digit())
-            || !(1..=count).contains(&id.parse::<usize>().unwrap_or(0))
-            || entries.contains_key(id)
-        {
+        if *id != format!("{:04}", i + 1) {
             return Err(invalid("expected unique consecutive four-digit trial IDs"));
         }
         let entry =
             load(&root.join(id), &trial).map_err(|e| invalid(&format!("trial {id}: {e}")))?;
-        entries.insert(trial.id, entry);
+        let name = entry.case.get("name");
+        if named
+            .replace(name.is_some())
+            .is_some_and(|prev| prev != name.is_some())
+        {
+            return Err(invalid("mixed named and unnamed cases"));
+        }
+        let key = match name {
+            None => Key::Position(id.clone()),
+            Some(Value::String(s)) if summary.format_version == FORMAT_VERSION && valid_name(s) => {
+                Key::Named(s.clone(), i / width + 1)
+            }
+            _ => return Err(invalid("invalid or unversioned case name")),
+        };
+        if i < width {
+            first.push(entry.case.clone());
+        } else if first[i % width] != entry.case {
+            return Err(invalid("inconsistent repeated case"));
+        }
+        if entries.insert(key, entry).is_some() {
+            return Err(invalid("duplicate case name and repetition"));
+        }
     }
     Ok(entries)
 }
@@ -144,15 +190,29 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         |root: &Path| read_report(root).map_err(|e| invalid(&format!("{}: {e}", root.display())));
     let left = read(Path::new(before))?;
     let right = read(Path::new(after))?;
-    let mut differences = Vec::new();
-    for (id, old) in &left {
-        match right.get(id) {
-            Some(new) => differences.extend(difference(id, old, new)),
-            None => differences.push(json!({"id":id,"kind":"removed"})),
-        }
+    let named = |r: &Report| matches!(r.keys().next(), Some(Key::Named(..)));
+    if named(&left) != named(&right) {
+        return Err(invalid("cannot match named and unnamed reports"));
     }
-    for id in right.keys().filter(|id| !left.contains_key(*id)) {
-        differences.push(json!({"id":id,"kind":"added"}));
+    let mut differences = Vec::new();
+    for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
+        let (before, after) = (left.get(key), right.get(key));
+        let mut diff = match (before, after) {
+            (Some(a), Some(b)) => match difference(&a.id, a, b) {
+                Some(d) => d,
+                None => continue,
+            },
+            (Some(a), None) => json!({"id":a.id,"kind":"removed"}),
+            (None, Some(b)) => json!({"id":b.id,"kind":"added"}),
+            (None, None) => unreachable!(),
+        };
+        if let Key::Named(name, repetition) = key {
+            diff["name"] = json!(name);
+            diff["repetition"] = json!(repetition);
+            diff["before_id"] = json!(before.map(|e| &e.id));
+            diff["after_id"] = json!(after.map(|e| &e.id));
+        }
+        differences.push(diff);
     }
     // Do not let an omitted or redefined case hide a regression in CI.
     // Plain comparison still reports these as ordinary differences.

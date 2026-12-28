@@ -23,6 +23,12 @@ struct Suite {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "checks::parse"
+    )]
+    name: Option<String>,
     command: Vec<String>,
     config: Config,
     fault: Option<Scenario>,
@@ -48,6 +54,12 @@ struct Expect {
     )]
     changes: Option<Vec<checks::Change>>,
 }
+pub(crate) const FORMAT_VERSION: usize = 2;
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
+}
+
 impl Case {
     fn validate(&self) -> io::Result<()> {
         self.config
@@ -103,7 +115,17 @@ impl Suite {
         if !(1..=16).contains(&suite.parallel) {
             return Err(invalid("parallel must be in 1..16"));
         }
+        let mut names = std::collections::BTreeSet::new();
+        let named = suite.cases[0].name.is_some();
         for (i, case) in suite.cases.iter().enumerate() {
+            if case.name.is_some() != named
+                || case
+                    .name
+                    .as_ref()
+                    .is_some_and(|s| !valid_name(s) || !names.insert(s))
+            {
+                return Err(invalid(&format!("cases[{i}].name: use unique nonempty names without surrounding whitespace or control characters for all cases or none")));
+            }
             case.validate()
                 .map_err(|e| invalid(&format!("cases[{i}].{e}")))?;
         }

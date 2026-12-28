@@ -187,7 +187,7 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
         ok &= batch.iter().all(|r| r["matched"] == true);
         results.extend(batch);
     }
-    let summary = json!({"matched":ok,"trials":results});
+    let summary = json!({"format_version":super::FORMAT_VERSION,"case_count":suite.cases.len(),"matched":ok,"trials":results});
     save(out.join("summary.json"), &summary)?;
     println!("{summary}");
     Ok(u8::from(!ok))
