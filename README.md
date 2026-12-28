@@ -79,6 +79,14 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 [記録・再生の手順](docs/replay.md) では、同じ動的リンク版 `/bin/save` に合成時刻とテスト用の乱数を渡し、指定した一時ファイルへの2回目の `write` だけを失敗させる。注入の発火、終了コード、元データ保全を別々に確認し、対象を初期状態に戻して `replay` する。`python3 tests/vm.py replay` で10回の再生と入力を変えた対照実験を行う。これは単一スレッドの保存テスト専用で、静的バイナリや任意のプログラム全体の再生ではない。
 
+`conc record ROOTFS TRACE --time 1700000000 --random 42 --scenario rule.json` の `rule.json` では、対象・何回目の書き込みからか・障害・注入回数の上限を指定できる。
+
+```json
+{"target":"/data/value.tmp","nth_write":2,"fault":"short_write","count":2}
+```
+
+対象は保存テスト内の `/data/attempt`・`/data/value.tmp`・`/data/value`。`ENOSPC`・`EIO` はエラーを返し、`short_write` は実際に1バイトずつ書き込んで残りをアダプター内で再試行する。アプリ自身のリトライを試す機能ではない。`fired_count` で実際の発火回数を確認する。
+
 ## AI Agent の試行を模擬する
 
 `conc trials BASE REPORT_DIR` は、信頼できる保存プログラムと BusyBox を含む同じ初期ツリーから、保存成功・保存失敗・タイムアウトの3試行を順に分岐する。各試行で `execve` の直前に親から子の実効状態を検査し、確認できない場合は実行を拒否する。失敗した保存は別の新しい分岐で再生する。`REPORT_DIR/review/data/value` に成功した変更だけを出力し、元のツリーには適用しない。[準備とレポートの読み方](docs/trials.md) を参照。任意のエージェントを実行するものではない。

@@ -1,10 +1,10 @@
-# M6 — 保存テストの入力を記録・再生する
+# M3・M6 — 保存テストに障害を注入し、入力を記録・再生する
 
 対象は破棄できるオフラインの Linux arm64 VM と、[保存プログラム](../fixtures/replay/save.c)だけ。単一プロセス・単一スレッドで動く、Alpine musl の動的リンク版を使う。通常実行でも記録・再生でも同じ `/bin/save` を起動する。プログラムに注入用の分岐はない。信頼できるテストデータと記録だけを使うこと。
 
 ## 試す
 
-Apple Silicon Mac の [VM ハーネス](../tests/vm.py)では `python3 tests/vm.py replay` を使う。[準備スクリプト](../tests/replay-assets.py)は、ホストで Alpine 3.22 の `musl` と `musl-dev`（1.2.5-r13）の SHA-256 を確認し、Clang と Rust の `rust-lld` でビルドする。別の ISO 作成手順に組み込む場合は `python3 tests/replay-assets.py ISO_ROOT` で `ISO_ROOT/replay/` を新規作成する。ゲストにはコンパイラや Python は不要。
+Apple Silicon Mac の [VM ハーネス](../tests/vm.py)では `python3 tests/vm.py replay trials` で障害注入・記録再生と M7 の呼び出しを検査する。[準備スクリプト](../tests/replay-assets.py)は、ホストで Alpine 3.22 の `musl` と `musl-dev`（1.2.5-r13）の SHA-256 を確認し、Clang と Rust の `rust-lld` でビルドする。別の ISO 作成手順に組み込む場合は `python3 tests/replay-assets.py ISO_ROOT` で `ISO_ROOT/replay/` を新規作成する。ゲストにはコンパイラや Python は不要。
 
 ゲストでは `sh /tests/replay.sh /conc` が[一連の検査](../tests/replay.sh)を行う。次は個別に確認する例。実行ごとに書き込み可能な新品のコピーを使い、記録先には rootfs の外の新しいファイルを指定する。
 
@@ -12,28 +12,47 @@ Apple Silicon Mac の [VM ハーネス](../tests/vm.py)では `python3 tests/vm.
 set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-for name in normal failure again miss; do cp -a /replay "$d/$name"; done
+for name in normal failure again miss short repeat; do
+    cp -a /replay "$d/$name"
+    chmod u+w "$d/$name" "$d/$name/data"
+done
 /conc record "$d/normal" "$d/ok.json" --time 1700000000 --random 42
 /conc record "$d/failure" "$d/fail.json" --time 1700000000 --random 42 --enospc 2 || test "$?" = 28
 /conc replay "$d/again" "$d/fail.json" || test "$?" = 28
 /conc inject "$d/miss" --time 1700000000 --random 42 --enospc 3 || test "$?" = 3
+echo '{"target":"/data/value.tmp","nth_write":2,"fault":"short_write","count":2}' >"$d/rule.json"
+/conc record "$d/short" "$d/short.json" --time 1700000000 --random 42 --scenario "$d/rule.json"
+/conc replay "$d/repeat" "$d/short.json" --scenario "$d/rule.json"
 ```
 
-`--time` は Unix 秒（符号なし 32 ビット、ナノ秒は 0）、`--random` は 0–255 のテスト用の値。いずれも明示する。`--enospc N` は `/data/value.tmp` とデバイス番号・inode が一致するファイルへの `write` のうち、N 回目だけを `ENOSPC` で失敗させる（1 起算、符号なし 32 ビット）。`inject` はこの指定が必須で、記録ファイルを作らない。
+`inject` と `record` には `--time`（Unix 秒、符号なし 32 ビット、ナノ秒は 0）と `--random`（0–255）を明示する。`inject` は末尾に `--scenario FILE` または `--enospc N` のどちらかを指定し、記録ファイルを作らない。`record` はどちらも省略すると障害を注入しない。`replay ROOTFS TRACE` は記録したシナリオを使う。末尾に `--scenario FILE` を指定すると、実行前に記録との一致も検査する。上書きはしない。
 
-`/bin/save` は時刻とサンプル番号を `/data/attempt` に残し、一時ファイルへ 2 回書き込んでから `/data/value` に rename する。最初の `/data/attempt` への書き込みは数えない。次の表は上の例の期待値。
+## シナリオと結果
+
+シナリオは通常ファイルに保存した JSON オブジェクト。次の 4 項目だけを、各 1 回指定する。
+
+- `target`：`/data/attempt`、`/data/value.tmp`、`/data/value` のいずれか。ゲスト内で対象の通常ファイルとデバイス番号・inode が一致する `write` だけを数える。シンボリックリンクは不可。
+- `nth_write`：何回目から注入するか。1 起算で、下記の再試行も 1 回と数える。
+- `fault`：`ENOSPC` または `EIO` は書き込まずに該当する errno で失敗させる。`short_write` は残りが 2 バイト以上のとき、実際に 1 バイトだけ書き、アダプターが残りを再試行する。アプリ自身の再試行を検査するものではない。
+- `count`：条件を満たす書き込みに続けて注入する回数の上限。`nth_write`、`count`、`nth_write + count - 1` はいずれも 1–4294967295。`save` は最初のエラーで終了するため、上限まで発火するとは限らない。
+
+`--enospc N` は `target` が `/data/value.tmp`、`nth_write` が N、`fault` が `ENOSPC`、`count` が 1 の短縮形。`/bin/save` は時刻とサンプル番号を `/data/attempt` に残し、一時ファイルへ 2 回書き込んでから `/data/value` に rename する。`/data/value` 自体への `write` はない。
 
 |条件|`injection`|子の `code`|`preserved`（元の内容と一致）|CLI 終了値|
 |---|---|---:|---|---:|
 |通常|`disabled`|0|false|0|
-|2 回目で失敗、またはその再生が一致|`fired`|28|true|28|
-|3 回目まで到達せず|`not-fired`|0|false|3|
+|`--enospc 2` で失敗、またはその再生が一致|`fired`|28|true|28|
+|3 回目まで到達せず、または `/data/value` が対象|`not-fired`|0|false|3|
+|`/data/attempt` の初回に `EIO`|`fired`|1|true|1|
+|上の `short_write` の例|`fired`|0|false|0|
 
-標準出力は JSON 1 行。`trace` が記録本体で、注入の有無と元ファイルの保持は別に判定する。`replay_match` は再生が一致したときだけ `true`、比較していない場合は `null`。不一致なら標準エラーに `first discrepancy:` と最初の差異を出し、4 で終了する。不一致までに発生した書き込みは取り消さない。記録時にアダプターが動作しなかった場合やログが完結しなかった場合は記録を作らない。
+標準出力は JSON 1 行。`trace` が記録本体で、`fired_count` は実際の発火回数。注入の有無と元ファイルの保持は別に判定する。上の `short_write` の例では対象への書き込み結果は 6/6、1/21、1/20、19/19 バイトの順で、`fired_count` は 2。テストでは保存結果と対象外の `/data/attempt` の両方を通常時の内容と照合する。
+
+`replay_match` は再生が一致したときだけ `true`、比較していない場合は `null`。不一致なら標準エラーに `first discrepancy:` と最初の差異を出し、4 で終了する。不一致までに発生した書き込みは取り消さない。記録時にアダプターが動作しなかった場合やログが完結しなかった場合は記録を作らない。
 
 ## 比較の範囲
 
-1. `conc.save.v1` は実行前にプログラム、アダプター、musl ローダー、`/data/value` の SHA-256 と、`/data/attempt`・`/data/value.tmp` がないことを照合する。ファイル全体のバックアップや rootfs 全体の識別ではない。
+1. `conc.save.v2` は `scenario` に注入条件（通常時は `null`）、`target` に観測対象（通常時は `/data/value.tmp`）を保存する。旧形式の記録は作り直す。実行前にプログラム、アダプター、musl ローダー、`/data/value` の SHA-256 と、`/data/attempt`・`/data/value.tmp` がないことを照合する。ファイル全体のバックアップや rootfs 全体の識別ではない。
 2. `record` は明示値と、対象の書き込みの長さ・結果（失敗は負の errno）・発火の有無を `events` に実行順で保存する。環境変数、ファイル内容、実際の乱数は保存しない。`replay` は記録から入力列を組み立て、次の要求の種類と書き込み長が一致する場合だけ入力を渡すか書き込む。発火条件は再度評価する。イベントの過不足と結果も 1 件目から比較する。
 3. 終了値と、上の `/data` の 3 ファイルの SHA-256（存在しなければ `null`）を比較する。失敗を 10 回再生するテストではこの比較に加え、ゲスト側でもハッシュと実ファイルを検査する。対照実験では初期状態、イベントの種類・長さ、乱数入力、期待終了値をそれぞれ変える。同じ桁数で乱数入力を変えると、保存に失敗して元ファイルが残っても `/data/attempt` の差異が分かる。
 

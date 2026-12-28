@@ -5,13 +5,16 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 static int log_fd = -1;
-static unsigned count, fail_at;
+static const char *target_path;
+static unsigned writes, nth, remaining;
+static int fault_errno; // Zero selects short writes when remaining > 0.
 static char *tape;
 
 static void log_event(const char *format, ...) {
@@ -27,8 +30,15 @@ static void log_event(const char *format, ...) {
 
 __attribute__((constructor)) static void start(void) {
     log_fd = open("/data/.conc-events", O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
-    if (log_fd < 0 || !getenv("CONC_NTH")) _Exit(124);
-    fail_at = strtoul(getenv("CONC_NTH"), NULL, 10);
+    target_path = getenv("CONC_TARGET");
+    if (log_fd < 0 || !target_path || !getenv("CONC_NTH") || !getenv("CONC_COUNT") ||
+        !getenv("CONC_ERRNO")) _Exit(124);
+    if (strcmp(target_path, "/data/value.tmp") && strcmp(target_path, "/data/attempt") &&
+        strcmp(target_path, "/data/value")) _Exit(124);
+    nth = strtoul(getenv("CONC_NTH"), NULL, 10);
+    remaining = strtoul(getenv("CONC_COUNT"), NULL, 10);
+    fault_errno = strtoul(getenv("CONC_ERRNO"), NULL, 10);
+    if (fault_errno && fault_errno != ENOSPC && fault_errno != EIO) _Exit(124);
     tape = getenv("CONC_TAPE");
 }
 
@@ -74,17 +84,28 @@ int rand(void) {
 ssize_t write(int fd, const void *buf, size_t size) {
     struct stat target, file;
     int saved = errno;
-    int selected = !lstat("/data/value.tmp", &target) && S_ISREG(target.st_mode) &&
+    int selected = !lstat(target_path, &target) && S_ISREG(target.st_mode) &&
                    !fstat(fd, &file) && target.st_dev == file.st_dev && target.st_ino == file.st_ino;
     errno = saved;
     if (!selected) return syscall(SYS_write, fd, buf, size);
 
-    next('W', size, NULL);
-    int fire = ++count == fail_at;
-    ssize_t result = fire ? -1 : syscall(SYS_write, fd, buf, size);
-    saved = fire ? ENOSPC : errno;
-    log_event("{\"op\":\"write\",\"size\":%zu,\"result\":%ld,\"injected\":%s}\n",
-              size, result < 0 ? -saved : result, fire ? "true" : "false");
-    errno = saved;
-    return result;
+    // Retry only our deliberate short writes, not ordinary partial I/O.
+    // Each attempt consumes its own tape entry and writes real bytes.
+    size_t done = 0;
+    for (;;) {
+        size_t left = size - done;
+        next('W', left, NULL);
+        int fire = ++writes >= nth && remaining && (fault_errno || left > 1);
+        if (fire) --remaining;
+        int fail = fire && fault_errno;
+        ssize_t result = fail ? -1 : syscall(SYS_write, fd, (const char *)buf + done, fire ? 1 : left);
+        if (fire && !fail && result != 1) _Exit(124);
+        if (result < 0) saved = fail ? fault_errno : errno;
+        log_event("{\"op\":\"write\",\"size\":%zu,\"result\":%ld,\"injected\":%s}\n",
+                  left, result < 0 ? -saved : result, fire ? "true" : "false");
+        errno = saved;
+        if (result < 0) return done ? (ssize_t)done : -1;
+        done += result;
+        if (!fire) return done;
+    }
 }

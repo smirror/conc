@@ -16,9 +16,9 @@ const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command
        conc run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
        conc plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        conc verify ROOTFS --pid HOST_PID [--config FILE] [--json]
-       conc record ROOTFS TRACE --time SECONDS --random BYTE [--enospc N]
-       conc inject ROOTFS --time SECONDS --random BYTE --enospc N
-       conc replay ROOTFS TRACE
+       conc record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       conc inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
+       conc replay ROOTFS TRACE [--scenario FILE]
        conc branch create [--copy] BASE WORKSPACE
        conc branch diff|discard WORKSPACE
        conc trials BASE REPORT_DIR
