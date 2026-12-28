@@ -4,7 +4,7 @@ Rust で Linux 向けの低レベルコンテナランタイムを自作し、**
 
 例えば、保存処理の途中でディスクが満杯になったら、元のデータは残るか。同じ初期状態から通常実行と障害を注入した実行に分け、どの操作でエラーが発生し、ファイルに何が残ったかを比較できるようにしたい。
 
-現在は M1 の最小ランタイムを実装中。指定したルートファイルシステム（`rootfs`）内でコマンドを直接実行できる。障害注入、OCI Bundle、イメージの取得・展開はまだ実装していない。
+M1 の最小ランタイムを実装した。指定したルートファイルシステム（`rootfs`）内でコマンドを直接実行できる。障害注入、OCI Bundle、イメージの取得・展開はまだ実装していない。
 
 ## 実行方法
 
@@ -52,7 +52,9 @@ sudo target/debug/conc run ./rootfs -- /bin/sh
 
 ## 実験環境
 
-macOS では `cargo test` で CLI を確認できる。`conc run` は Linux 以外ではコマンドを起動せずに終了するため、統合テストには Lima などで専用の Linux VM を用意する。
+macOS では `cargo test` で CLI を確認できる。`conc run` は Linux 以外ではコマンドを起動せずに終了する。
+
+Apple Silicon では Swift、Python 3、Rust の `aarch64-unknown-linux-musl` ターゲットと Docker Desktop 同梱の Linux カーネルを使って `python3 tests/vm.py busybox preflight` を実行できる。`--kernel PATH` でカーネルを指定できる。ホストで SHA-256 照合付きの静的 BusyBox を取得し、ネットワーク・共有ディレクトリのない一時 VM でテストする。Docker デーモンは起動しない。
 
 ## 参考資料
 

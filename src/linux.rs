@@ -11,6 +11,7 @@ use std::{
 };
 
 mod mounts;
+mod preflight;
 
 fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
     if result == -1 {
@@ -37,6 +38,7 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
     if !fs::symlink_metadata("proc").is_ok_and(|m| m.is_dir()) {
         return Err(io::Error::other("rootfs needs a real /proc directory"));
     }
+    preflight::check_host()?;
     let signals = block_signals()?;
     let mut fd: libc::c_int = -1;
     // SAFETY: all-zero fields select fork-like behavior, without shared memory or stack.
