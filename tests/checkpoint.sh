@@ -20,6 +20,50 @@ echo 40 > "$base/data/count"
 "$tera" checkpoint --help > "$tmp/help"
 grep -Fq 'tera checkpoint BASE OUT' "$tmp/help"
 
+# The same invoice utility supports normal batch use and continuation.
+# Only the count reaches the snapshot. The actual order history is outside
+# every chroot; restored balances must come from the in-memory index.
+ledger=$tmp/ledger
+history=$tmp/history.tsv
+mkdir -p "$ledger/orders"
+printf 'apple\t5\t125\npear\t3\t250\napple\t-1\t125\n' > "$history"
+printf 'pear\t1\t250\n' > "$ledger/orders/original.tsv"
+printf 'apple\t2\t110\nplum\t7\t45\n' > "$ledger/orders/a.tsv"
+printf 'pear\t-2\t250\n' > "$ledger/orders/b.tsv"
+invoice() {
+    results=$tmp/$1
+    "$tera" checkpoint "$ledger" "$results" -- /invoice --split "$history"
+    [ "$(cat "$results/snapshot/progress")" = 3 ]
+    [ ! -e "$results/snapshot/invoice.tsv" ]
+    [ ! -e "$ledger/progress" ]
+    for name in original a b; do
+        [ ! -e "$results/$name$history" ]
+        cmp "$results/snapshot/progress" "$results/$name/progress"
+        /invoice "$history" "$ledger/orders/$name.tsv" > "$tmp/full"
+        cmp "$tmp/full" "$results/$name/invoice.tsv"
+        /invoice "$ledger/orders/$name.tsv" > "$tmp/late"
+        if cmp -s "$tmp/late" "$tmp/full"; then exit 1; fi
+    done
+}
+invoice sale
+printf 'apple\t6\t720\npear\t3\t750\nplum\t7\t315\n' > "$tmp/want-sale"
+printf 'apple\t4\t500\npear\t1\t250\n' > "$tmp/returns"
+cmp "$tmp/want-sale" "$tmp/sale/a/invoice.tsv"
+cmp "$tmp/returns" "$tmp/sale/b/invoice.tsv"
+# Exchange the two input files: output must follow the order data, not the ID.
+mv "$ledger/orders/a.tsv" "$tmp/swap"
+mv "$ledger/orders/b.tsv" "$ledger/orders/a.tsv"
+mv "$tmp/swap" "$ledger/orders/b.tsv"
+invoice exchanged
+cmp "$tmp/sale/a/invoice.tsv" "$tmp/exchanged/b/invoice.tsv"
+cmp "$tmp/sale/b/invoice.tsv" "$tmp/exchanged/a/invoice.tsv"
+echo 'invoice: heap-only history, sale/returns after restore match full recomputation; swapped inputs swap results, late-only controls differ'
+echo malformed > "$ledger/orders/b.tsv"
+if "$tera" checkpoint "$ledger" "$tmp/invalid" -- /invoice --split "$history" > "$tmp/invoice-log" 2>&1; then exit 1; fi
+grep -q 'invalid order line' "$tmp/invoice-log"
+[ ! -e "$tmp/invalid" ]
+echo 'invoice: malformed order during second restore rolled back both branches'
+
 parent() { awk '/^PPid:/ {print $2}' "/proc/$1/status"; }
 
 stopped() {

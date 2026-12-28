@@ -102,7 +102,7 @@ tera verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 | 実行条件と期待値を JSON で指定して比較する | [M8 シナリオ](docs/scenarios.md) — `tera scenario test BASE suite.json REPORT`。ケースごとにファイルツリーを分岐。`diff REPORT 0001 0002` で比較し、保存アプリの記録は `replay BASE REPORT 0002 NEW_REPORT` で再生する。 |
 | 実アプリの故障時の挙動を確認する | [M9 実例](docs/apps.md) — Python の展開時に容量不足、Node.js の取得中に切断、Rust のスレッド作成時に PID 不足を発生させる。 |
 | 読み取ったデータを再生する | [M10 ファイル入力](docs/stream.md) — `tera stream record ROOTFS TRACE -- /bin/count /data/a` と `tera stream replay ROOTFS TRACE`。トレースには入力内容が入る。 |
-| 実行途中から分岐する | [M11 チェックポイント](docs/checkpoint.md) — `tera checkpoint BASE OUT -- /absolute/program`。協調する単一スレッドのアプリに限定。保持プロセスが必要で、VM 再起動後は復元できない。 |
+| 実行途中から分岐する | [M11 チェックポイント](docs/checkpoint.md) — `tera checkpoint BASE OUT -- /absolute/program`。受注集計の途中から追加注文と返品を比較する例など、協調する単一スレッドのアプリに限定。保持プロセスが必要で、VM 再起動後は復元できない。 |
 | 実モデルで修正案を比較する | [M12 ローカルエージェント](docs/agents.md) — 同一の Go 関数を2件並列で修正。各候補を個別の VM でテストして合格した1件だけを取り出す。元には適用しない。 |
 | M14 使い捨て VM で実行する | [オフライン VM](docs/isolation.md) — `python3 -B tools/isolate.py APP`。Apple Silicon ホストから Linux/arm64 の静的実行ファイルを渡す。ホスト共有や NIC は設けない。未信頼コードに対する安全性保証ではない。 |
 
