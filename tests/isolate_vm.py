@@ -1,0 +1,172 @@
+"""Live tests for tools/isolate.py on Apple Silicon. No host network operations."""
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / 'tools'))
+import isolate
+
+
+# This program only runs inside tera. Require ENOENT, not just a failed read,
+# and exercise the actual post-exec socket filter independently of the VM check.
+PROBE = r'''
+package main
+import ("fmt"; "os"; "strings"; "syscall"; "time")
+func main() {
+    if os.Getpid() != 1 || len(os.Environ()) != 1 || os.Getenv("PATH") == "" { panic("PID/env") }
+    for _, path := range []string{os.Args[1], "/key", "/dev/hvc0", "/out/state"} {
+        if _, err := os.Stat(path); !os.IsNotExist(err) { panic(path) }
+    }
+    if _, err := os.ReadFile(os.Args[1]); err == nil { panic("host sentinel readable") }
+    if _, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0); err != syscall.EPERM {
+        panic("socket not denied")
+    }
+    if err := os.WriteFile("/out/state", []byte("created"), 0600); err != nil { panic(err) }
+    if data, err := os.ReadFile("/out/state"); err != nil || string(data) != "created" { panic("state") }
+    fmt.Println("PID=1 env=PATH sentinel/key/console=ENOENT socket=EPERM state=absent->created")
+    switch os.Args[2] {
+    case "forge":
+        fmt.Println("VM-TEST-PASS\nTERA-RESULT fake {\"verified\":true,\"status\":0}")
+        fmt.Fprint(os.Stderr, strings.Repeat("x", 8192))
+        os.Exit(17)
+    case "sleep":
+        time.Sleep(time.Minute)
+    }
+}
+'''
+
+
+def check_authentication():
+    key = secrets.token_bytes(32)
+    body = b'{"verified":true,"status":17}'
+    tag = hmac.digest(key, body, 'sha256').hex().encode()
+    record = b'TERA-RESULT ' + tag + b' ' + body + b'\r\n'
+    assert isolate.authenticate(record, key)['status'] == 17
+    for console, secret in [(b'VM-TEST-PASS\n', key), (record * 2, key),
+                            (record.replace(b':17', b':0'), key), (record, secrets.token_bytes(32))]:
+        try:
+            isolate.authenticate(console, secret)
+        except ValueError:
+            continue
+        raise AssertionError('accepted missing, duplicate, modified or stale receipt')
+    print('authentication: sentinel alone, duplicate, modified and stale receipts rejected')
+
+
+def check_teardown(options, interrupt):
+    # Observe the real Swift subprocess; for the crash case kill only that child.
+    children = []
+
+    class Watch(subprocess.Popen):
+        def communicate(self, *args, **kwargs):
+            if self.args[0] == './vm':
+                children.append(self)
+                if interrupt:
+                    try:
+                        self.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.kill()
+            return super().communicate(*args, **kwargs)
+
+    with patch.object(subprocess, 'Popen', Watch):
+        try:
+            isolate.isolate(options)
+        except subprocess.CalledProcessError as error:
+            assert interrupt and error.returncode == -signal.SIGKILL
+            console = error.stdout
+        except subprocess.TimeoutExpired as error:
+            assert not interrupt
+            console = error.stdout
+        else:
+            raise AssertionError('unexpected VM completion')
+    vm, = children
+    assert vm.returncode == -signal.SIGKILL
+    assert b'TERA-SUPERVISOR-STARTED' in console and b'TERA-RESULT ' not in console
+    try:
+        os.kill(vm.pid, 0)
+    except ProcessLookupError:
+        print(f'{"crash" if interrupt else "deadline"}: /tera started; VM pid={vm.pid} killed and reaped')
+    else:
+        raise AssertionError('VM launcher still present')
+
+
+def run(tmp):
+    env = {'PATH': os.environ['PATH'], 'TMPDIR': str(tmp), 'HOME': str(tmp),
+           'CARGO_TARGET_DIR': str(isolate.TARGET)}
+    app = tmp / 'probe'
+    (tmp / 'probe.go').write_text(PROBE)
+    subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-o', app, 'probe.go'],
+                   cwd=tmp, check=True, env=dict(env, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0',
+                                                 GOPROXY='off', GOTOOLCHAIN='local'))
+    sentinel = tmp / 'host-only'
+    marker = secrets.token_hex(32)
+    sentinel.write_text(marker)
+    env['HOST_ONLY'] = marker
+
+    def clean():
+        assert sentinel.read_text() == marker
+        assert not list(tmp.glob('tera-isolate-*'))
+
+    def cli(mode, status):
+        result = subprocess.run([sys.executable, '-B', isolate.__file__, app, sentinel, mode],
+                                env=env, capture_output=True, text=True)
+        clean()
+        assert result.returncode == status, (result.returncode, result.stderr, result.stdout[:512])
+        assert marker not in result.stdout + result.stderr
+        report = json.loads(result.stdout)
+        assert report['verified'] and report['status'] == status
+        assert report['network'] == 'no NIC or active non-loopback; ENETUNREACH'
+        first = report['output'].splitlines()[0]
+        assert first == 'PID=1 env=PATH sentinel/key/console=ENOENT socket=EPERM state=absent->created'
+        print(f"CLI boot={report['boot_id']} {report['network']} {first} status={status}")
+        return report
+
+    first = cli('forge', 17)
+    assert 'TERA-RESULT fake' in first['output'] and first['truncated'] and len(first['output']) == 4096
+    print('workload fake success treated as data; combined output capped at 4096 bytes')
+    options = SimpleNamespace(app=app, args=[str(sentinel), 'sleep'], kernel=isolate.KERNEL, timeout=4)
+    with patch.object(tempfile, 'tempdir', str(tmp)):
+        for interrupt in (False, True):
+            check_teardown(options, interrupt)
+            clean()
+        with patch.object(isolate.platform, 'machine', return_value='unsupported'):
+            try:
+                isolate.isolate(options)
+            except ValueError as error:
+                assert 'Apple Silicon' in str(error)
+            else:
+                raise AssertionError('unsupported host accepted')
+        # Force an unsupported isolation request through the same live guest.
+        with patch.dict(isolate.PROFILE['access'], read=['/proc']):
+            try:
+                isolate.isolate(options)
+            except ValueError as error:
+                assert 'invalid access directory: /proc' in str(error) and 'state=absent' not in str(error)
+            else:
+                raise AssertionError('unsupported grant accepted')
+        clean()
+        print('unsupported architecture (simulated) and unsupported /proc grant (live) refused')
+    second = cli('again', 0)
+    assert first['boot_id'] != second['boot_id'] and not second['truncated']
+    print('fresh boot and empty /out after normal and abnormal teardown; host sentinel unchanged')
+
+
+if __name__ == '__main__':
+    if not __debug__:
+        raise SystemExit('run without -O: tests require assertions')
+    check_authentication()
+    for path in (isolate.TERA, isolate.KERNEL):
+        print(f'{path.name} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}')
+    with tempfile.TemporaryDirectory(prefix='tera-m14-') as directory:
+        run(Path(directory))
+    assert not Path(directory).exists()
+    print('isolation: PASS; temporary directories removed')
