@@ -3,6 +3,8 @@ use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod branch;
 #[cfg(target_os = "linux")]
+mod checkpoint;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod oci;
@@ -29,6 +31,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
        tera scenario replay BASE REPORT ID NEW_REPORT
+       tera checkpoint BASE OUT -- /absolute/program [ARG ...]
        tera stream record ROOTFS TRACE -- /bin/count INPUT ...
        tera stream replay ROOTFS TRACE
        tera [--root STATE_DIR] create|start|state|kill|delete ...";
@@ -65,13 +68,14 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),
         #[cfg(target_os = "linux")]
-        "scenario" | "stream" => {
+        "scenario" | "stream" | "checkpoint" => {
             let args = args
                 .map(|s| s.into_string().map_err(|_| usage()))
                 .collect::<io::Result<Vec<_>>>()?;
             return match verb {
                 "scenario" => scenario::cli(&args),
-                _ => stream::cli(&args),
+                "stream" => stream::cli(&args),
+                _ => checkpoint::cli(&args),
             };
         }
         #[cfg(target_os = "linux")]
