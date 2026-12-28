@@ -1,13 +1,18 @@
 //! OCI create/start split for tera's single-threaded clone3 backend.
+mod capabilities;
 mod config;
+mod devices;
+mod mounts;
+mod seccomp;
 mod state;
+mod syscalls;
 
 use config::Config;
 use serde_json::json;
 use state::State;
 use std::{
     cell::Cell,
-    ffi::OsString,
+    ffi::{CStr, CString, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -51,6 +56,9 @@ impl Init<'_> {
             parent
                 .read_exact(&mut [0])
                 .map_err(|e| io::Error::other(format!("OCI init setup failed: {e}")))?;
+            if let Some(resources) = &self.config.linux.resources {
+                resources.restrict(&self.dir, host_pid)?;
+            }
             State::save(&self.dir, &self.bundle, &self.config, host_pid)?;
             if let Some(path) = &self.pid_file {
                 let mut file = File::create_new(path)?;
@@ -87,6 +95,14 @@ impl Init<'_> {
         drop(self.lock.take());
         drop(self.parent.take());
         let mut child = self.child.take().unwrap();
+        if self.config.linux.network() {
+            // SAFETY: unshare only affects this single-threaded child. Do it
+            // before mounting sysfs so /sys/class/net sees the private network.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        mounts::apply(&self.config.mounts)?;
         let hostname = &self.config.hostname;
         // SAFETY: only the child is affected, UTS is private, and sethostname
         // reads exactly hostname.len() bytes. An empty group list needs no array.
@@ -104,6 +120,25 @@ impl Init<'_> {
             }
         }
         std::env::set_current_dir(&self.config.process.cwd)?;
+        if let Some(limit) = self.config.process.rlimits.first() {
+            let value = libc::rlimit {
+                rlim_cur: limit.soft,
+                rlim_max: limit.hard,
+            };
+            // SAFETY: a valid limit for this child only.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &value) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Fail create before publishing a PID if accept() would have no
+            // descriptor available for start under the new soft limit.
+            drop(self.listener.try_clone()?);
+        }
+        if let Some(policy) = &self.config.linux.seccomp {
+            policy.install()?;
+        }
+        if let Some(caps) = &self.config.process.capabilities {
+            caps.apply()?;
+        }
         child.write_all(b"+")?;
         child.read_exact(&mut [0])?;
         drop(child);
@@ -113,6 +148,34 @@ impl Init<'_> {
         start.write_all(b"+")?;
         self.exec_status.set(Some(start));
         Ok(())
+    }
+
+    // execvp-style search in the new root using *only* process.env. Never
+    // replace argv[0], consult the host PATH or retry ENOEXEC through a shell.
+    pub fn exec(&self, command: &CStr, exec: impl Fn(&CStr) -> io::Error) -> io::Error {
+        if command.to_bytes().starts_with(b"/") {
+            return exec(command);
+        }
+        let path = self
+            .env
+            .iter()
+            .find_map(|s| s.to_str()?.strip_prefix("PATH="))
+            .unwrap();
+        let mut error = io::Error::from_raw_os_error(libc::ENOENT);
+        for dir in path.split(':') {
+            let name = if dir.is_empty() {
+                command.to_owned()
+            } else {
+                CString::new(format!("{dir}/{}", command.to_str().unwrap())).unwrap()
+            };
+            let e = exec(&name);
+            match e.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR) => (),
+                Some(libc::EACCES) => error = e,
+                _ => return e,
+            }
+        }
+        error
     }
 
     pub fn exec_failed(&self, err: &io::Error) {
@@ -156,6 +219,7 @@ fn create(lock: File, dir: &Path, bundle: &Path, pid_file: Option<PathBuf>) -> i
         }
     })();
     if result.is_err() {
+        devices::cleanup(dir)?;
         fs::remove_dir_all(dir)?;
     }
     result
@@ -309,6 +373,7 @@ fn lifecycle(root: &Path, command: &str, mut args: impl Iterator<Item = String>)
                 }
                 process.terminate()?;
             }
+            devices::cleanup(&dir)?;
             fs::remove_dir_all(dir)
         }
         _ => unreachable!(),
@@ -379,9 +444,9 @@ pub(crate) fn cli(args: Vec<OsString>) -> io::Result<u8> {
                 "{}",
                 json!({
                     "ociVersionMin":"1.0.0", "ociVersionMax":"1.3.1",
-                    "hooks":[], "mountOptions":["nosuid","nodev","noexec"],
-                    "linux":{"namespaces":["pid","mount","uts","ipc"]},
-                    "annotations":{"org.conc.profile":"busybox-subset"},
+                    "hooks":[], "mountOptions":["nosuid","nodev","noexec","ro","strictatime"],
+                    "linux":{"namespaces":["pid","mount","uts","ipc","network"]},
+                    "annotations":{"org.terrarium.profile":"busybox-subset"},
                 })
             );
             Ok(())

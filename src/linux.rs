@@ -287,9 +287,15 @@ fn start(
         eprintln!("tera: deadline exceeded before exec");
         return Ok(124);
     }
-    // SAFETY: both vectors are null-terminated and args/vars own their strings until exec.
-    unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
-    let err = io::Error::last_os_error();
+    let exec = |path: &std::ffi::CStr| {
+        // SAFETY: both vectors are null-terminated and args/vars own their strings until exec.
+        unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        io::Error::last_os_error()
+    };
+    let err = match init {
+        Some(init) => init.exec(&args[0], exec),
+        None => exec(&args[0]),
+    };
     if let Some(init) = init {
         init.exec_failed(&err);
     }

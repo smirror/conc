@@ -1,12 +1,12 @@
 #!/bin/sh
 # Root in a disposable Linux guest, with a statically linked BusyBox.
 set -eu
-conc=${1:-/tera}
+tera=${1:-/tera}
 busybox=${2:-/bin/busybox}
 work=$(mktemp -d)
 bundle=$work/bundle
 root=$bundle/rootfs
-oci() { "$conc" --root "$work/state" --log "$work/log" --log-format json "$@"; }
+oci() { "$tera" --root "$work/state" --log "$work/log" --log-format json "$@"; }
 cleanup() {
     oci delete --force probe 2>/dev/null || :
     rm -rf "$work"
@@ -132,3 +132,120 @@ oci delete -f probe
 [ ! -e "$root/work/ready" ]
 reject state probe
 echo 'OCI create, start, state, kill, delete and rejection checks: OK'
+
+# Observe the kernel state after exec, not just the JSON accepted by create.
+cat >"$work/restricted" <<'EOF_CONFIG'
+{
+  "ociVersion":"1.3.0", "root":{"path":"rootfs"},
+  "process":{"user":{"uid":0,"gid":0},"cwd":"/work","args":["sh","/inspect"],
+    "env":["PATH=/absent:/bin"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":123,"hard":456}],
+    "capabilities":{"bounding":["CAP_CHOWN","CAP_KILL"],"effective":["CAP_KILL","CAP_CHOWN"],
+      "permitted":["CAP_CHOWN","CAP_KILL"],"inheritable":["CAP_KILL"],"ambient":["CAP_KILL"]}},
+  "mounts":[
+    {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","strictatime","mode=755","size=65536k"]},
+    {"destination":"/dev/pts","type":"devpts","source":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620","gid=5"]},
+    {"destination":"/dev/shm","type":"tmpfs","source":"shm","options":["nosuid","noexec","nodev","mode=1777","size=65536k"]},
+    {"destination":"/dev/mqueue","type":"mqueue","source":"mqueue","options":["nosuid","noexec","nodev"]},
+    {"destination":"/sys","type":"sysfs","source":"sysfs","options":["nosuid","noexec","nodev","ro"]}],
+  "linux":{
+    "resources":{"devices":[{"allow":false,"access":"rwm"}]},
+    "namespaces":[{"type":"pid"},{"type":"mount"},{"type":"network"},{"type":"ipc"},{"type":"uts"}]}
+}
+EOF_CONFIG
+cat >"$root/inspect" <<'EOF_PROBE'
+set -eu
+[ "$(ulimit -Sn)" = 123 ] && [ "$(ulimit -Hn)" = 456 ] || exit 1
+[ -c /dev/null ] && [ -c /dev/ptmx ] || exit 1
+busybox grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb):' /proc/1/status
+busybox grep -E ' /sys sysfs ro,' /proc/mounts
+busybox grep -E ' /dev/shm tmpfs ' /proc/mounts
+busybox grep -E ' /dev/mqueue mqueue ' /proc/mounts
+if busybox cat /dev/null; then echo 'device allowed'; else echo 'device denied'; fi
+EOF_PROBE
+no_group() {
+    for group in /sys/fs/cgroup/conc-oci-*; do [ ! -e "$group" ] || exit 1; done
+}
+refuse_policy() {
+    reject create -b "$bundle" --pid-file "$work/new-pid" probe
+    [ ! -e "$work/new-pid" ]
+    [ ! -e "$work/state/probe" ]
+    no_group
+    echo "OCI rejected $1: $(head -n 1 "$work/error")"
+}
+cp "$work/restricted" "$config"
+ln -s work "$root/dev"
+refuse_policy 'symlink mount target'
+rm "$root/dev"
+for change in 's/CAP_CHOWN/CAP_UNKNOWN/g' 's/CAP_KILL/CAP_SYS_ADMIN/g' \
+    's/"ambient":\["CAP_KILL"\]/"ambient":["CAP_CHOWN"]/' \
+    's/"effective":\["CAP_KILL","CAP_CHOWN"\]/"effective":[]/' \
+    's/"allow":false/"allow":true/' 's/"hard":456/"hard":12/' 's/"soft":123/"soft":3/' \
+    's/"nodev","ro"/"nodev","rw"/' 's/"network"/"network","path":"\/proc\/1\/ns\/net"/'; do
+    sed "$change" "$work/restricted" >"$config"
+    refuse_policy "$change"
+done
+cp "$work/restricted" "$config"
+reject create -b "$bundle" --pid-file "$work/missing/pid" probe
+[ ! -e "$work/state/probe" ]
+no_group
+for access in allowed denied; do
+    if [ "$access" = allowed ]; then sed '/"resources":/d' "$work/restricted" >"$config"
+    else cp "$work/restricted" "$config"; fi
+    oci create -b "$bundle" --pid-file "$work/new-pid" probe >"$work/inspect" 2>"$work/device-error"
+    pid=$(cat "$work/new-pid")
+    net=$(readlink "/proc/$pid/ns/net")
+    host_net=$(readlink /proc/self/ns/net)
+    [ "$net" != "$host_net" ]
+    oci start probe
+    wait_state stopped
+    oci delete probe
+    rm "$work/new-pid"
+    no_group
+    cat "$work/inspect"
+    for cap in Prm Eff Bnd; do grep -Eq "^Cap$cap:[[:space:]]*0+21$" "$work/inspect"; done
+    for cap in Inh Amb; do grep -Eq "^Cap$cap:[[:space:]]*0+20$" "$work/inspect"; done
+    grep -qx "device $access" "$work/inspect"
+    if [ "$access" = denied ]; then grep 'Operation not permitted' "$work/device-error"; fi
+done
+# sh exists in /bin; a missing PATH entry must not fall back to it.
+sed 's|PATH=/absent:/bin|PATH=/absent|' "$work/restricted" >"$config"
+oci create -b "$bundle" probe 2>"$work/exec-error"
+reject start probe
+grep 'execve:' "$work/error"
+wait_state stopped
+oci delete probe
+no_group
+echo 'OCI post-exec capabilities, NOFILE, PATH, network, mounts, device filter and rollback: OK'
+
+# Same executable and writable directory. Vary only the masked comparison for
+# mkdirat(dirfd, path, mode); BusyBox requests 0777 before umask.
+cat >"$work/filter" <<'EOF_FILTER'
+{
+  "ociVersion":"1.3.0", "root":{"path":"rootfs"},
+  "process":{"user":{"uid":0,"gid":0},"cwd":"/work","args":["busybox","mkdir","created"],
+    "env":["PATH=/bin"],"capabilities":{"bounding":[]}},
+  "linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"ipc"},{"type":"uts"}],
+    "seccomp":{"defaultAction":"SCMP_ACT_ERRNO","architectures":["SCMP_ARCH_AARCH64"],"syscalls":[
+      {"action":"SCMP_ACT_ALLOW","names":["prctl","capset","accept4","read","write","recvfrom","sendto","close","execve","exit_group","set_tid_address","rt_sigaction","rt_sigprocmask","getuid","geteuid","getgid","getegid","getpid","getppid","brk","mmap","mprotect","munmap","ioctl","writev","fcntl","getrandom","fstat","newfstatat","exit"]},
+      {"action":"SCMP_ACT_ALLOW","names":["mkdirat"],"args":[{"index":2,"op":"SCMP_CMP_MASKED_EQ","value":511,"valueTwo":511}]}
+    ]}}
+}
+EOF_FILTER
+for change in 's/SCMP_CMP_MASKED_EQ/SCMP_CMP_NE/' 's/mkdirat/not_a_syscall/' 's/SCMP_ARCH_AARCH64/SCMP_ARCH_X86/' 's/SCMP_ACT_ERRNO/SCMP_ACT_ALLOW/'; do
+    sed "$change" "$work/filter" >"$config"
+    refuse_policy "$change"
+done
+for mode in 511 0; do
+    sed "s/\"valueTwo\":511/\"valueTwo\":$mode/" "$work/filter" >"$config"
+    oci create -b "$bundle" probe 2>"$work/seccomp-error"
+    oci start probe
+    wait_state stopped
+    oci delete probe
+    if [ "$mode" = 511 ]; then
+        rmdir "$root/work/created"
+    else
+        [ ! -e "$root/work/created" ]
+        grep 'Operation not permitted' "$work/seccomp-error"
+    fi
+done
+echo 'OCI seccomp argument match/mismatch and unsupported policy rejection: OK'

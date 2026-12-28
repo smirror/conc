@@ -1,7 +1,7 @@
 #!/bin/sh
 # Guest only. Run the upstream TAP suites and an independent shim comparison.
 set -eu
-conc=${1:-/tera}
+tera=${1:-/tera}
 busybox=${2:-/bin/busybox}
 export PATH=/tests/oci/bin:$PATH
 work=$(mktemp -d /tmp/conc-oci.XXXXXX)
@@ -53,7 +53,7 @@ echo "runtime-tools lifecycle profile: $profile"
 failed=0
 validate() {
     code=0
-    RUNTIME=$conc timeout -s KILL 35 "/tests/oci/validation/$1" >tap 2>errors || code=$?
+    RUNTIME=$tera timeout -s KILL 35 "/tests/oci/validation/$1" >tap 2>errors || code=$?
     # tap-go exits zero even on 'not ok'. Require the full pinned plan and
     # reject skips, missing tests, bailouts and setup/cleanup errors on stderr.
     if [ "$code" = 0 ] && [ ! -s errors ] && awk -v count="$2" -v suite="$1" '
@@ -112,7 +112,7 @@ check_exit() {
     [ ! -e "$root/proc/1" ]
     if grep -F " $root" /proc/self/mountinfo; then exit 1; fi
 }
-"$conc" run "$root" -- /bin/sh /probe </dev/null >direct &
+"$tera" run "$root" -- /bin/sh /probe </dev/null >direct &
 runner=$!
 wait_ready direct
 set -- $(cat "/proc/$runner/task/$runner/children")
@@ -140,7 +140,7 @@ until [ -S "$CONTAINERD_ADDRESS" ]; do
 done
 ctr --timeout 5s version
 ctr --timeout 35s run --rm --config "$work/config.json" --runtime io.containerd.runc.v2 \
-    --runc-binary="$conc" --runc-root="$work/runtime" --pid-file "$work/pid" probe \
+    --runc-binary="$tera" --runc-root="$work/runtime" --pid-file "$work/pid" probe \
     </dev/null >shim &
 runner=$!
 wait_ready shim
@@ -148,7 +148,7 @@ pid=$(cat pid)
 [ "$pid" -gt 1 ] && [ "$root" -ef "/proc/$pid/root" ] || exit 1
 ctr --timeout 5s tasks list >tasks
 grep -E "^probe[[:space:]]+$pid[[:space:]]+RUNNING" tasks
-"$conc" --root "$runtime_root" state probe >running.json
+"$tera" --root "$runtime_root" state probe >running.json
 grep -Eq '"status"[[:space:]]*:[[:space:]]*"running"' running.json
 grep -Eq "\"pid\"[[:space:]]*:[[:space:]]*$pid([^0-9]|$)" running.json
 ctr --timeout 5s tasks kill --signal TERM probe
@@ -159,7 +159,7 @@ ctr --timeout 5s containers list -q >containers
 [ ! -s tasks ]
 [ ! -s containers ]
 [ ! -e "$runtime_root/probe" ]
-if "$conc" --root "$runtime_root" state probe >after 2>&1; then
+if "$tera" --root "$runtime_root" state probe >after 2>&1; then
     echo 'runtime state still queryable after delete' >&2
     exit 1
 fi
