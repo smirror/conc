@@ -10,6 +10,8 @@ use std::{
     path::Path,
 };
 
+mod mounts;
+
 pub(super) struct Mapping(libc::uid_t, libc::gid_t);
 
 impl Mapping {
@@ -67,16 +69,7 @@ pub(super) fn available() -> io::Result<()> {
 }
 
 fn allow_dir(rules: &OwnedFd, path: &Path, rights: u64) -> io::Result<()> {
-    if path.canonicalize().as_deref().ok() != Some(path) {
-        return Err(io::Error::other(format!(
-            "grant must name an existing non-symlink directory: {}",
-            path.display()
-        )));
-    }
-    let dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)?;
+    let dir = mounts::open_dir(path)?;
     let rule = Beneath {
         allowed: rights,
         parent: dir.as_raw_fd(),
@@ -213,6 +206,7 @@ impl Receipt {
 }
 
 pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result<Receipt> {
+    mounts::protect(access)?;
     let mut installed = Receipt::default();
     let attr = Ruleset {
         fs: HANDLED_FS,
