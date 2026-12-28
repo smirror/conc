@@ -22,6 +22,18 @@ pub(super) fn enter() -> io::Result<()> {
         )?;
         // Re-enter the new bind mount, not the directory underneath it.
         env::set_current_dir(env::current_dir()?)?;
+        // A new user namespace must still see the original proc mount when the
+        // kernel checks whether a fresh procfs would expose more of the system.
+        check(
+            libc::mount(
+                c"proc".as_ptr(),
+                c"proc".as_ptr(),
+                c"proc".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
+                ptr::null(),
+            ) as _,
+            "mount /proc",
+        )?;
         // pivot_root(2)'s stacked-mount idiom avoids writing a put_old directory.
         check(
             libc::syscall(libc::SYS_pivot_root, here, here),
@@ -31,17 +43,7 @@ pub(super) fn enter() -> io::Result<()> {
             libc::umount2(here, libc::MNT_DETACH) as _,
             "detach old root",
         )?;
-        env::set_current_dir("/")?;
-        check(
-            libc::mount(
-                c"proc".as_ptr(),
-                c"/proc".as_ptr(),
-                c"proc".as_ptr(),
-                libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
-                ptr::null(),
-            ) as _,
-            "mount /proc",
-        )
+        env::set_current_dir("/")
     }
 }
 

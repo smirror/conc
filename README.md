@@ -8,7 +8,7 @@ Rust で Linux 向けの低レベルコンテナランタイムを自作し、**
 
 ## 実行方法
 
-**破棄できる Linux VM で、信頼できるプログラムだけを使うこと。** 現時点では実行ユーザーの権限とネットワークをホストと共有し、`rootfs` への書き込みも残る。未信頼コードを安全に実行するための環境ではない。
+**破棄できる Linux VM で、信頼できるプログラムだけを使うこと。** 既定では実行ユーザーの権限とネットワークをホストと共有し、`rootfs` への書き込みも残る。未信頼コードを安全に実行するための環境ではない。
 
 Linux 5.9 以降で `clone3`、`close_range`、各 Namespace とマウント操作が利用できる環境を用意する。以下は静的リンク版 BusyBox が `/bin/busybox` にある場合の例。ビルドは一般ユーザーで行う。
 
@@ -56,6 +56,16 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 - `scratch_bytes`: 既存の `/scratch` ディレクトリに容量制限付きの一時 tmpfs をマウントする。容量はページ単位。終了時に消えるため、テスト中に保存結果を確認する。
 - `timeout_ms`: 起動後の制限時間。超過すると PID 1 を停止・回収して 124 を返す。アプリ自身の終了 124 とは標準エラーの `deadline exceeded` で区別する。
 - `service`: 新しい Network Namespace にループバックだけを用意する。`127.0.0.1` の指定ポートで HTTP リクエストに `ok` を返す。応答遅延または応答前の切断を選択できる。`dns` は `127.0.0.1:53` で `conc.test` の A レコードだけを返す。外部サービスへの転送やホストのネットワーク設定変更は行わない。
+
+## 明示した権限だけで実行する
+
+`access` を指定すると、空の許可リストから始める。例は rootless で `/input` を読み、`/out` に結果を書き、`/bin` 以下を実行できる設定。動的リンクの場合はローダーのディレクトリも `execute` に追加する。`write` と `execute` は読み取りを含む。対象は既存の実ディレクトリで、シンボリックリンクや `/`、`/proc` は指定できない。
+
+```json
+{"access":{"rootless":true,"read":["/input"],"write":["/out"],"execute":["/bin"]}}
+```
+
+非特権ユーザーからの実行は User Namespace で呼び出し元の UID/GID だけを 0 にマップする。Linux Capabilities の上限を空にし、`no_new_privs`、Landlock ABI 4 以上、seccomp を適用する。通信は専用 Network Namespace 内に限り、`service` がある場合だけ指定したループバックの TCP サービスへの接続を許す。このモードで UDP DNS は非対応。制約を強制できない場合は起動しない。継承した標準入出力は対象外で、ファイルのメタデータも隠さない。`python3 tests/vm.py access` で権限の付与・拒否を試せる。
 
 ## 特定の書き込みの失敗と再生
 

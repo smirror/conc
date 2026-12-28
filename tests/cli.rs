@@ -20,7 +20,8 @@ fn planning_does_not_require_a_live_rootfs() {
     assert!(output.status.success());
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan[0]["operation"], "clone3");
-    assert_eq!(plan[1]["target"], "/does/not/exist");
+    assert_eq!(plan[1]["target"], "/proc");
+    assert_eq!(plan[2]["target"], "/does/not/exist");
 }
 
 #[test]

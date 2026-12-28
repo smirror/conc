@@ -2,7 +2,7 @@ use std::{fs, io, ptr};
 
 // Probe with invalid operands: do not create a process, send a signal or close fds.
 // A seccomp filter may also reject the real operation; never skip its error check.
-pub(super) fn check_host() -> io::Result<()> {
+pub(super) fn check_host(rootless: bool) -> io::Result<()> {
     for ns in ["pid", "mnt", "ipc", "uts"] {
         fs::read_link(format!("/proc/self/ns/{ns}"))
             .map_err(|e| io::Error::other(format!("cannot inspect {ns} namespace: {e}")))?;
@@ -14,7 +14,7 @@ pub(super) fn check_host() -> io::Result<()> {
         .and_then(|s| u64::from_str_radix(s.trim(), 16).ok())
         .ok_or_else(|| io::Error::other("cannot inspect effective capabilities"))?;
     const CAP_SYS_ADMIN: u64 = 1 << 21;
-    if caps & CAP_SYS_ADMIN == 0 {
+    if !rootless && caps & CAP_SYS_ADMIN == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "namespace creation needs CAP_SYS_ADMIN",

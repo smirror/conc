@@ -1,0 +1,220 @@
+//! Opt-in capability profile. Requires Landlock ABI 4, including TCP controls.
+use super::check;
+use crate::plan::{Access, Service};
+use std::{
+    fs, io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::OpenOptionsExt,
+    },
+    path::Path,
+};
+
+pub(super) struct Mapping(libc::uid_t, libc::gid_t);
+
+impl Mapping {
+    pub fn caller() -> Self {
+        // SAFETY: these calls have no arguments or preconditions.
+        unsafe { Self(libc::geteuid(), libc::getegid()) }
+    }
+    pub fn install(&self) -> io::Result<()> {
+        fs::write("/proc/self/setgroups", "deny")?;
+        fs::write("/proc/self/uid_map", format!("0 {} 1", self.0))?;
+        fs::write("/proc/self/gid_map", format!("0 {} 1", self.1))
+    }
+}
+
+// Linux UAPI <linux/landlock.h>. ABI 4 handles filesystem bits 0..14;
+// do not grant device creation, sockets, FIFOs, or execution on writable paths.
+const EXECUTE: u64 = 1;
+const READ: u64 = (1 << 2) | (1 << 3);
+const WRITE: u64 =
+    (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 14);
+const HANDLED_FS: u64 = (1 << 15) - 1;
+const TCP_CONNECT: u64 = 2;
+
+#[repr(C)]
+struct Ruleset {
+    fs: u64,
+    net: u64,
+}
+#[repr(C, packed)]
+struct Beneath {
+    allowed: u64,
+    parent: i32,
+}
+#[repr(C)]
+struct Port {
+    allowed: u64,
+    port: u64,
+}
+
+pub(super) fn available() -> io::Result<()> {
+    // SAFETY: VERSION query takes no attributes.
+    let abi = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<Ruleset>(),
+            0usize,
+            1u32,
+        )
+    };
+    check(abi, "Landlock ABI query")?;
+    if abi < 4 {
+        return Err(io::Error::other("access requires Landlock ABI >= 4"));
+    }
+    Ok(())
+}
+
+fn allow_dir(rules: &OwnedFd, path: &Path, rights: u64) -> io::Result<()> {
+    if path.canonicalize().as_deref().ok() != Some(path) {
+        return Err(io::Error::other(format!(
+            "grant must name an existing non-symlink directory: {}",
+            path.display()
+        )));
+    }
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)?;
+    let rule = Beneath {
+        allowed: rights,
+        parent: dir.as_raw_fd(),
+    };
+    // SAFETY: PATH_BENEATH accepts this packed structure; both fds are live.
+    unsafe {
+        check(
+            libc::syscall(libc::SYS_landlock_add_rule, rules.as_raw_fd(), 1, &rule, 0),
+            "Landlock path grant",
+        )
+    }
+}
+
+pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result<()> {
+    let attr = Ruleset {
+        fs: HANDLED_FS,
+        net: 3,
+    };
+    // SAFETY: create_ruleset receives an ABI-4 attribute of exactly this size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &attr,
+            std::mem::size_of_val(&attr),
+            0,
+        )
+    };
+    check(fd, "Landlock ruleset")?;
+    // SAFETY: success returned a newly owned file descriptor.
+    let rules = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    for (paths, rights) in [
+        (&access.read, READ),
+        (&access.write, READ | WRITE),
+        (&access.execute, READ | EXECUTE),
+    ] {
+        for path in paths {
+            allow_dir(&rules, path, rights)?;
+        }
+    }
+    if let Some(service) = service {
+        let rule = Port {
+            allowed: TCP_CONNECT,
+            port: service.port.into(),
+        };
+        // SAFETY: NET_PORT accepts a pair of u64s, port in host byte order.
+        unsafe {
+            check(
+                libc::syscall(libc::SYS_landlock_add_rule, rules.as_raw_fd(), 2, &rule, 0),
+                "Landlock TCP grant",
+            )?;
+        }
+    }
+    // SAFETY: only the single-threaded workload child is affected. Before exec,
+    // empty the capability bounding set, disable root's implicit privileges and
+    // disallow future privilege gains. No lowering of these restrictions on error.
+    unsafe {
+        for n in 0..64 {
+            if libc::prctl(libc::PR_CAPBSET_DROP, n, 0, 0, 0) < 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINVAL) {
+                    break;
+                }
+                return Err(e);
+            }
+        }
+        const NOROOT_LOCKED: i32 = 3;
+        check(
+            libc::prctl(libc::PR_SET_SECUREBITS, NOROOT_LOCKED, 0, 0, 0) as _,
+            "lock securebits",
+        )?;
+        check(
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as _,
+            "no_new_privs",
+        )?;
+        check(
+            libc::syscall(libc::SYS_landlock_restrict_self, rules.as_raw_fd(), 0),
+            "apply Landlock",
+        )?;
+    }
+    filter_sockets(service.is_some())
+}
+
+// Landlock limits TCP ports, not other socket types. In a private network
+// namespace only the loopback fixture is present. Refuse all other new sockets.
+fn filter_sockets(tcp: bool) -> io::Result<()> {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => 0xc00000b7,
+        "x86_64" => 0xc000003e,
+        _ => return Err(io::Error::other("unsupported access profile architecture")),
+    };
+    let insn = |code: u32, jt, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let load = |offset| insn(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, offset);
+    let equal = |value, yes, no| insn(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, yes, no, value);
+    let deny = insn(
+        libc::BPF_RET,
+        0,
+        0,
+        libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+    );
+    let allow = insn(libc::BPF_RET, 0, 0, libc::SECCOMP_RET_ALLOW);
+    // seccomp_data: nr at 0, arch at 4, arguments at 16/24 on supported ABIs.
+    let mut program = vec![load(4), equal(arch, 1, 0), deny, load(0)];
+    for nr in [libc::SYS_io_uring_setup, libc::SYS_setns, libc::SYS_unshare] {
+        program.extend([equal(nr as _, 0, 1), deny]);
+    }
+    program.extend([equal(libc::SYS_socket as _, 1, 0), allow]);
+    if tcp {
+        program.extend([
+            load(16),
+            equal(libc::AF_INET as _, 1, 0),
+            deny,
+            load(24),
+            insn(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, 0, 0, 0xf),
+            equal(libc::SOCK_STREAM as _, 0, 1),
+            allow,
+        ]);
+    }
+    program.push(deny);
+    let filter = libc::sock_fprog {
+        len: program.len() as _,
+        filter: program.as_mut_ptr(),
+    };
+    // SAFETY: the kernel copies the complete instruction array during prctl.
+    unsafe {
+        check(
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER,
+                &filter,
+                0,
+                0,
+            ) as _,
+            "socket filter",
+        )
+    }
+}

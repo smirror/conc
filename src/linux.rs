@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod access;
 mod group;
 mod mounts;
 mod preflight;
@@ -43,7 +44,13 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
     if !fs::symlink_metadata("proc").is_ok_and(|m| m.is_dir()) {
         return Err(io::Error::other("rootfs needs a real /proc directory"));
     }
-    preflight::check_host()?;
+    let rootless = request.config.access.as_ref().is_some_and(|a| a.rootless);
+    preflight::check_host(rootless)?;
+    if let Some(profile) = &request.config.access {
+        profile.validate(request.config.service.as_ref())?;
+        access::available()?;
+    }
+    let mapping = rootless.then(access::Mapping::caller);
     let signals = block_signals()?;
     let mut fd: libc::c_int = -1;
     // SAFETY: all-zero fields select fork-like behavior, without shared memory or stack.
@@ -53,7 +60,10 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
         | libc::CLONE_NEWNS
         | libc::CLONE_NEWIPC
         | libc::CLONE_PIDFD) as u64;
-    if request.config.service.is_some() {
+    if rootless {
+        args.flags |= libc::CLONE_NEWUSER as u64;
+    }
+    if request.config.service.is_some() || request.config.access.is_some() {
         args.flags |= libc::CLONE_NEWNET as u64;
     }
     args.pidfd = (&mut fd as *mut libc::c_int) as u64;
@@ -67,7 +77,7 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
         "clone3 (requires Linux namespace support and CAP_SYS_ADMIN)",
     )?;
     if pid == 0 {
-        let code = match start(&request) {
+        let code = match start(&request, mapping) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("conc: {err}");
@@ -87,7 +97,10 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
     )
 }
 
-fn start(request: &Run) -> io::Result<u8> {
+fn start(request: &Run, mapping: Option<access::Mapping>) -> io::Result<u8> {
+    if let Some(mapping) = mapping {
+        mapping.install()?;
+    }
     // SAFETY: these operations affect only the new process and its private fd table.
     unsafe {
         check(
@@ -105,6 +118,9 @@ fn start(request: &Run) -> io::Result<u8> {
     }
     if let Some(service) = &request.config.service {
         service::start(service)?;
+    }
+    if let Some(profile) = &request.config.access {
+        access::restrict(profile, request.config.service.as_ref())?;
     }
     // SAFETY: sigemptyset initializes the mask before it is installed.
     unsafe {
