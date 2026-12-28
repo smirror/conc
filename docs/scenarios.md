@@ -37,3 +37,25 @@ tera scenario replay BASE REPORT 0002 REPLAY_REPORT
 - 不一致は `result.json` の `change_mismatches` にパス・判定項目・期待値・観測値を残し、試行と全体の `matched` が `false`、コマンドの終了値が1になる。差分の欠落と余分な変更は、それぞれ観測値または期待値が `null` になる。不正な指定は終了2。
 
 検証: `python3 tests/vm.py scenario`。正常、障害、同じ・異なる結果、記録改変、期待外れ、不正設定、分岐破棄と元ファイルの保持を確認する。
+
+## M16 — 実行前後のレポートを比較する
+
+`diff` は同じ実行の中で2試行を見る。`compare` は2回の `test` が作ったレポート全体を試行IDで対応付ける。たとえば、コードを変更する前後の rootfs で同じシナリオを試す。
+
+```sh
+# Linux VM 内。期待外れ（終了1）でも完了したレポートは比較できる。
+tera scenario test BASE_V1 suite.json before
+tera scenario test BASE_V2 suite.json after
+# 完成した2ディレクトリを持ち帰れば、ここだけ macOS で実行してもよい。
+tera scenario compare before after
+```
+
+`compare` はレポートを読むだけで、アプリの起動、外部への問い合わせ、root 権限は不要。時間と一覧の並び順は無視する。同じIDで `case.json` が異なるときは `case_changed` とし、設定変更をアプリの回帰と混同しない。定義順でIDが付くため、ケースを並べ替えた場合は別条件として扱う。
+
+| 終了値 | 意味 |
+|---|---|
+| 0 | `equal: true`。比較対象はすべて一致。両方で同じテストが失敗している場合も含む。 |
+| 1 | 差異あり。`differences` に `id` と `kind` を出力する。期待一致から不一致は `regression`、逆は `fixed`、合否が同じで結果が異なると `changed`。ほかに `case_changed`、`added`、`removed`。改善でも終了1。 |
+| 2 | 読み込み不可、概要と結果の不整合、記録や標準出力・エラーのハッシュ不一致など。標準エラーに原因を出し、比較結果は出さない。 |
+
+結果の違いは `fields`、ファイル差分や内容が変わったパスは `paths` で確認する。内容そのものは表示しない。比較対象は保存された結果であり、両実行で変更のなかった元ツリー全体の一致を示すものではない。`replay` 単体の出力先ではなく `summary.json` を含むレポート一式を渡す。チェックサムは署名ではないので信頼済みで、比較中に変更されないものを使う。

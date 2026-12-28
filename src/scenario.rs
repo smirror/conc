@@ -1,5 +1,6 @@
 //! Each trial gets a fresh OverlayFS view. Never run the namespace supervisor
 //! in this (possibly multithreaded) coordinator: it changes cwd and signals.
+use crate::compare::digest;
 use crate::{
     plan::Config,
     replay::Scenario,
@@ -7,7 +8,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io,
@@ -20,7 +20,7 @@ use std::{
 
 mod checks;
 
-const USAGE: &str = "tera scenario test BASE SPEC NEW_REPORT | diff REPORT ID ID | replay BASE REPORT ID NEW_REPORT";
+const USAGE: &str = "tera scenario test BASE SPEC NEW_REPORT | diff REPORT ID ID | compare BEFORE AFTER | replay BASE REPORT ID NEW_REPORT";
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned())
 }
@@ -124,12 +124,6 @@ fn load(dir: &Path) -> io::Result<Value> {
         dir.join("result.json"),
     )?)?)
 }
-fn digest(path: &Path) -> io::Result<String> {
-    let mut h = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut h)?;
-    Ok(format!("{:x}", h.finalize()))
-}
-
 fn trial(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<bool> {
     save(dir.join("case.json"), case)?;
     save(dir.join("config.json"), &case.config)?;
