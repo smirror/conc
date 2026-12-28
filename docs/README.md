@@ -1,6 +1,6 @@
 # terrarium の使い方
 
-[概要と最初のビルド](../README.md) · [検証コマンド](testing.md) · [実装済みの範囲](milestones.md) · [次の実装候補](../ROADMAP.md)
+[概要と最初のビルド](../README.md) · [検証コマンド](testing.md) · [実装済みの範囲](milestones.md) · [開発状況](../ROADMAP.md)
 
 `tera` は Linux 用の実行コマンド。macOS でも実行計画の表示と既存レポートの比較はできる。アプリを実行するときは、信頼済みの入力と破棄可能な Linux VM を使う。
 
@@ -18,7 +18,9 @@
 | 実際に適用された制限を調べる | [verify / run --audit](runtime.md#制限が有効か確かめる) | 既存プロセスからは確かめられない設定もある |
 | 入力を保護し出力先だけ書き込み可にする | [access と rootless](access.md) | Landlock、マウント、ファイル権限の条件あり |
 | 障害に対する実際の挙動を見る | [Python / Node.js / Rust](apps.md) | 容量不足、切断、スレッド作成失敗を別々に試す |
+| ケースの形式と内容だけを調べる | [scenario check](scenarios.md#実行前の検査m18) | macOS / Linux。権限・実行環境は検査しない |
 | ケースを繰り返し実行する | [scenario test / diff](scenarios.md) | JSON のケース定義、OverlayFS、変更されないベース |
+| 環境差とアプリの回帰を区別する | [名前付き比較と監査](scenarios.md#実効制約とアプリの失敗を区別するm20) | `audit: true` で取得した比較可能なレポート |
 | AI の試行をモデルなしで確認する | [trials](trials.md) | 保存成功・失敗・期限超過の固定3試行 |
 | 実モデルから修正案を得る | [ローカルエージェント](agents.md) | Apple Silicon、ローカルモデル。編集範囲は Go の算術式 |
 | 静的実行ファイルを VM に渡す | [隔離の手順・脅威モデル](isolation.md) | Apple Silicon と Linux/arm64 の実行ファイル |

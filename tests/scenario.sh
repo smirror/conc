@@ -89,6 +89,14 @@ named "$b,$a"
 run test "$base" "$work/names" "$work/ba" >/dev/null
 run compare --regressions-only "$work/ab" "$work/ba" | grep -Fq '"equal":true'
 [ ! -e "$work/literal" ]
+# A settings change follows the same name to a different directory in each round.
+sed 's/"timeout_ms":2000/"timeout_ms":2100/' "$work/names" > "$work/changed-names"
+run test "$base" "$work/changed-names" "$work/changed-ba" >/dev/null
+expect compare "$work/ab" "$work/changed-ba"
+[ "$code" = 1 ]
+grep -Fq '"after_id":"0003","before_id":"0004","fields":["config"],"id":"0004","kind":"case_changed","name":"check","repetition":2' "$work/result"
+expect compare --regressions-only "$work/ab" "$work/changed-ba"
+[ "$code" = 2 ]
 named "$a"
 run test "$base" "$work/names" "$work/a" >/dev/null
 expect compare "$work/a" "$work/ba"

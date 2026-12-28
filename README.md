@@ -4,7 +4,7 @@
 
 たとえば、同じ 128 KiB のファイルを、空き容量が十分な領域と 64 KiB の領域にコピーします。終了値だけでなく、元のファイルが壊れていないか、余分なファイルが残っていないかも検査できます。
 
-[使い方一覧](docs/README.md) · [動作検証](docs/testing.md) · [実装済みの範囲](docs/milestones.md) · [次の実装候補](ROADMAP.md)
+[使い方一覧](docs/README.md) · [動作検証](docs/testing.md) · [実装済みの範囲](docs/milestones.md) · [開発状況](ROADMAP.md)
 
 ## まず試す
 
@@ -16,16 +16,17 @@ Rust と Cargo があれば、リポジトリ直下で次の例を実行でき�
 cargo build --locked
 ./target/debug/tera --help
 ./target/debug/tera explain ./rootfs -- /bin/busybox ps
+./target/debug/tera scenario check examples/scratch.json
 ```
 
-`explain` は、どの名前空間を分離し、どこをルートにするかを理由付きで表示します。`plan` に置き換えると JSON になります。どちらもアプリを起動しません。
+`explain` は、どの名前空間を分離し、どこをルートにするかを理由付きで表示します。`plan` に置き換えると JSON になります。どちらもアプリを起動しません。`scenario check` はシナリオの設定と期待値の組み合わせを検査します。`runtime_checked: false` は、実行環境の検査をまだ行っていないという意味です。
 
 ### 2. 容量不足を再現する
 
 **実行には、破棄できる Linux VM と信頼できるプログラムを使ってください。** 通常の `run` は既定で実行ユーザーの権限とネットワークを共有し、`rootfs` への変更も残ります。未信頼コードを安全に実行する保証はありません。
 
 - **Apple Silicon Mac**：[実験環境](docs/testing.md#実験環境)を準備し、`python3 -B tests/vm.py faults` を実行します。使い捨て VM 内で正常時と容量不足時を比較し、通信・メモリ・期限の障害も試します。
-- **手元の Linux VM**：[コピーの実験手順](docs/runtime.md#容量不足を比較する)に沿って [サンプル JSON](examples/scratch.json) を実行します。試行ごとのレポートを手元に残せます。
+- **手元の Linux VM**：[コピーの実験手順](docs/runtime.md#容量不足を比較する)に沿って [サンプル JSON](examples/scratch.json) を実行します。各ケースの `audit: true` により、起動直前に実際の容量と期限を確認し、判定根拠をレポートに残せます。
 
 ### 3. 結果を比較する
 
@@ -35,7 +36,7 @@ cargo build --locked
 | 変更前後で、どの試行の結果が変わったか | `tera scenario compare BEFORE AFTER` |
 | 以前は合格した試行が新たに失敗したか | `tera scenario compare --regressions-only BEFORE AFTER` |
 
-`compare` は macOS でも利用できます。アプリを再実行せず、完成したレポートを読み取ります。[判定・終了値と CI での使い方](docs/scenarios.md#m16--実行前後のレポートを比較する)
+`compare` は macOS でも利用できます。アプリを再実行せず、完成したレポートを読み取ります。名前付きのケースは並べ替えても同じ名前と反復番号で比較します。実効上限が変わったときは `environment_changed`、監査で確認できない項目が生じたときは `audit_unknown` とし、アプリの回帰と区別します。[判定・終了値と CI での使い方](docs/scenarios.md#m16--実行前後のレポートを比較する)
 
 ## 目的別の入口
 

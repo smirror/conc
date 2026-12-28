@@ -1,6 +1,6 @@
 # テストと検証の手順
 
-[使い方一覧](README.md) · [工程ごとの完了条件](milestones.md) · [次の実装候補](../ROADMAP.md)
+[使い方一覧](README.md) · [工程ごとの完了条件](milestones.md) · [開発状況](../ROADMAP.md)
 
 リポジトリ直下で実行する。手元の CLI、Linux での実動作、追加の VM・モデル試験を区別する。`cargo test` の合格だけでは Namespace や cgroup の動作は確認できない。
 
@@ -17,10 +17,13 @@
 ## 1. ローカルの確認
 
 ```sh
+python3 -B tools/check_docs.py
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+[Rust ワークフロー](../.github/workflows/rust.yml) は `main` 向け PR、`main` と検証用 `ci-check/**` への push のうち、依存定義・ソース・テスト・ガイドや例・検査自身の変更で起動する。Linux と macOS の双方で相対リンク・見出し・JSON と CLI を検査し、Linux で整形・Clippy も確認する。チェックアウトへの書き戻しや特権実行は行わない。Actions の実績は対象コミットのチェックで確認する。
 
 Linux ターゲット導入済みなら、macOS で通常のビルド対象にならないコードも確認する。
 
@@ -38,17 +41,18 @@ cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D wa
 | 資源・権限 | `limits constraints policy access` | 親 cgroup、監査時の期限、rootless、読み書きと通信の拒否 |
 | 障害と実アプリ | `faults apps` | 正常時との比較、元データの保全 |
 | 分岐と保存 | `branches replay trials` | 全コピーとの実測比較、10回の再生、成功差分だけの抽出 |
-| シナリオと比較 | `scenario` | 期待外れ、破損、同一条件での回帰・改善 |
+| シナリオと比較 | `scenario` | 期待外れ、破損、回帰・改善、名前と反復の対応、旧版互換 |
+| 試行単位の監査 | `audit` | サンプル実行、親上限による拒否、権限不明、アプリの失敗、割り込み後の回収 |
 | 外部入力・途中からの復元 | `stream checkpoint` | 入力変更後の再生、履歴を再読せず受注集計を継続 |
 | OCI と実 shim | `oci containerd` | 操作、未対応設定の拒否、終了値・削除の一致 |
 
 ## 3. 全スイートを確認する
 
-通常の 12＋4 スイートを実行し、OCI の上流既定入力は別途確認する。通常の `containerd` 試験は BusyBox 用に生成入力を変更するので、[上流既定入力の結果](oci-tests.md) と混同しない。
+既存の 12＋4 スイートと追加の `audit`を実行し、OCI の上流既定入力は別途確認する。通常の `containerd` 試験は BusyBox 用に生成入力を変更するので、[上流既定入力の結果](oci-tests.md) と混同しない。
 
 ```sh
 python3 -B tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
-python3 -B tests/vm.py scenario apps stream checkpoint
+python3 -B tests/vm.py scenario apps stream checkpoint audit
 python3 -B tests/vm.py --upstream-defaults containerd
 ```
 
