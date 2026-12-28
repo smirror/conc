@@ -8,11 +8,13 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     ptr,
+    time::{Duration, Instant},
 };
 
 mod group;
 mod mounts;
 mod preflight;
+mod service;
 mod verify;
 pub(crate) use verify::verify;
 
@@ -51,6 +53,9 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
         | libc::CLONE_NEWNS
         | libc::CLONE_NEWIPC
         | libc::CLONE_PIDFD) as u64;
+    if request.config.service.is_some() {
+        args.flags |= libc::CLONE_NEWNET as u64;
+    }
     args.pidfd = (&mut fd as *mut libc::c_int) as u64;
     args.exit_signal = libc::SIGCHLD as u64;
     let group = group::Group::create(&request.config.limits)?;
@@ -74,7 +79,12 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
     }
     // SAFETY: CLONE_PIDFD returned a new descriptor in the parent only.
     let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
-    supervise(pid as libc::pid_t, &pidfd, &signals)
+    supervise(
+        pid as libc::pid_t,
+        &pidfd,
+        &signals,
+        request.config.timeout_ms,
+    )
 }
 
 fn start(request: &Run) -> io::Result<u8> {
@@ -90,6 +100,12 @@ fn start(request: &Run) -> io::Result<u8> {
         )?;
     }
     mounts::enter()?;
+    if let Some(size) = request.config.scratch_bytes {
+        mounts::scratch(size)?;
+    }
+    if let Some(service) = &request.config.service {
+        service::start(service)?;
+    }
     // SAFETY: sigemptyset initializes the mask before it is installed.
     unsafe {
         let mut empty = std::mem::zeroed();
@@ -150,27 +166,58 @@ fn block_signals() -> io::Result<libc::sigset_t> {
     }
 }
 
-fn supervise(pid: libc::pid_t, pidfd: &OwnedFd, signals: &libc::sigset_t) -> io::Result<u8> {
+fn supervise(
+    pid: libc::pid_t,
+    pidfd: &OwnedFd,
+    signals: &libc::sigset_t,
+    timeout: Option<u32>,
+) -> io::Result<u8> {
+    let mut deadline = timeout.map(|ms| Instant::now() + Duration::from_millis(ms.into()));
+    let mut timed_out = false;
     loop {
         let mut status = 0;
         // SAFETY: pid identifies our only child and status is writable.
         let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         check(result as _, "waitpid")?;
         if result == pid {
+            if timed_out {
+                eprintln!("conc: deadline exceeded");
+                return Ok(124);
+            }
             return Ok(if libc::WIFEXITED(status) {
                 libc::WEXITSTATUS(status) as u8
             } else {
                 128 + libc::WTERMSIG(status) as u8
             });
         }
-        let mut signal = 0;
-        // SAFETY: signals is the blocked set, and signal is writable.
-        let error = unsafe { libc::sigwait(signals, &mut signal) };
-        if error == libc::EINTR || signal == libc::SIGCHLD {
+        let remaining = deadline
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .map(|duration| libc::timespec {
+                tv_sec: duration.as_secs() as _,
+                tv_nsec: duration.subsec_nanos() as _,
+            });
+        // SAFETY: signals is blocked, and the optional timeout remains live.
+        let mut signal = unsafe {
+            libc::sigtimedwait(
+                signals,
+                ptr::null_mut(),
+                remaining.as_ref().map_or(ptr::null(), ptr::from_ref),
+            )
+        };
+        if signal == libc::SIGCHLD {
             continue;
         }
-        if error != 0 {
-            return Err(io::Error::from_raw_os_error(error));
+        if signal == -1 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) if deadline.is_some() => {
+                    timed_out = true;
+                    deadline = None;
+                    signal = libc::SIGKILL;
+                }
+                _ => return Err(err),
+            }
         }
         // SAFETY: the pidfd remains owned throughout the call; no custom siginfo.
         let sent = unsafe {

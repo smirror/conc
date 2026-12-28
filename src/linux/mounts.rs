@@ -44,3 +44,23 @@ pub(super) fn enter() -> io::Result<()> {
         )
     }
 }
+
+pub(super) fn scratch(bytes: u64) -> io::Result<()> {
+    if !std::fs::symlink_metadata("/scratch")?.is_dir() {
+        return Err(io::Error::other("/scratch must be a real directory"));
+    }
+    let options = std::ffi::CString::new(format!("size={bytes},mode=1777"))?;
+    // SAFETY: the mount data is a NUL-terminated option string, not user-supplied flags.
+    unsafe {
+        check(
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                c"/scratch".as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
+                options.as_ptr().cast(),
+            ) as _,
+            "mount /scratch",
+        )
+    }
+}
