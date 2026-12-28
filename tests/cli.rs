@@ -27,6 +27,9 @@ fn planning_does_not_require_a_live_rootfs() {
     assert_eq!(plan[0]["operation"], "clone3");
     assert_eq!(plan[1]["target"], "/proc");
     assert_eq!(plan[2]["target"], "/does/not/exist");
+    let explanation = tera(&["explain", "/does/not/exist", "--", "/app"]);
+    assert!(explanation.status.success());
+    assert!(String::from_utf8_lossy(&explanation.stdout).contains("execve /app:"));
 }
 
 #[test]
