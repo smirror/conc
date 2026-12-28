@@ -12,6 +12,8 @@ mod replay;
 #[cfg(target_os = "linux")]
 mod scenario;
 #[cfg(target_os = "linux")]
+mod stream;
+#[cfg(target_os = "linux")]
 mod trials;
 
 const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
@@ -27,6 +29,8 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
        tera scenario replay BASE REPORT ID NEW_REPORT
+       tera stream record ROOTFS TRACE -- /bin/count INPUT ...
+       tera stream replay ROOTFS TRACE
        tera [--root STATE_DIR] create|start|state|kill|delete ...";
 const RUNTIME_ERROR: u8 = 125;
 
@@ -61,11 +65,14 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),
         #[cfg(target_os = "linux")]
-        "scenario" => {
+        "scenario" | "stream" => {
             let args = args
                 .map(|s| s.into_string().map_err(|_| usage()))
                 .collect::<io::Result<Vec<_>>>()?;
-            return scenario::cli(&args);
+            return match verb {
+                "scenario" => scenario::cli(&args),
+                _ => stream::cli(&args),
+            };
         }
         #[cfg(target_os = "linux")]
         "trials" => return trials::cli(args.collect()),

@@ -1,0 +1,141 @@
+#!/bin/sh
+# Only in the offline Linux guest with /stream staged by stream-assets.py.
+set -eu
+tera=${1:-/tera}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+root=$tmp/root
+trace=$tmp/count.json
+log=$tmp/log
+cp -a /stream "$root"
+chmod u+w "$root" "$root/data"
+export TERA_HOST_ONLY=not-part-of-the-input
+
+expect() {
+    want=$1
+    shift
+    got=0
+    "$tera" stream "$@" >"$log" 2>&1 || got=$?
+    if [ "$got" != "$want" ]; then
+        cat "$log" >&2
+        echo "expected $want, got $got: $*" >&2
+        exit 1
+    fi
+    [ ! -e "$root/.tera-stream" ]
+}
+check() { grep -Fq "$1" "${2:-$log}" || { cat "${2:-$log}" >&2; exit 1; }; }
+match() {
+    check '"replay_match":true'
+    check '"events":9'
+    check '"stdout":"1 3 5 /data/a\n1 1 301 /data/b\n"'
+}
+
+# Compare an ordinary invocation, with a word crossing the read boundary.
+printf 'A B\nC' >"$root/data/a"
+printf '%0300d\n' 0 >"$root/data/b"
+printf '1 3 5 /data/a\n1 1 301 /data/b\n' >"$tmp/expected"
+"$tera" run "$root" -- /bin/count /data/a /data/b >"$tmp/direct"
+cmp "$tmp/expected" "$tmp/direct"
+expect 0 record "$root" "$trace" -- /bin/count /data/a /data/b
+check '"replay_match":null'
+check '"format":"tera.stream.v1"' "$trace"
+check '"stdout":"1 3 5 /data/a\n1 1 301 /data/b\n"'
+[ "$(stat -c %a "$trace")" = 600 ]
+if grep -q 'not-part-of-the-input' "$trace"; then exit 1; fi
+fd=$(sed -n 's/.*"op":"openat","path":"\/data\/a","flags":0,"result":\([0-9]*\)}.*/\1/p' "$trace")
+[ "$fd" -ge 3 ]
+read_event="{\"op\":\"read\",\"fd\":$fd,\"size\":256,\"result\":"
+close_event="{\"op\":\"close\",\"fd\":$fd,\"result\":0}"
+check "${read_event}5,\"bytes\":[65,32,66,10,67]},${read_event}0,\"bytes\":[]},$close_event" "$trace"
+check "${read_event}256," "$trace"
+check "${read_event}45," "$trace"
+cp "$trace" "$tmp/original"
+rm "$root/data/a"
+echo changed >"$root/data/b"
+expect 0 replay "$root" "$trace"
+match
+[ ! -e "$root/data/a" ] && [ "$(cat "$root/data/b")" = changed ] || exit 1
+mv "$root/data" "$tmp/absent"
+expect 0 replay "$root" "$trace"
+match
+[ ! -e "$root/data" ]
+cmp "$trace" "$tmp/original"
+echo 'count: direct output matches; 9 openat/read/close events, 2 matching replays after removal/change and without /data'
+
+# Mismatched requests must stop before supplying the result. A valid change
+# to a returned byte must actually reach count and change its computed output.
+changed() {
+    sed "$1" "$trace" >"$tmp/changed"
+    expect 4 replay "$root" "$tmp/changed"
+    check "first discrepancy: $2"
+}
+changed 's/"size":256/"size":255/' 'event 2 request'
+changed 's|"path":"/data/a"|"path":"/data/b"|' 'event 1 request'
+changed 's/65,32,66/65,88,66/' 'stdout'
+changed 's/"code":0/"code":1/' 'exit'
+changed "s/,$close_event]/]/" 'event 9 request'
+changed "s/$close_event]/$close_event,$close_event]/" 'event 10'
+printf x >>"$root/bin/count"
+expect 4 replay "$root" "$trace"
+check 'first discrepancy: initial'
+cp /stream/bin/count "$root/bin/count"
+sed 's/65,32,66/65,66/' "$trace" >"$tmp/bad"
+expect 125 replay "$root" "$tmp/bad"
+check 'unsupported stream trace'
+echo 'request, missing/extra event, returned bytes, status, binary and malformed payload checks: OK'
+
+# Real -ENOENT, followed by another open. The same error and status must
+# recur after creating the missing file, without reading its new contents.
+mv "$tmp/absent" "$root/data"
+expect 1 record "$root" "$tmp/missing" -- /bin/count /data/a /data/b
+check '"op":"openat","path":"/data/a","flags":0,"result":-2' "$tmp/missing"
+echo now-present >"$root/data/a"
+expect 1 replay "$root" "$tmp/missing"
+check '"code":1'
+check '"replay_match":true'
+check '"stdout":"1 1 8 /data/b\n"'
+check 'No such file or directory'
+echo 'real openat -ENOENT replayed after file creation: exit 1, subsequent count matches'
+
+reject() {
+    want_code=$1
+    shift
+    expect "$want_code" record "$root" "$tmp/rejected" -- "$@"
+    [ ! -e "$tmp/rejected" ]
+}
+reject 2 /bin/save /data/a
+check 'Usage: tera stream record'
+reject 2 /bin/count /data/../bin/count
+reject 2 /bin/count /data/a /data/a /data/a /data/a /data/a
+ln -s a "$root/data/link"
+mkfifo "$root/data/pipe"
+reject 125 /bin/count /data/link
+reject 125 /bin/count /data/pipe
+expect 125 record "$root" "$root/inside" -- /bin/count /data/a
+[ ! -e "$root/inside" ]
+expect 125 record "$root" "$trace" -- /bin/count /data/b
+cmp "$trace" "$tmp/original"
+# Maximal full reads with three-digit byte values, then one byte too many.
+dd if=/dev/zero bs=256 count=61 2>/dev/null | tr '\000' '\377' >"$root/data/big"
+expect 0 record "$root" "$tmp/max" -- /bin/count /data/big
+check '"events":64'
+printf x >>"$root/data/big"
+expect 0 replay "$root" "$tmp/max"
+check '"replay_match":true'
+check '"stdout":"0 1 15616 /data/big\n"'
+reject 125 /bin/count /data/big
+check 'stream exceeds 64 events'
+# Fail after reserving scratch, then ensure pre-existing scratch is untouched.
+rmdir "$root/proc"
+reject 125 /bin/count /data/a
+mkdir "$root/proc"
+ln -s "$tmp/original" "$root/.tera-stream"
+got=0
+"$tera" stream record "$root" "$tmp/rejected" -- /bin/count /data/a >"$log" 2>&1 || got=$?
+[ "$got" = 125 ] && [ ! -e "$tmp/rejected" ] && [ -L "$root/.tera-stream" ] || exit 1
+cmp "$trace" "$tmp/original"
+rm "$root/.tera-stream"
+expect 0 replay "$root" "$trace"
+match
+echo 'unsupported inputs, bounds, no clobber, failed launch and scratch cleanup: OK'
