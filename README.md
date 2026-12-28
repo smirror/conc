@@ -75,6 +75,10 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 [記録・再生の手順](docs/replay.md) では、同じ動的リンク版 `/bin/save` に合成時刻とテスト用の乱数を渡し、指定した一時ファイルへの2回目の `write` だけを失敗させる。注入の発火、終了コード、元データ保全を別々に確認し、対象を初期状態に戻して `replay` する。`python3 tests/vm.py replay` で10回の再生と入力を変えた対照実験を行う。これは単一スレッドの保存テスト専用で、静的バイナリや任意のプログラム全体の再生ではない。
 
+## AI Agent の試行を模擬する
+
+`conc trials BASE REPORT_DIR` は、信頼できる保存プログラムと BusyBox を含む同じ初期ツリーから、保存成功・保存失敗・タイムアウトの3試行を順に分岐する。各試行で `execve` の直前に親から子の実効状態を検査し、確認できない場合は実行を拒否する。失敗した保存は別の新しい分岐で再生する。`REPORT_DIR/review/data/value` に成功した変更だけを出力し、元のツリーには適用しない。[準備とレポートの読み方](docs/trials.md) を参照。任意のエージェントを実行するものではない。
+
 ## OCI・containerd との連携
 
 [対応している OCI Bundle と5操作](docs/oci.md) を使えば、シナリオを用意せずに `create`・`start`・`state`・`kill`・`delete` を実行できる。[実機テスト](docs/oci-tests.md) では containerd の `io.containerd.runc.v2` shim に `/conc` を指定する。対応は非端末・UID/GID 0・専用の4つの Namespace などに限定され、**汎用の runc 互換実装ではない**。OCI Runtime Tools は BusyBox 用の入力で13件合格、上流の既定入力では `process.capabilities` が未対応で失敗した。
@@ -100,13 +104,25 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 | 高速な複製・分岐 | 同じ初期状態から独立した試行を作り、変更の比較・破棄を可能にする | M5 |
 | AI Agent 向けランタイム | 権限と予算を制限した複数の試行から、採用する変更だけを取り出す | M7 |
 
-実装順と各段階の完了条件は [ロードマップ](ROADMAP.md) を参照。BusyBox の次は、実行状態を観測できるようにして、ディスク容量不足のテストに取り組む。OCI・containerd 連携は独立した互換性の工程として進める。
+[ロードマップ](ROADMAP.md) に工程ごとの完了条件と検証範囲を記載している。各機能は学習・テスト用の限定実装であり、実運用向けの互換性や隔離強度は保証しない。
 
 ## 実験環境
 
 macOS では `cargo test` で CLI を確認できる。`conc run` は Linux 以外ではコマンドを起動せずに終了する。
 
 Apple Silicon では Swift、Python 3、Rust の `aarch64-unknown-linux-musl` ターゲットと Docker Desktop 同梱の Linux カーネルを使って `python3 tests/vm.py busybox preflight` を実行できる。`--kernel PATH` でカーネルを指定できる。ホストで SHA-256 照合付きの静的 BusyBox を取得し、ネットワーク・共有ディレクトリのない一時 VM でテストする。Docker デーモンは起動しない。
+
+### 全工程の検証
+
+上記に加えて Clang と Go 1.25 以降を用意する。ゲスト用の BusyBox・musl と Go モジュールの取得にはホストのネットワークが必要。通常のテストは OCI の BusyBox 用入力を使う。上流の既定入力は [別のコマンドと結果](docs/oci-tests.md) を参照。
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+cargo test --locked
+python3 tests/vm.py busybox preflight limits faults access branches replay trials oci containerd
+```
 
 ## 参考資料
 

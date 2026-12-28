@@ -89,10 +89,17 @@ fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)
     Ok((best.map_or_else(|| "max".into(), |n| n.to_string()), source))
 }
 
-pub(crate) fn verify(request: &Run, pid: u32, json: bool) -> io::Result<u8> {
+fn observe(request: &Run, pid: u32) -> Vec<Observation> {
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let mut rows = Vec::new();
-    for ns in ["pid", "uts", "mnt", "ipc"] {
+    let mut namespaces = vec!["pid", "uts", "mnt", "ipc"];
+    if request.config.service.is_some() || request.config.access.is_some() {
+        namespaces.push("net");
+    }
+    if request.config.access.as_ref().is_some_and(|p| p.rootless) {
+        namespaces.push("user");
+    }
+    for ns in namespaces {
         let target = proc.join("ns").join(ns);
         let result = (|| {
             let distinct =
@@ -122,6 +129,42 @@ pub(crate) fn verify(request: &Run, pid: u32, json: bool) -> io::Result<u8> {
             cgroup(&proc).and_then(|path| ceiling(&path, Path::new("/sys/fs/cgroup"), key));
         rows.push(Observation::new(key, &n.to_string(), result));
     }
+    if request.config.access.is_some() {
+        for (key, value) in [
+            ("NoNewPrivs", "1"),
+            ("Seccomp", "2"),
+            ("CapBnd", "0000000000000000"),
+        ] {
+            let result = (|| {
+                let file = proc.join("status");
+                let status = read(&file)?;
+                let raw = status
+                    .lines()
+                    .find_map(|s| s.strip_prefix(&format!("{key}:")))
+                    .ok_or_else(|| io::Error::other(format!("missing {key}")))?;
+                Ok((raw.trim().to_owned(), file))
+            })();
+            rows.push(Observation::new(key, value, result));
+        }
+    }
+    rows
+}
+
+pub(super) fn audit(request: &Run, pid: u32, path: &Path) -> io::Result<()> {
+    let rows = observe(request, pid);
+    let verified = rows.iter().all(|r| r.status == "match");
+    let report = serde_json::json!({"verified":verified,"host_pid":pid,"checks":rows});
+    serde_json::to_writer(fs::File::create_new(path)?, &report)?;
+    if !verified {
+        return Err(io::Error::other(format!(
+            "trial verification failed: {report}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify(request: &Run, pid: u32, json: bool) -> io::Result<u8> {
+    let rows = observe(request, pid);
     let ok = rows.iter().all(|r| r.status == "match");
     if json {
         println!("{}", serde_json::to_string(&rows)?);

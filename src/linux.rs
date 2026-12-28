@@ -2,7 +2,9 @@ use crate::{Run, RUNTIME_ERROR};
 use std::{
     env,
     ffi::CString,
-    fs, io,
+    fs,
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -60,6 +62,11 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     }
     let mapping = rootless.then(access::Mapping::caller);
     let signals = block_signals()?;
+    let audit = request
+        .audit
+        .as_ref()
+        .map(|_| UnixStream::pair())
+        .transpose()?;
     let mut fd: libc::c_int = -1;
     // SAFETY: all-zero fields select fork-like behavior, without shared memory or stack.
     let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
@@ -85,7 +92,8 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         "clone3 (requires Linux namespace support and CAP_SYS_ADMIN)",
     )?;
     if pid == 0 {
-        let code = match start(&request, mapping, init) {
+        let child = audit.map(|(_parent, child)| child);
+        let code = match start(&request, mapping, init, child) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("conc: {err}");
@@ -101,6 +109,26 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         init.created(pid as libc::pid_t)?;
         return Ok(0);
     }
+    // Keep short-lived trial workloads at the exec boundary while reading the
+    // actual child state. EOF on either end aborts the launch, never bypasses it.
+    if let Some((mut parent, child)) = audit {
+        drop(child);
+        let result = (|| {
+            parent.set_read_timeout(Some(Duration::from_secs(5)))?;
+            parent.read_exact(&mut [0])?;
+            verify::audit(&request, pid as u32, request.audit.as_ref().unwrap())?;
+            parent.write_all(b"+")
+        })();
+        if let Err(err) = result {
+            drop(parent);
+            // SAFETY: this unreaped child belongs only to this supervisor.
+            unsafe {
+                libc::kill(pid as _, libc::SIGKILL);
+                libc::waitpid(pid as _, ptr::null_mut(), 0);
+            }
+            return Err(err);
+        }
+    }
     supervise(
         pid as libc::pid_t,
         &pidfd,
@@ -113,6 +141,7 @@ fn start(
     request: &Run,
     mapping: Option<access::Mapping>,
     init: Option<&crate::oci::Init<'_>>,
+    audit: Option<UnixStream>,
 ) -> io::Result<u8> {
     if let Some(mapping) = mapping {
         mapping.install()?;
@@ -121,13 +150,15 @@ fn start(
     unsafe {
         // OCI create exits before start. The init must survive that exit and
         // retain its readiness sockets only until exec (CLOSE_RANGE_CLOEXEC).
-        let flags = if init.is_some() {
-            libc::CLOSE_RANGE_CLOEXEC
-        } else {
+        if init.is_none() {
             check(
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) as _,
                 "prctl",
             )?;
+        }
+        let flags = if init.is_some() || audit.is_some() {
+            libc::CLOSE_RANGE_CLOEXEC
+        } else {
             0
         };
         check(
@@ -173,6 +204,10 @@ fn start(
     }
     envp.extend(vars.iter().map(|v| v.as_ptr()));
     envp.push(ptr::null());
+    if let Some(mut child) = audit {
+        child.write_all(b"+")?;
+        child.read_exact(&mut [0])?;
+    }
     if let Some(init) = init {
         init.before_exec()?;
     }

@@ -9,6 +9,8 @@ mod oci;
 mod plan;
 #[cfg(target_os = "linux")]
 mod replay;
+#[cfg(target_os = "linux")]
+mod trials;
 
 const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        conc plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
@@ -18,6 +20,7 @@ const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command
        conc replay ROOTFS TRACE
        conc branch create [--copy] BASE WORKSPACE
        conc branch diff|discard WORKSPACE
+       conc trials BASE REPORT_DIR
        conc [--root STATE_DIR] create|start|state|kill|delete ...";
 const RUNTIME_ERROR: u8 = 125;
 
@@ -28,6 +31,8 @@ struct Run {
     args: Vec<OsString>,
     #[cfg(target_os = "linux")]
     env: Vec<OsString>,
+    #[cfg(target_os = "linux")]
+    audit: Option<PathBuf>,
     config: plan::Config,
 }
 
@@ -49,6 +54,8 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),
+        #[cfg(target_os = "linux")]
+        "trials" => return trials::cli(args.collect()),
         #[cfg(target_os = "linux")]
         "create" | "start" | "state" | "kill" | "delete" | "features" | "--version" | "-v"
         | "--root" | "--log" | "--log-format" | "--rootless" => {
