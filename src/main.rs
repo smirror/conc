@@ -1,6 +1,7 @@
 use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 mod artifact;
+mod audit;
 #[cfg(target_os = "linux")]
 mod branch;
 #[cfg(target_os = "linux")]

@@ -71,6 +71,9 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         .arg(work.join("merged"))
         .arg("--config")
         .arg(dir.join("config.json"));
+    if case.audit {
+        cmd.arg("--audit").arg(dir.join("audit.json"));
+    }
     if let Some(input) = &case.record {
         if let Some(from) = replay {
             cmd.arg(from.join("trace.json"));
@@ -118,6 +121,12 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         }
     }
     let mut report = json!({"exit":code,"changes":changes,"contents":files,"stdout_sha256":digest(&stdout)?,"stderr_sha256":digest(&stderr)?});
+    if case.audit {
+        // A missing receipt is an incomplete run, never a passing timeout.
+        let snapshot = crate::audit::snapshot(dir)?;
+        matched &= snapshot["outcome"] == "verified";
+        report["audit"] = snapshot;
+    }
     if let Some(n) = case.expect.fired_count {
         // A failed recorder or a mismatch is not a valid application exit.
         let event: Value = serde_json::from_reader(File::open(&stdout)?)?;
@@ -168,12 +177,17 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
                 let id = format!("{:04}", i + 1);
                 let case = &suite.cases[i % suite.cases.len()];
                 let dir = out.join(&id);
-                workers.push(thread::Builder::new().spawn_scoped(scope,move ||->io::Result<_>{
+                let worker = move || -> io::Result<_> {
                     fs::create_dir(&dir)?;
-                    let start=started.elapsed().as_micros();
-                    let matched=trial(base,&dir,case,None)?;
-                    Ok(json!({"id":id,"matched":matched,"start_us":start,"end_us":started.elapsed().as_micros()}))
-                })?);
+                    let start = started.elapsed().as_micros();
+                    let matched = trial(base, &dir, case, None)?;
+                    let mut row = json!({"id":id,"matched":matched,"start_us":start,"end_us":started.elapsed().as_micros()});
+                    if case.audit {
+                        row["audit_sha256"] = digest(&dir.join("audit.json"))?.into();
+                    }
+                    Ok(row)
+                };
+                workers.push(thread::Builder::new().spawn_scoped(scope, worker)?);
             }
             workers
                 .into_iter()

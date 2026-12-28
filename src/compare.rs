@@ -23,6 +23,7 @@ struct Summary {
 struct Trial {
     id: String,
     matched: bool,
+    audit_sha256: Option<String>,
 }
 
 fn legacy_version() -> usize {
@@ -54,7 +55,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     let read =
         |name: &str| -> io::Result<Value> { Ok(serde_json::from_reader(input(&dir.join(name))?)?) };
     let case = read("case.json")?;
-    let result = read("result.json")?;
+    let mut result = read("result.json")?;
     if !case["command"]
         .as_array()
         .is_some_and(|args| !args.is_empty() && args.iter().all(Value::is_string))
@@ -72,6 +73,26 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
         if result[format!("{name}_sha256")] != digest(&dir.join(name))? {
             return Err(invalid(&format!("{name} digest mismatch")));
         }
+    }
+    match case.get("audit") {
+        Some(Value::Bool(true)) => {
+            if trial.audit_sha256.as_ref() != Some(&digest(&dir.join("audit.json"))?)
+                || result["audit"] != crate::audit::snapshot(dir)?
+                || !case["record"].is_null()
+            {
+                return Err(invalid("missing or inconsistent audit"));
+            }
+            if result["audit"]["outcome"] != "verified" {
+                if trial.matched {
+                    return Err(invalid("unverified audit marked as passing"));
+                }
+                // A blocked exec has supervisor diagnostics (including PID),
+                // not application stderr. Its digest was checked above.
+                result.as_object_mut().unwrap().remove("stderr_sha256");
+            }
+        }
+        None if trial.audit_sha256.is_none() && result.get("audit").is_none() => (),
+        _ => return Err(invalid("inconsistent audit request")),
     }
     let recorded = !case["record"].is_null() || result.get("trace_sha256").is_some();
     if recorded
@@ -161,6 +182,23 @@ fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
     if a == b {
         return None;
     }
+    if a["audit"] != b["audit"] {
+        let kind = if [a, b].iter().any(|r| r["audit"]["outcome"] == "unknown") {
+            "audit_unknown"
+        } else {
+            "environment_changed"
+        };
+        let (from, to) = (&a["audit"]["checks"], &b["audit"]["checks"]);
+        let checks = changed_keys(from, to)
+            .into_iter()
+            .map(|key| {
+                json!({
+                    "property":key,"before":from[key],"after":to[key]
+                })
+            })
+            .collect::<Vec<_>>();
+        return Some(json!({"id":id,"kind":kind,"checks":checks}));
+    }
     let kind = match (a["matched"].as_bool(), b["matched"].as_bool()) {
         (Some(true), Some(false)) => "regression",
         (Some(false), Some(true)) => "fixed",
@@ -194,6 +232,16 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     if named(&left) != named(&right) {
         return Err(invalid("cannot match named and unnamed reports"));
     }
+    if regressions_only
+        && left
+            .values()
+            .chain(right.values())
+            .any(|e| e.case["audit"] == true && e.result["audit"]["outcome"] != "verified")
+    {
+        return Err(invalid(
+            "required audit failed or unknown; compare without --regressions-only for details",
+        ));
+    }
     let mut differences = Vec::new();
     for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (left.get(key), right.get(key));
@@ -220,7 +268,9 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         && differences.iter().any(|d| {
             matches!(
                 d["kind"].as_str(),
-                Some("case_changed" | "added" | "removed")
+                Some(
+                    "case_changed" | "added" | "removed" | "environment_changed" | "audit_unknown"
+                )
             )
         })
     {

@@ -52,6 +52,8 @@ def stage(root, suites, upstream):
             shutil.copy(item['executable'], root / 'unit')
     for suite in suites:
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
+    if 'audit' in suites:
+        shutil.copy(REPO / 'examples/scratch.json', root / 'tests')
     for suite in ('apps', 'stream', 'checkpoint'):
         if suite in suites:
             run(sys.executable, TESTS / f'{suite}-assets.py', root, cwd=REPO)

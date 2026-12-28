@@ -29,6 +29,8 @@ struct Case {
         deserialize_with = "checks::parse"
     )]
     name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    audit: bool,
     command: Vec<String>,
     config: Config,
     fault: Option<Scenario>,
@@ -86,6 +88,21 @@ impl Case {
             return Err(invalid(
                 "expect.exit: 125..127 are reserved for runtime errors",
             ));
+        }
+        if self.audit {
+            if self.record.is_some() {
+                return Err(invalid("audit is not supported with record or replay"));
+            }
+            if self
+                .config
+                .service
+                .as_ref()
+                .is_some_and(|s| self.config.access.is_none() || s.delay_ms != 0 || s.dns)
+            {
+                return Err(invalid(
+                    "audit with service requires access and cannot verify delay_ms or dns",
+                ));
+            }
         }
         if self.record.is_some() {
             if self.command != ["/bin/save"]
