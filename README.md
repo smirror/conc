@@ -47,7 +47,7 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 `verify` は `/proc/PID/root/scratch` に対する `statvfs` とマウント情報から tmpfs 容量を調べ、`/proc/PID/net/tcp` から TCP 待ち受け先を確認する。待ち受けと接続許可は別の条件。既存プロセスの Landlock 許可先や監督側の期限は `/proc` から復元できないため `unknown` とする。
 
-これらも確認するには `conc run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app` を使う。`execve` 前にカーネルが受理した許可内容と制約適用後の子によるディレクトリ・TCP 検査を親へ渡し、観測結果と監督側の期限を照合する。記録先は `rootfs` 外の新規ファイルに限る。書き込み許可の検査には無名一時ファイル (`O_TMPFILE`) が必要。応答遅延・切断・DNS のように別途クライアント試験が必要な条件を含め、差異や確認不能がある場合、`--audit` はアプリを起動しない。
+これらも確認するには `conc run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app` を使う。`execve` 前にカーネルが受理した許可内容と制約適用後の子によるディレクトリ・TCP 検査を親へ渡し、観測結果と監督側の期限を照合する。記録先は `rootfs` 外の新規ファイルに限る。書き込み許可の検査には無名一時ファイル (`O_TMPFILE`) が必要。`access` 付きの `--audit` は制約適用後の子から専用サービスに HTTP リクエストを送り、正常応答と切断を区別する。遅延・DNS はこの検査では保証しない。外部からの `verify` では応答を試さず、既定の正常応答を要求した場合も含め `service.behavior` を `unknown` とする。差異や確認不能がある場合、`--audit` はアプリを起動しない。
 
 ## 実行環境に障害を起こす
 
@@ -69,7 +69,7 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 {"access":{"rootless":true,"read":["/input"],"write":["/out"],"execute":["/bin"]}}
 ```
 
-非特権ユーザーからの実行は User Namespace で呼び出し元の UID/GID だけを 0 にマップする。Linux Capabilities の上限を空にし、`no_new_privs`、Landlock ABI 4 以上、seccomp を適用する。通信は専用 Network Namespace 内に限り、`service` がある場合だけ指定したループバックの TCP サービスへの接続を許す。このモードで UDP DNS は非対応。制約を強制できない場合は起動しない。継承した標準入出力は対象外で、ファイルのメタデータも隠さない。`python3 tests/vm.py access` で権限の付与・拒否を試せる。
+非特権ユーザーからの実行は User Namespace で呼び出し元の UID/GID だけを 0 にマップする。ディレクトリを検査する前に Linux Capabilities の上限・実効・許可・継承・アンビエントの各集合を空にし、`no_new_privs`、Landlock ABI 4 以上、seccomp を適用する。通信は専用 Network Namespace 内に限り、`service` がある場合だけ指定したループバックの TCP サービスへの接続を許す。このモードで UDP DNS は非対応。制約を強制できない場合は起動しない。継承した標準入出力は対象外で、ファイルのメタデータも隠さない。`python3 tests/vm.py access` で権限の付与・拒否を試せる。
 
 ## 同じ初期状態から分岐する
 
@@ -133,7 +133,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings
 cargo test --locked
-python3 tests/vm.py busybox preflight limits constraints faults access branches replay trials oci containerd
+python3 tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
 ```
 
 ## 参考資料

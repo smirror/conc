@@ -98,10 +98,34 @@ pub(super) struct Receipt {
     pub write: Vec<std::path::PathBuf>,
     pub execute: Vec<std::path::PathBuf>,
     pub tcp: Option<u16>,
+    pub http_response: Option<bool>,
+    pub probe_error: Option<String>,
 }
 
 impl Receipt {
-    pub fn probe(&self) -> io::Result<()> {
+    pub fn probe(&mut self, executable: &Path) -> io::Result<()> {
+        use std::io::{Read, Write};
+        let program = executable.canonicalize()?;
+        if !self.execute.iter().any(|dir| program.starts_with(dir))
+            || !fs::metadata(&program)?.is_file()
+        {
+            return Err(io::Error::other("command not covered by an execute grant"));
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(program.as_os_str().as_bytes())?;
+        // SAFETY: NUL-terminated path. AT_EACCESS uses the effective IDs, not a privileged parent.
+        unsafe {
+            check(
+                libc::syscall(
+                    libc::SYS_faccessat2,
+                    libc::AT_FDCWD,
+                    name.as_ptr(),
+                    libc::X_OK,
+                    libc::AT_EACCESS,
+                ),
+                "executable access",
+            )?;
+        }
         // Check access after restrict_self, not just the original rule arguments.
         // O_TMPFILE exercises the writable grant without changing the visible tree.
         for dir in self.read.iter().chain(&self.write).chain(&self.execute) {
@@ -118,7 +142,16 @@ impl Receipt {
             return Err(io::Error::other("ungranted root is readable"));
         }
         let denied = if let Some(port) = self.tcp {
-            std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+            let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+            stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+            let mut response = Vec::new();
+            stream.take(1024).read_to_end(&mut response)?;
+            self.http_response = match response.as_slice() {
+                b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n" => Some(true),
+                b"" => Some(false),
+                _ => None,
+            };
             if port == 1 {
                 2
             } else {
@@ -201,6 +234,15 @@ pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result
         check(
             libc::prctl(libc::PR_SET_SECUREBITS, NOROOT_LOCKED, 0, 0, 0) as _,
             "lock securebits",
+        )?;
+        // Bounding-set changes constrain future execs, not this process. Clear
+        // effective, permitted and inheritable sets *before* doing DAC probes.
+        // Linux capability ABI v3: (version, self) and two sets of three u32s.
+        let header = [0x20080522u32, 0];
+        let empty = [0u32; 6];
+        check(
+            libc::syscall(libc::SYS_capset, header.as_ptr(), empty.as_ptr()),
+            "drop current capabilities",
         )?;
         check(
             libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as _,

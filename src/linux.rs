@@ -179,7 +179,7 @@ fn start(
     if let Some(service) = &request.config.service {
         service::start(service)?;
     }
-    let receipt = request
+    let mut receipt = request
         .config
         .access
         .as_ref()
@@ -214,8 +214,10 @@ fn start(
     envp.extend(vars.iter().map(|v| v.as_ptr()));
     envp.push(ptr::null());
     if let Some(mut child) = audit {
-        if let Some(receipt) = &receipt {
-            receipt.probe()?;
+        if let Some(receipt) = &mut receipt {
+            if let Err(err) = receipt.probe(&request.command) {
+                receipt.probe_error = Some(err.to_string());
+            }
         }
         serde_json::to_writer(&child, &receipt)?;
         child.shutdown(std::net::Shutdown::Write)?;

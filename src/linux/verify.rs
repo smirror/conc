@@ -155,6 +155,10 @@ fn observe(
             ("NoNewPrivs", "1"),
             ("Seccomp", "2"),
             ("CapBnd", "0000000000000000"),
+            ("CapEff", "0000000000000000"),
+            ("CapPrm", "0000000000000000"),
+            ("CapInh", "0000000000000000"),
+            ("CapAmb", "0000000000000000"),
         ] {
             let result = (|| {
                 let file = proc.join("status");

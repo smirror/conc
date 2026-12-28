@@ -81,27 +81,45 @@ pub(super) fn append(
             .ok_or_else(|| io::Error::other("supervisor deadline not visible via procfs"));
         rows.push(Observation::new("timeout_ms", &ms.to_string(), measured));
     }
+    let failure = receipt.and_then(|r| r.probe_error.as_deref());
+    let receipt = receipt.filter(|r| r.probe_error.is_none());
     if let Some(service) = &config.service {
         rows.push(Observation::new(
             "tcp.listener",
             &format!("127.0.0.1:{}", service.port),
             listeners(proc),
         ));
-        if service.delay_ms != 0 || service.disconnect || service.dns {
-            rows.push(Observation::new(
-                "service.behavior",
-                &serde_json::json!(service).to_string(),
-                Err(io::Error::other(
-                    "response behavior requires a separate client test",
-                )),
-            ));
-        }
+        // Default response is a claim too. LISTEN is not evidence of HTTP
+        // behavior; an external verifier never connects to caller-supplied PIDs.
+        let response = receipt
+            .and_then(|r| r.http_response)
+            .filter(|_| service.delay_ms == 0 && !service.dns)
+            .map(|ok| {
+                (
+                    if ok { "HTTP 200" } else { "disconnect" }.into(),
+                    PathBuf::from("restricted HTTP client"),
+                )
+            })
+            .ok_or_else(|| io::Error::other("response behavior requires a separate client test"));
+        let expected = if service.delay_ms != 0 || service.dns {
+            serde_json::json!(service).to_string()
+        } else if service.disconnect {
+            "disconnect".into()
+        } else {
+            "HTTP 200".into()
+        };
+        rows.push(Observation::new("service.behavior", &expected, response));
     }
     if let Some(profile) = &config.access {
         // /proc/PID/status exposes neither the Landlock rules nor the filter
         // program. A listener or Seccomp=2 alone cannot prove permission.
-        let unknown =
-            || io::Error::other("no pre-exec grant receipt; policy not readable from procfs");
+        let unknown = || {
+            io::Error::other(
+                failure
+                    .unwrap_or("no pre-exec grant receipt; policy not readable from procfs")
+                    .to_owned(),
+            )
+        };
         let installed = Path::new("Landlock grants + restricted child probes");
         for (key, paths, actual) in [
             ("access.read", &profile.read, receipt.map(|r| &r.read)),

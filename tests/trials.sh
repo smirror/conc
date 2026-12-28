@@ -50,7 +50,7 @@ for name in success failure timeout; do
     report=$out/$name.json
     grep -Fq '"verified":true' "$report"
     grep -Fq '"service":null' "$report"
-    for key in cpu.max memory.max pids.max net NoNewPrivs Seccomp CapBnd access.read access.write access.execute access.tcp timeout_ms; do
+    for key in cpu.max memory.max pids.max net NoNewPrivs Seccomp CapBnd CapEff CapPrm CapInh CapAmb access.read access.write access.execute access.tcp timeout_ms; do
         grep -Fq "\"property\":\"$key\"" "$report"
     done
     grep -Fq '"observed":"denied","property":"access.tcp"' "$report"
@@ -96,10 +96,22 @@ if "$conc" trials "$base" "$base/reports"; then exit 1; fi
 [ ! -e "$base/reports" ]
 chmod -x "$base/bin/busybox"
 if "$conc" trials "$base" "$tmp/error" > "$tmp/error.log" 2>&1; then exit 1; fi
-grep -Fq 'exec /bin/busybox' "$tmp/error.log"
+grep -Fq 'executable access: Permission denied' "$tmp/error.log" || { cat "$tmp/error.log"; exit 1; }
+grep -Fq '"verified":false' "$tmp/error.log"
 [ ! -e "$tmp/error" ]
 clean
 chmod +x "$base/bin/busybox"
+# Executable permission is not a promise that the binary format is valid.
+# Exercise the actual execve failure path independently of the DAC probe.
+mv "$base/bin/busybox" "$tmp/busybox"
+echo invalid > "$base/bin/busybox"
+chmod +x "$base/bin/busybox"
+if "$conc" trials "$base" "$tmp/bad-format" > "$tmp/format.log" 2>&1; then exit 1; fi
+grep -Fq 'exec /bin/busybox: Exec format error' "$tmp/format.log" || { cat "$tmp/format.log"; exit 1; }
+[ ! -e "$tmp/bad-format" ]
+clean
+mv "$tmp/busybox" "$base/bin/busybox"
+echo 'trials: mode denial before exec and exec format failure both rejected and cleaned'
 
 # Interrupt only the outer driver, after observing the actual sleeping task.
 "$conc" trials "$base" "$tmp/interrupted" > "$tmp/interrupt.log" 2>&1 &
@@ -122,6 +134,9 @@ net=$(readlink "/proc/$pid/ns/net")
 [ "$net" != "$(readlink /proc/self/ns/net)" ]
 grep -q '^NoNewPrivs:.*1$' "/proc/$pid/status"
 grep -q '^Seccomp:.*2$' "/proc/$pid/status"
+for field in CapEff CapPrm CapInh CapBnd CapAmb; do
+    grep -q "^$field:.*0000000000000000$" "/proc/$pid/status"
+done
 kill -TERM "$runner"
 if wait "$runner"; then exit 1; fi
 runner=
