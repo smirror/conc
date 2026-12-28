@@ -1,0 +1,175 @@
+use crate::{Run, RUNTIME_ERROR};
+use std::{
+    env,
+    ffi::CString,
+    fs, io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    ptr,
+};
+
+mod mounts;
+
+fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
+    if result == -1 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(err.kind(), format!("{operation}: {err}")));
+    }
+    Ok(())
+}
+
+// This CLI stays single-threaded from startup through clone3 and exec.
+pub(super) fn run(request: Run) -> io::Result<u8> {
+    // Validate the directory we entered, not a second lookup of the CLI path.
+    env::set_current_dir(&request.rootfs).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("rootfs {}: {err}", request.rootfs.display()),
+        )
+    })?;
+    let root = fs::metadata(".")?;
+    let host = fs::metadata("/")?;
+    if (root.dev(), root.ino()) == (host.dev(), host.ino()) {
+        return Err(io::Error::other("rootfs must be a directory other than /"));
+    }
+    if !fs::symlink_metadata("proc").is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::other("rootfs needs a real /proc directory"));
+    }
+    let signals = block_signals()?;
+    let mut fd: libc::c_int = -1;
+    // SAFETY: all-zero fields select fork-like behavior, without shared memory or stack.
+    let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
+    args.flags = (libc::CLONE_NEWPID
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_PIDFD) as u64;
+    args.pidfd = (&mut fd as *mut libc::c_int) as u64;
+    args.exit_signal = libc::SIGCHLD as u64;
+    // SAFETY: args and the pidfd output slot are live for the duration of the syscall.
+    let pid = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) };
+    check(
+        pid,
+        "clone3 (requires Linux namespace support and CAP_SYS_ADMIN)",
+    )?;
+    if pid == 0 {
+        let code = match start(&request) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("conc: {err}");
+                RUNTIME_ERROR
+            }
+        };
+        // SAFETY: only reached in the child when setup or exec failed.
+        unsafe { libc::_exit(code.into()) }
+    }
+    // SAFETY: CLONE_PIDFD returned a new descriptor in the parent only.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
+    supervise(pid as libc::pid_t, &pidfd, &signals)
+}
+
+fn start(request: &Run) -> io::Result<u8> {
+    // SAFETY: these operations affect only the new process and its private fd table.
+    unsafe {
+        check(
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) as _,
+            "prctl",
+        )?;
+        check(
+            libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32),
+            "close_range",
+        )?;
+    }
+    mounts::enter()?;
+    // SAFETY: sigemptyset initializes the mask before it is installed.
+    unsafe {
+        let mut empty = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        check(
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, ptr::null_mut()) as _,
+            "unblock signals",
+        )?;
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    // Use execve directly: execvp may fall back to /bin/sh on ENOEXEC.
+    let args = std::iter::once(request.command.as_os_str())
+        .chain(request.args.iter().map(|s| s.as_os_str()))
+        .map(|s| CString::new(s.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut argv: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
+    argv.push(ptr::null());
+    let envp = [c"PATH=/bin:/usr/bin:/sbin:/usr/sbin".as_ptr(), ptr::null()];
+    // SAFETY: both vectors are null-terminated and args owns their strings until exec.
+    unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
+    let err = io::Error::last_os_error();
+    eprintln!("conc: exec {}: {err}", request.command.display());
+    Ok(if err.kind() == io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    })
+}
+
+fn block_signals() -> io::Result<libc::sigset_t> {
+    // Block before cloning so an early exit cannot race the parent's sigwait.
+    // SAFETY: the mask is initialized before use. This supervisor exits after one run.
+    unsafe {
+        let mut signals = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        for signal in [
+            libc::SIGCHLD,
+            libc::SIGTERM,
+            libc::SIGINT,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+        ] {
+            libc::sigaddset(&mut signals, signal);
+        }
+        check(
+            libc::sigprocmask(libc::SIG_BLOCK, &signals, ptr::null_mut()) as _,
+            "block signals",
+        )?;
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        Ok(signals)
+    }
+}
+
+fn supervise(pid: libc::pid_t, pidfd: &OwnedFd, signals: &libc::sigset_t) -> io::Result<u8> {
+    loop {
+        let mut status = 0;
+        // SAFETY: pid identifies our only child and status is writable.
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        check(result as _, "waitpid")?;
+        if result == pid {
+            return Ok(if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status) as u8
+            } else {
+                128 + libc::WTERMSIG(status) as u8
+            });
+        }
+        let mut signal = 0;
+        // SAFETY: signals is the blocked set, and signal is writable.
+        let error = unsafe { libc::sigwait(signals, &mut signal) };
+        if error == libc::EINTR || signal == libc::SIGCHLD {
+            continue;
+        }
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        // SAFETY: the pidfd remains owned throughout the call; no custom siginfo.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                signal,
+                ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if sent == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            check(sent, "pidfd_send_signal")?;
+        }
+    }
+}

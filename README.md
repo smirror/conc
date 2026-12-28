@@ -1,4 +1,61 @@
-# rust-template
+# Rust で自作するコンテナランタイム
 
-# set-up
-1. rewrite `name = "{your_project}"` in `cargo.toml` 
+Rust で Linux 向けの低レベルコンテナランタイムを自作し、**アプリケーションを変更せずに、テストしたい実行条件を作り、失敗を再現できる環境**を目指す。隔離やリソース制限の仕組みを理解するところから始め、[OCI Runtime Specification](https://github.com/opencontainers/runtime-spec) に沿って containerd からも呼び出せるようにする。
+
+例えば、保存処理の途中でディスクが満杯になったら、元のデータは残るか。同じ初期状態から通常実行と障害を注入した実行に分け、どの操作でエラーが発生し、ファイルに何が残ったかを比較できるようにしたい。
+
+現在は M1 の最小ランタイムを実装中。指定したルートファイルシステム（`rootfs`）内でコマンドを直接実行できる。障害注入、OCI Bundle、イメージの取得・展開はまだ実装していない。
+
+## 実行方法
+
+**破棄できる Linux VM で、信頼できるプログラムだけを使うこと。** 現時点では実行ユーザーの権限とネットワークをホストと共有し、`rootfs` への書き込みも残る。未信頼コードを安全に実行するための環境ではない。
+
+Linux 5.9 以降で `clone3`、`close_range`、各 Namespace とマウント操作が利用できる環境を用意する。以下は静的リンク版 BusyBox が `/bin/busybox` にある場合の例。ビルドは一般ユーザーで行う。
+
+```sh
+cargo build --locked
+cargo test --locked
+sudo sh tests/busybox.sh target/debug/conc /bin/busybox
+```
+
+手元で用意した `rootfs` を使う場合は、直下に実ディレクトリ `proc/` を用意する。コマンドはコンテナ内の絶対パスで指定する。シェルを経由しないため、`/bin/sh` がない場合でも実行ファイルと必要なライブラリがあれば起動できる。
+
+```sh
+sudo target/debug/conc run ./rootfs -- /bin/busybox ps
+sudo target/debug/conc run ./rootfs -- /bin/sh
+```
+
+環境変数は `PATH` のみを渡す。通常終了時はコマンドの終了コード、シグナル終了時は `128 + シグナル番号` を返す。ランタイムの準備失敗は `125`、実行不可は `126`、実行ファイルやインタープリターが存在しない場合は `127`。PID 1 は一部のシグナルを既定で無視するため、`SIGTERM` で終了するにはアプリ側のハンドラーが必要になる場合がある。
+
+## BusyBox で確認すること
+
+[統合テスト](tests/busybox.sh) は一時的な `rootfs` を作り、シェルなしでの直接実行と、`/bin/sh` を追加した後の次の挙動を確認する。
+
+- `ps`：シェルはコンテナ内では PID 1、ホスト側では別の PID で見える。コンテナ内からホストのプロセスは見えない。
+- `hostname`：コンテナ内でホスト名を変えても、ホスト側の名前は変わらない。
+- `ls /`：コンテナ内では、指定した `rootfs` の中身が `/` として見える。
+- `exit`：シェルを終了すると、ランタイムが子プロセスを回収し、終了ステータスを呼び出し元に返す。
+
+## 7つの開発テーマ（目標）
+
+| テーマ | 実現したいこと | 工程 |
+|---|---|---|
+| Linux カーネル機能の現代化 | `clone3`、`pidfd`、cgroup v2 などを前提にプロセスとリソースを管理する | M1–M2 |
+| 実行過程の説明 | 設定からどのカーネル操作を選び、何が変化したかを示す | M2 |
+| 実行環境の検証 | 要求した制約と、ホストの制限を含む実効状態を比較する | M2 |
+| 決定性・再現性 | 障害や時刻・乱数を制御し、記録した入力で失敗を再現する | M3・M6 |
+| Capability-based Runtime | 作業ごとに必要なファイルや通信先への権限だけを明示的に渡す | M4 |
+| 高速な複製・分岐 | 同じ初期状態から独立した試行を作り、変更の比較・破棄を可能にする | M5 |
+| AI Agent 向けランタイム | 権限と予算を制限した複数の試行から、採用する変更だけを取り出す | M7 |
+
+実装順と各段階の完了条件は [ロードマップ](ROADMAP.md) を参照。BusyBox の次は、実行状態を観測できるようにして、ディスク容量不足のテストに取り組む。OCI・containerd 連携は独立した互換性の工程として進める。
+
+## 実験環境
+
+macOS では `cargo test` で CLI を確認できる。`conc run` は Linux 以外ではコマンドを起動せずに終了するため、統合テストには Lima などで専用の Linux VM を用意する。
+
+## 参考資料
+
+- [namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html) / [pivot_root(2)](https://man7.org/linux/man-pages/man2/pivot_root.2.html)
+- [Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) / [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+- [youki（Rust）](https://github.com/youki-dev/youki) / [runc（Go）](https://github.com/opencontainers/runc) / [crun（C）](https://github.com/containers/crun)
