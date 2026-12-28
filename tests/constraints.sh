@@ -61,3 +61,47 @@ code=0
 [ "$code" = 125 ] && [ ! -e "$root/out/bad" ] || exit 1
 grep -Fq '"verified":false' "$work/rejected"
 echo 'pre-exec receipt, negative access/TCP/scratch checks, fail-closed before exec: OK'
+
+# Freeze only the disposable fixture subtree. The exact same configuration
+# must run normally with time left, not after the audit budget has elapsed.
+cg=/sys/fs/cgroup
+echo +pids > "$cg/cgroup.subtree_control"
+parent=$cg/deadline-$$
+mkdir "$parent"
+echo +pids > "$parent/cgroup.subtree_control"
+for case in normal stalled queued; do
+    echo "{\"limits\":{\"parent\":\"$parent\",\"pids\":8},\"timeout_ms\":400,\"access\":{\"execute\":[\"/bin\"],\"write\":[\"/out\"]}}" > "$work/budget"
+    if [ "$case" != normal ]; then echo 1 > "$parent/cgroup.freeze"; fi
+    "$conc" run "$root" --config "$work/budget" --audit "$work/audit-$case" -- /bin/busybox touch "/out/$case" 2> "$work/budget-stderr" &
+    runner=$!
+    group=$parent/conc-$runner
+    if [ "$case" != normal ]; then
+        i=0
+        until [ -e "$group/cgroup.procs" ] && read -r pid < "$group/cgroup.procs"; do
+            i=$((i+1)); [ "$i" -lt 100 ]; sleep 0.002
+        done
+        if [ "$case" = queued ]; then
+            # The valid child can finish the probe but cannot cross the gate
+            # while the supervisor is descheduled. Resume only after expiry.
+            kill -STOP "$runner"
+            echo 0 > "$parent/cgroup.freeze"
+            sleep 0.60
+            kill -CONT "$runner"
+        fi
+    fi
+    code=0
+    wait "$runner" || code=$?
+    runner=
+    echo 0 > "$parent/cgroup.freeze"
+    [ ! -e "$group" ]
+    if [ "$case" = normal ]; then
+        [ "$code" = 0 ] && [ -e "$root/out/$case" ] || { cat "$work/budget-stderr"; exit 1; }
+        grep -q '"verified":true' "$work/audit-$case"
+        echo 'deadline 400ms normal: audited exec succeeded; cgroup removed'
+    else
+        [ "$code" = 124 ] && [ ! -e "$root/out/$case" ] && [ ! -d "/proc/$pid" ] || { cat "$work/budget-stderr"; exit 1; }
+        grep -q "deadline exceeded during audit; reaped child $pid" "$work/budget-stderr"
+        echo "deadline 400ms $case: exit=124; no app marker; child $pid reaped; cgroup removed"
+    fi
+done
+rmdir "$parent"

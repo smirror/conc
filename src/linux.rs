@@ -85,6 +85,14 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     args.exit_signal = libc::SIGCHLD as u64;
     let group = group::Group::create(&request.config.limits)?;
     let _group_fd = group.as_ref().map(|g| g.attach(&mut args)).transpose()?;
+    // The supervisor and child share one monotonic deadline, including setup
+    // and the audit exchange. Neither side can restart the clock at exec.
+    let started = Instant::now();
+    let budget = request
+        .config
+        .timeout_ms
+        .map(|ms| Duration::from_millis(ms.into()));
+    let deadline = budget.map(|duration| started + duration);
     // SAFETY: args and the pidfd output slot are live for the duration of the syscall.
     let pid = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) };
     check(
@@ -93,7 +101,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     )?;
     if pid == 0 {
         let child = audit.map(|(_parent, child)| child);
-        let code = match start(&request, mapping, init, child) {
+        let code = match start(&request, mapping, init, child, deadline) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("conc: {err}");
@@ -109,33 +117,45 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         init.created(pid as libc::pid_t)?;
         return Ok(0);
     }
-    let started = Instant::now();
-    let deadline = request
-        .config
-        .timeout_ms
-        .map(|ms| started + Duration::from_millis(ms.into()));
     // Keep short-lived trial workloads at the exec boundary while reading the
     // actual child state. EOF on either end aborts the launch, never bypasses it.
     if let Some((mut parent, child)) = audit {
         drop(child);
         let result = (|| {
-            parent.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let receipt: Option<access::Receipt> = serde_json::from_reader(&parent)?;
+            let receipt = read_receipt(
+                &mut parent,
+                deadline.unwrap_or(started + Duration::from_secs(5)),
+            )?;
             verify::audit(
                 &request,
                 pid as u32,
                 request.audit.as_ref().unwrap(),
                 receipt.as_ref(),
-                deadline.map(|at| at.duration_since(started)),
+                budget,
             )?;
+            // Even a valid report cannot authorize a launch after its deadline.
+            if expired(deadline) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             parent.write_all(b"+")
         })();
         if let Err(err) = result {
+            let timed_out = expired(deadline);
             drop(parent);
-            // SAFETY: this unreaped child belongs only to this supervisor.
+            // SAFETY: only this supervisor reaps the child. Wait before the
+            // group guard removes its directory, even on an interrupted wait.
             unsafe {
                 libc::kill(pid as _, libc::SIGKILL);
-                libc::waitpid(pid as _, ptr::null_mut(), 0);
+                while libc::waitpid(pid as _, ptr::null_mut(), 0) == -1 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+            if timed_out {
+                eprintln!("conc: deadline exceeded during audit; reaped child {pid}");
+                return Ok(124);
             }
             return Err(err);
         }
@@ -143,11 +163,46 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     supervise(pid as libc::pid_t, &pidfd, &signals, deadline)
 }
 
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|end| Instant::now() >= end)
+}
+
+// A per-read socket timeout alone is not an end-to-end budget. Recompute the
+// remainder after every partial read, including an interrupted syscall.
+fn read_receipt(stream: &mut UnixStream, end: Instant) -> io::Result<Option<access::Receipt>> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(serde_json::from_slice(&data)?)
+}
+
 fn start(
     request: &Run,
     mapping: Option<access::Mapping>,
     init: Option<&crate::oci::Init<'_>>,
     audit: Option<UnixStream>,
+    deadline: Option<Instant>,
 ) -> io::Result<u8> {
     if let Some(mapping) = mapping {
         mapping.install()?;
@@ -225,6 +280,12 @@ fn start(
     }
     if let Some(init) = init {
         init.before_exec()?;
+    }
+    // The parent may be descheduled after its last check, or the child may
+    // not consume the launch token immediately. The token itself never extends it.
+    if expired(deadline) {
+        eprintln!("conc: deadline exceeded before exec");
+        return Ok(124);
     }
     // SAFETY: both vectors are null-terminated and args/vars own their strings until exec.
     unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
