@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+conc=$1
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+base=$work/base
+cp -a /replay "$base"
+chmod u+w "$base" "$base/data" "$base/bin"
+cp "$2" "$base/bin/busybox"
+cp "$base/data/value" "$work/original"
+echo '+pids +cpu +memory' > /sys/fs/cgroup/cgroup.subtree_control
+cat > "$work/suite" <<'JSON'
+{"count":2,"parallel":2,"cases":[
+ {"command":["/bin/save"],"config":{"timeout_ms":3000,"limits":{"pids":8,"memory_bytes":67108864}},"record":{"seconds":1700000000,"byte":42},"expect":{"exit":0,"fired_count":0}},
+ {"command":["/bin/save"],"config":{"timeout_ms":3000,"limits":{"pids":8,"cpu_quota_us":50000}},"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"ENOSPC","count":1},"expect":{"exit":28,"fired_count":1}},
+ {"command":["/bin/busybox","sh","-ec","echo normal; echo put > /data/added"],"config":{"timeout_ms":3000},"expect":{"exit":0,"stdout":"normal\n"}}
+]}
+JSON
+out=$work/out
+run() { "$conc" scenario "$@"; }
+expect() {
+    code=0
+    run "$@" > "$work/result" 2> "$work/err" || code=$?
+    [ "$code" -ne 0 ] || exit 1
+}
+run test "$base" "$work/suite" "$out" || { find "$out" -name stderr -exec cat {} \;; exit 1; }
+grep -q '"matched":true' "$out/summary.json"
+[ "$(find "$out" -name result.json | wc -l)" -eq 6 ]
+# First pair must actually overlap, not just claim parallelism.
+start=$(sed -n 's/.*"id":"0002","matched":true,"start_us":\([0-9]*\).*/\1/p' "$out/summary.json")
+end=$(sed -n 's/^[^[]*\[{"end_us":\([0-9]*\),"id":"0001".*/\1/p' "$out/summary.json")
+[ "$start" -lt "$end" ]
+run diff "$out" 0001 0002 | grep -q '"equal":false'
+run diff "$out" 0001 0004 | grep -q '"equal":true'
+grep -q '"data/added":"added"' "$out/0003/result.json"
+run replay "$base" "$out" 0002 "$work/replayed" > "$work/result"
+grep -q '"exit":28' "$work/result"
+grep -q '"replay_match":true' "$work/replayed/stdout"
+expect replay "$base" "$out" 0003 "$work/unrecorded"
+expect diff "$out" ../1 0002
+expect test "$base" "$work/suite" "$out"
+expect test "$base" "$work/suite" "$base/overlap"
+for rule in 's/"parallel":2/"parallel":0/' 's/"pids":8/"pids":0/' 's/"nth_write":2/"nth_write":0/' 's|/data/value.tmp|/etc/hosts|' 's/"count":2/"oops":2/'; do
+    sed "$rule" "$work/suite" > "$work/invalid"
+    expect test "$base" "$work/invalid" "$work/bad"
+    [ "$code" = 2 ] && [ ! -e "$work/bad" ] || exit 1
+done
+printf x >> "$out/0002/trace.json"
+expect replay "$base" "$out" 0002 "$work/corrupt"
+[ ! -e "$work/corrupt" ]
+echo '{"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","true"],"config":{"timeout_ms":500},"expect":{"exit":1}}]}' > "$work/mismatch"
+expect test "$base" "$work/mismatch" "$work/missed"
+[ "$code" = 1 ]
+grep -q '"matched":false' "$work/missed/summary.json"
+[ -z "$(find "$work" -name .branch)" ]
+[ ! -e "$base/data/added" ]
+cmp "$base/data/value" "$work/original"
+echo 'scenarios: 6 isolated trials, overlap, same/different IDs, ENOSPC replay, invalid specs and mismatch controls: OK'
