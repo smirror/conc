@@ -11,7 +11,16 @@ fn conc(args: &[&str]) -> Output {
 fn help_requires_no_privileges() {
     let output = conc(&["--help"]);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("run ROOTFS --"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("run ROOTFS [--config FILE] --"));
+}
+
+#[test]
+fn planning_does_not_require_a_live_rootfs() {
+    let output = conc(&["plan", "/does/not/exist", "--", "/app"]);
+    assert!(output.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan[0]["operation"], "clone3");
+    assert_eq!(plan[1]["target"], "/does/not/exist");
 }
 
 #[test]

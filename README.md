@@ -27,6 +27,24 @@ sudo target/debug/conc run ./rootfs -- /bin/sh
 
 環境変数は `PATH` のみを渡す。通常終了時はコマンドの終了コード、シグナル終了時は `128 + シグナル番号` を返す。ランタイムの準備失敗は `125`、実行不可は `126`、実行ファイルやインタープリターが存在しない場合は `127`。PID 1 は一部のシグナルを既定で無視するため、`SIGTERM` で終了するにはアプリ側のハンドラーが必要になる場合がある。
 
+## 計画と検証
+
+`limits.json` の例。`parent` には CPU・メモリ・PID の各コントローラーを委譲した cgroup v2 ディレクトリを指定する。`conc` は既存の親を変更せず、専用の子を作り、`CLONE_INTO_CGROUP` で起動時から制限を適用する。
+
+```json
+{"limits":{"parent":"/sys/fs/cgroup/lab","cpu_quota_us":50000,"memory_bytes":536870912,"pids":8}}
+```
+
+```sh
+conc plan ./rootfs --config limits.json -- /bin/sh
+conc explain ./rootfs --config limits.json -- /bin/sh
+conc run ./rootfs --config limits.json -- /bin/sh
+# 別端末から、コンテナの PID 1 に対応するホスト PID を指定
+conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
+```
+
+`plan` は JSON、`explain` は理由付きのテキストを出す。どちらもコンテナや cgroup を作成しない。`verify` は検証元との Namespace の違い、ルートの同一性、`/proc`、要求した上限を観測する。`--json` を外すとテキスト表示。全項目一致は終了 0、差異 (`different`) や確認不能 (`unknown`) があれば 1。CPU は 100 ms 当たりの µs に換算し、見えている祖先を含めた最小の上限を示す。空き容量や性能の保証ではない。
+
 ## BusyBox で確認すること
 
 [統合テスト](tests/busybox.sh) は一時的な `rootfs` を作り、シェルなしでの直接実行と、`/bin/sh` を追加した後の次の挙動を確認する。

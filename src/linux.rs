@@ -10,8 +10,11 @@ use std::{
     ptr,
 };
 
+mod group;
 mod mounts;
 mod preflight;
+mod verify;
+pub(crate) use verify::verify;
 
 fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
     if result == -1 {
@@ -50,6 +53,8 @@ pub(super) fn run(request: Run) -> io::Result<u8> {
         | libc::CLONE_PIDFD) as u64;
     args.pidfd = (&mut fd as *mut libc::c_int) as u64;
     args.exit_signal = libc::SIGCHLD as u64;
+    let group = group::Group::create(&request.config.limits)?;
+    let _group_fd = group.as_ref().map(|g| g.attach(&mut args)).transpose()?;
     // SAFETY: args and the pidfd output slot are live for the duration of the syscall.
     let pid = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) };
     check(
@@ -102,8 +107,15 @@ fn start(request: &Run) -> io::Result<u8> {
         .collect::<Result<Vec<_>, _>>()?;
     let mut argv: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
     argv.push(ptr::null());
-    let envp = [c"PATH=/bin:/usr/bin:/sbin:/usr/sbin".as_ptr(), ptr::null()];
-    // SAFETY: both vectors are null-terminated and args owns their strings until exec.
+    let vars = request
+        .env
+        .iter()
+        .map(|s| CString::new(s.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut envp = vec![c"PATH=/bin:/usr/bin:/sbin:/usr/sbin".as_ptr()];
+    envp.extend(vars.iter().map(|v| v.as_ptr()));
+    envp.push(ptr::null());
+    // SAFETY: both vectors are null-terminated and args/vars own their strings until exec.
     unsafe { libc::execve(argv[0], argv.as_ptr(), envp.as_ptr()) };
     let err = io::Error::last_os_error();
     eprintln!("conc: exec {}: {err}", request.command.display());

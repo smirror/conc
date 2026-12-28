@@ -1,0 +1,141 @@
+use crate::Run;
+use serde::Serialize;
+use std::{
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Serialize)]
+struct Observation {
+    property: String,
+    requested: String,
+    observed: Option<String>,
+    source: String,
+    status: &'static str,
+}
+
+impl Observation {
+    fn new(key: &str, requested: &str, result: io::Result<(String, PathBuf)>) -> Self {
+        let (observed, source, status) = match result {
+            Ok((value, source)) => {
+                let status = if value == requested {
+                    "match"
+                } else {
+                    "different"
+                };
+                (Some(value), source.display().to_string(), status)
+            }
+            Err(e) => (None, e.to_string(), "unknown"),
+        };
+        Self {
+            property: key.into(),
+            requested: requested.into(),
+            observed,
+            source,
+            status,
+        }
+    }
+}
+
+fn read(file: &Path) -> io::Result<String> {
+    fs::read_to_string(file).map_err(|e| io::Error::other(format!("{}: {e}", file.display())))
+}
+
+fn cgroup(proc: &Path) -> io::Result<PathBuf> {
+    let contents = read(&proc.join("cgroup"))?;
+    let relative = contents
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or_else(|| io::Error::other("no cgroup v2 entry"))?;
+    let path = Path::new(relative);
+    if path
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(io::Error::other("cgroup is outside visible hierarchy"));
+    }
+    Ok(Path::new("/sys/fs/cgroup").join(path))
+}
+
+// Express CPU quotas in microseconds per 100ms so limits with different
+// periods are comparable. These are ceilings, not reserved resources.
+fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)> {
+    let mut best = None;
+    let mut source = group.join(key);
+    for dir in group.ancestors().take_while(|p| *p != root) {
+        let file = dir.join(key);
+        let raw = read(&file)?;
+        let mut words = raw.split_whitespace();
+        let invalid = || io::Error::other(format!("invalid limit: {}", file.display()));
+        let first = words.next().ok_or_else(invalid)?;
+        if first == "max" {
+            continue;
+        }
+        let mut value: u128 = first.parse::<u64>().map_err(|_| invalid())?.into();
+        if key == "cpu.max" {
+            let period = words
+                .next()
+                .and_then(|w| w.parse::<u64>().ok())
+                .filter(|v| *v != 0)
+                .ok_or_else(invalid)?;
+            value = value * 100000 / u128::from(period);
+        }
+        if best.is_none_or(|v| value < v) {
+            best = Some(value);
+            source = file;
+        }
+    }
+    Ok((best.map_or_else(|| "max".into(), |n| n.to_string()), source))
+}
+
+pub(crate) fn verify(request: &Run, pid: u32, json: bool) -> io::Result<u8> {
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    let mut rows = Vec::new();
+    for ns in ["pid", "uts", "mnt", "ipc"] {
+        let target = proc.join("ns").join(ns);
+        let result = (|| {
+            let distinct =
+                fs::read_link(&target)? != fs::read_link(Path::new("/proc/self/ns").join(ns))?;
+            Ok((if distinct { "isolated" } else { "shared" }.into(), target))
+        })();
+        rows.push(Observation::new(ns, "isolated", result));
+    }
+    let result = (|| {
+        let target = proc.join("root");
+        let a = fs::metadata(&target)?;
+        let b = fs::metadata(&request.rootfs)?;
+        let same = (a.dev(), a.ino()) == (b.dev(), b.ino());
+        Ok((if same { "selected" } else { "other" }.into(), target))
+    })();
+    rows.push(Observation::new("rootfs", "selected", result));
+    let result = (|| {
+        let file = proc.join("mountinfo");
+        let has_proc = read(&file)?.lines().any(|line| {
+            line.split_whitespace().nth(4) == Some("/proc") && line.contains(" - proc ")
+        });
+        Ok((has_proc.to_string(), file))
+    })();
+    rows.push(Observation::new("procfs", "true", result));
+    for (key, n) in request.config.limits.controls() {
+        let result =
+            cgroup(&proc).and_then(|path| ceiling(&path, Path::new("/sys/fs/cgroup"), key));
+        rows.push(Observation::new(key, &n.to_string(), result));
+    }
+    let ok = rows.iter().all(|r| r.status == "match");
+    if json {
+        println!("{}", serde_json::to_string(&rows)?);
+    } else {
+        for row in rows {
+            println!(
+                "{}: {} requested={} observed={} source={}",
+                row.property,
+                row.status,
+                row.requested,
+                row.observed.as_deref().unwrap_or("?"),
+                row.source
+            );
+        }
+    }
+    Ok(u8::from(!ok))
+}
