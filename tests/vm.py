@@ -1,0 +1,90 @@
+"""Run selected Linux tests in a throwaway, disconnected Apple Silicon VM."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+REPO = Path(__file__).resolve().parents[1]
+TESTS = REPO / 'tests'
+TARGET = 'aarch64-unknown-linux-musl'
+BUSYBOX = 'https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/busybox-static-1.37.0-r24.apk'
+DIGEST = '109b73f1c6cddcc7b4f16daf95fa2c2b907c80fe19287978a30f84c5efdc336c'
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def stage(root, suites, upstream):
+    for directory in ['bin', 'proc', 'tmp', 'run', 'var', 'sys', 'dev', 'etc', 'tests', 'root']:
+        (root / directory).mkdir(parents=True)
+    package = run('curl', '-fsSL', '--max-time', '30', BUSYBOX, stdout=subprocess.PIPE).stdout
+    if hashlib.sha256(package).hexdigest() != DIGEST:
+        raise ValueError('unexpected BusyBox package digest')
+    with tarfile.open(fileobj=io.BytesIO(package), mode='r:gz', ignore_zeros=True) as apk:
+        (root / 'bin/busybox').write_bytes(apk.extractfile('bin/busybox.static').read())
+    (root / 'bin/busybox').chmod(0o755)
+    (root / 'bin/sh').symlink_to('busybox')
+    (root / 'etc/passwd').write_text('root:x:0:0::/root:/bin/sh\nnobody:x:65534:65534::/tmp:/bin/sh\n')
+    (root / 'etc/group').write_text('root:x:0:\nnobody:x:65534:\n')
+    result = run('cargo', 'test', '--locked', '--target', TARGET, '--no-run', '--message-format=json',
+                 cwd=REPO, env=dict(os.environ, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld'),
+                 stdout=subprocess.PIPE)
+    for line in result.stdout.splitlines():
+        item = json.loads(line)
+        if item.get('executable') and item['target']['name'] == 'cli':
+            binary = Path(item['executable']).parent.parent / 'conc'
+            shutil.copy(binary, root / 'conc')
+            # cargo embeds this absolute executable path in integration tests.
+            link = root / binary.relative_to('/')
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to('/conc')
+            shutil.copy(item['executable'], root / 'cli')
+        if item.get('executable') and item['target']['name'] == 'conc' and item['profile']['test']:
+            shutil.copy(item['executable'], root / 'unit')
+    for suite in suites:
+        shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
+    for suite, helper in [('containerd', 'oci'), ('replay', 'replay')]:
+        if suite in suites or (suite == 'replay' and 'trials' in suites):
+            flags = ['--upstream-defaults'] if upstream and helper == 'oci' else []
+            run(sys.executable, TESTS / f'{helper}-assets.py', root, *flags, cwd=REPO)
+    (root / 'stage').write_text('SUITES="' + ' '.join(suites) + '"\n' + (TESTS / 'guest.sh').read_text())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
+    parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
+    parser.add_argument('suites', nargs='+', choices=sorted(p.stem for p in TESTS.glob('*.sh') if p.stem != 'guest'))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
+        d = Path(tmp)
+        stage(d / 'iso', args.suites, args.upstream_defaults)
+        run('tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.',
+            cwd=d, env=dict(os.environ, COPYFILE_DISABLE='1'))
+        (d / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
+        run('swiftc', TESTS / 'vm.swift', '-o', 'vm', cwd=d)
+        run('codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm', cwd=d)
+        try:
+            result = run('./vm', str(Path(args.kernel).resolve()), cwd=d, stdout=subprocess.PIPE, timeout=180)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            print((error.stdout or b'')[-3000:].decode(errors='replace'))
+            raise
+        output = result.stdout.decode(errors='replace')
+        print(output)
+        if 'VM-TEST-PASS' not in output.splitlines():
+            raise SystemExit('guest verification failed')
+    if d.exists():
+        raise RuntimeError('temporary VM directory still present')
+
+
+if __name__ == '__main__':
+    main()

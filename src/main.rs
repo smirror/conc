@@ -1,3 +1,183 @@
-fn main() {
-    println!("Hello, world!");
+use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
+
+#[cfg(target_os = "linux")]
+mod branch;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod oci;
+mod plan;
+#[cfg(target_os = "linux")]
+mod replay;
+#[cfg(target_os = "linux")]
+mod trials;
+
+const USAGE: &str = "Usage: conc run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       conc run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
+       conc plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       conc verify ROOTFS --pid HOST_PID [--config FILE] [--json]
+       conc record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       conc inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
+       conc replay ROOTFS TRACE [--scenario FILE]
+       conc branch create [--copy] BASE WORKSPACE
+       conc branch diff|discard WORKSPACE
+       conc trials BASE REPORT_DIR
+       conc [--root STATE_DIR] create|start|state|kill|delete ...";
+const RUNTIME_ERROR: u8 = 125;
+
+#[derive(Default)]
+struct Run {
+    rootfs: PathBuf,
+    command: PathBuf,
+    args: Vec<OsString>,
+    #[cfg(target_os = "linux")]
+    env: Vec<OsString>,
+    #[cfg(target_os = "linux")]
+    audit: Option<PathBuf>,
+    config: plan::Config,
+}
+
+fn usage() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, USAGE)
+}
+
+fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
+    let verb = args.next().ok_or_else(usage)?;
+    let verb = verb.to_str().ok_or_else(usage)?;
+    match verb {
+        "--help" | "-h" => {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        "record" | "replay" | "inject" => {
+            return replay::cli(std::iter::once(verb.into()).chain(args).collect())
+        }
+        #[cfg(target_os = "linux")]
+        "branch" => return branch::cli(args.collect()),
+        #[cfg(target_os = "linux")]
+        "trials" => return trials::cli(args.collect()),
+        #[cfg(target_os = "linux")]
+        "create" | "start" | "state" | "kill" | "delete" | "features" | "--version" | "-v"
+        | "--root" | "--log" | "--log-format" | "--rootless" => {
+            return oci::cli(std::iter::once(verb.into()).chain(args).collect())
+        }
+        #[cfg(target_os = "linux")]
+        v if v.starts_with("--root=") || v.starts_with("--log=") => {
+            return oci::cli(std::iter::once(verb.into()).chain(args).collect())
+        }
+        "run" | "plan" | "explain" | "verify" => (),
+        _ => return Err(usage()),
+    }
+    let mut request = Run {
+        rootfs: args
+            .next()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(usage)?
+            .into(),
+        ..Run::default()
+    };
+    let mut pid = None;
+    let mut json = false;
+    loop {
+        match args.next().as_deref().and_then(|v| v.to_str()) {
+            Some("--config") => {
+                request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
+            }
+            #[cfg(target_os = "linux")]
+            Some("--audit") if verb == "run" => {
+                let file = PathBuf::from(args.next().ok_or_else(usage)?);
+                let name = file.file_name().ok_or_else(usage)?;
+                let path = std::path::absolute(&file)?;
+                let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
+                request.rootfs = request.rootfs.canonicalize()?;
+                if parent.starts_with(&request.rootfs) {
+                    return Err(io::Error::other("audit must be outside rootfs"));
+                }
+                request.audit = Some(parent.join(name));
+            }
+            Some("--pid") if verb == "verify" => {
+                pid = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse::<u32>().ok())
+                        .filter(|&p| p > 0)
+                        .ok_or_else(usage)?,
+                );
+            }
+            Some("--json") if verb == "verify" => json = true,
+            None if verb == "verify" => return verify(&request, pid.ok_or_else(usage)?, json),
+            Some("--") if verb != "verify" => break,
+            _ => return Err(usage()),
+        }
+    }
+    request.command = args.next().ok_or_else(usage)?.into();
+    if !request.command.is_absolute() {
+        return Err(usage());
+    }
+    request.args = args.collect();
+    if verb == "run" {
+        return run(request);
+    }
+    plan::show(&request, verb == "explain")?;
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+use linux::{run, verify};
+
+#[cfg(not(target_os = "linux"))]
+fn run(request: Run) -> io::Result<u8> {
+    verify(&request, 0, false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify(_: &Run, _: u32, _: bool) -> io::Result<u8> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Linux namespaces are required; run inside a Linux VM",
+    ))
+}
+
+// The supervisor changes cwd and signal masks. Keep the recorder outside it.
+#[cfg(target_os = "linux")]
+fn execute(request: Run) -> io::Result<u8> {
+    // SAFETY: this CLI is single-threaded; the child never returns to the caller.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        let code = run(request).unwrap_or_else(|e| {
+            eprintln!("conc: {e}");
+            RUNTIME_ERROR
+        });
+        // SAFETY: exit only the forked supervisor, without flushing inherited streams.
+        unsafe { libc::_exit(code.into()) }
+    }
+    let mut status = 0;
+    // SAFETY: status is writable; pid is the supervisor we just created.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    if !libc::WIFEXITED(status) {
+        return Err(io::Error::other("supervisor terminated by signal"));
+    }
+    Ok(libc::WEXITSTATUS(status) as u8)
+}
+
+fn main() -> ExitCode {
+    match cli(env::args_os().skip(1)) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            eprintln!("{err}");
+            ExitCode::from(2)
+        }
+        Err(err) => {
+            eprintln!("conc: {err}");
+            ExitCode::from(RUNTIME_ERROR)
+        }
+    }
 }

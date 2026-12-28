@@ -1,0 +1,69 @@
+# OCI ライフサイクルと containerd の検証
+
+**破棄できる aarch64 Linux VM 専用。** ゲストの root で信頼できる BusyBox だけを実行する。ホストで起動するのはビルド用のツールで、ホストの containerd や Docker は使わない。レジストリ、イメージ、ゲストのネットワーク、`runc` 本体やその代替ラッパーは不要。
+
+## 実行方法
+
+Apple Silicon の macOS で、[VM ランナー](../tests/vm.py) の前提に加えて Go 1.25 以降を用意する。
+
+```sh
+python3 tests/vm.py containerd
+```
+
+別に ISO を作る場合は、次の順に実行する。最初のコマンドは **ISO 化する前のディレクトリ** に `/tests/oci/` と `/tests/containerd.sh` を追加するだけで、VM を起動しない。
+
+```sh
+# macOS
+python3 tests/oci-assets.py PATH_TO_FRESH_ISO_ROOT
+
+# 作成した読み取り専用 ISO から起動したゲスト内
+sh /tests/containerd.sh /conc
+```
+
+[ビルドスクリプト](../tests/oci-assets.py) は [containerd v2.2.10](https://github.com/containerd/containerd/tree/v2.2.10) と [opencontainers/runtime-tools bd3b0bd00f44](https://github.com/opencontainers/runtime-tools/tree/bd3b0bd00f44/validation) の Go モジュールの版と `h1:` チェックサムを固定する。依存関係には各モジュールの `go.mod` と `go.sum` を使う。初回はホストからダウンロードし、以後は通常の Go キャッシュを再利用する。キャッシュだけでの再ビルドは `GOPROXY=off` を付けて確認できる。`CGO_ENABLED=0` の Linux/arm64 向けで、CRI、devmapper、ZFS、トレーシングをビルドから外す。Go 1.27.5 で追加分は約 74 MiB。
+
+ゲストには `/conc`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。
+
+## 実測結果（Linux 7.0.14-linuxkit / arm64）
+
+- `python3 tests/vm.py oci containerd`：5操作と拒否ケース、下記の入力限定13件、実際の containerd 2.2.10 + shim での比較が通過。単体・shim とも PID 1 を確認し、TERM 後の標準出力が一致、終了値は37、削除後はタスク・コンテナ・ID の残留なし。
+- `python3 tests/vm.py --upstream-defaults containerd`：上流の入力を変更せず同じ4スイートを実行。すべてのスイートに不合格項目があった。`process.capabilities` が未対応で、設定を無視せず `create` が失敗した。shim 比較は成功したがコマンド全体は非ゼロ。他の適合性スイートは未実施。
+
+## 判定する範囲
+
+[ゲストスクリプト](../tests/containerd.sh) は次の二つを検証する。どちらか一方でも失敗すると終了コードは非ゼロになる。ビルドの成功や片方の `OK` だけでは合格にならない。
+
+### runtime-tools：BusyBox 用入力での部分検証
+
+`RUNTIME=/conc` で上流の `validation` 実行ファイルを呼ぶ。ゲストで `rootfs-arm64.tar.gz` を作り、上流の `PrepareBundle` に展開させる。各テストは `root.path` を `.` に変更し、テストごとに引数を指定する。
+
+| 上流のテスト | 期待する TAP 件数 | 主な対象 |
+| --- | ---: | --- |
+| `create` | 4 | ID なし、作成、state の ID、重複 ID |
+| `state` | 3 | ID なし、存在しない ID、作成後の状態取得 |
+| `kill` | 5 | ID なし、存在しない ID、created・stopped・running への KILL |
+| `kill_no_effect` | 1 | `start` 後に停止したプロセスへの KILL で状態が変化しないこと、`delete` |
+
+上流の Linux 既定値は Network Namespace、追加マウント、Capabilities、rlimit、デバイス制限、seccomp なども要求する。既定の **BusyBox subset** では一時展開した `generate/generate.go` の入力生成だけを変更する。`New("linux")` には `NewFromFile` で後述の shim と同じ OCI 設定を読み込ませ、`SetProcessArgs` では相対コマンドを `/bin/` からの絶対パスにする。`validation` のコード・判定・ランタイム呼び出しは変更しない。未対応の要求をランタイムに無視させる試験ではない。
+
+**上流の既定設定とは別の結果として扱う。** 無変更の上流版を試すには、新しい ISO ルートに `python3 tests/oci-assets.py --upstream-defaults PATH_TO_FRESH_ISO_ROOT` で準備し、同じゲストコマンドを使う。プロファイル名をゲストに表示し、未対応設定による失敗もそのまま報告する。全適合性試験、独立した `validation/start`・`validation/delete`、権限やリソース制限の適合はこの 13 件からは判断できない。
+
+TAP は終了コードだけでなく、予定件数、連番、全件の `ok` を確認する。スキップ、診断用標準エラー、タイムアウト、途中終了も合格扱いしない。失敗時は TAP と標準エラーを出力し、shim 比較も試す。
+
+### containerd：単体実行との比較
+
+専用のソケットと状態ディレクトリで containerd を起動する。`ctr run --rm --config ... --runtime io.containerd.runc.v2 --runc-binary=/conc` で実際の `containerd-shim-runc-v2` に渡す。OCI 1.0.2 の入力は書き込み可能な絶対パスの rootfs、uid/gid 0、非端末、`cwd=/`、PID・Mount・UTS・IPC Namespace と `/proc`。スナップショットや `ctr run --rootfs` の既定設定は検証しない。
+
+単体の `/conc run` と同じ `/bin/sh /probe` を使う。ゲスト側の PID と rootfs を照合し、shim 側では `ctr tasks list`、PID ファイル、`conc state` の実行中 PID も照合する。準備完了後に単体では監督プロセスに、shim 側では `ctr tasks kill` で TERM を送る。標準出力は `pid=1` と `stopped` の 2 行、終了コードは 37。両方で子 PID とマウントが残らず、`--rm` 後はタスク・コンテナ一覧が空で、ランタイムの ID が消え、`state` が不存在を返すことを確認する。
+
+shim が使う CLI は次の形。`create` は標準入出力を init に引き継ぎ、ゲストから見た init の PID を改行なしの十進数で保存して戻る。`start` 前にはアプリを実行せず、終了時は shim が直接 init を回収できること。`--root` には `--runc-root` に containerd の名前空間 `conc` を追加したパスが渡る。
+
+```text
+/conc --root DIR/conc --log BUNDLE/log.json --log-format json COMMAND ...
+  create --bundle BUNDLE --pid-file BUNDLE/init.pid probe
+  start probe
+  kill probe 15
+  delete probe
+```
+
+異常終了時には `kill [--all] probe 9` や `delete --force probe` もあり得る。runtime-tools はグローバルオプションや PID ファイルなしの `create --bundle BUNDLE ID`、`state ID`、`kill ID KILL`、`delete [--force] ID` も使う。
