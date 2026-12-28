@@ -1,7 +1,7 @@
 use std::process::{Command, Output};
 
-fn conc(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_conc"))
+fn tera(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tera"))
         .args(args)
         .output()
         .unwrap()
@@ -9,14 +9,19 @@ fn conc(args: &[&str]) -> Output {
 
 #[test]
 fn help_requires_no_privileges() {
-    let output = conc(&["--help"]);
+    let output = tera(&["--help"]);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("run ROOTFS [--config FILE] --"));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.starts_with("Usage: tera run ROOTFS [--config FILE] --"));
+    assert!(help
+        .lines()
+        .skip(1)
+        .all(|line| line.trim_start().starts_with("tera ")));
 }
 
 #[test]
 fn planning_does_not_require_a_live_rootfs() {
-    let output = conc(&["plan", "/does/not/exist", "--", "/app"]);
+    let output = tera(&["plan", "/does/not/exist", "--", "/app"]);
     assert!(output.status.success());
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan[0]["operation"], "clone3");
@@ -33,7 +38,7 @@ fn rejects_ambiguous_commands_before_setup() {
         &["run", "rootfs", "--", "sh"],
         &["run", "", "--", "/bin/sh"],
     ] {
-        let output = conc(args);
+        let output = tera(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty());
     }
@@ -41,7 +46,7 @@ fn rejects_ambiguous_commands_before_setup() {
 
 #[test]
 fn never_falls_back_to_running_on_the_host() {
-    let output = conc(&["run", "/", "--", "/bin/echo", "must not run"]);
+    let output = tera(&["run", "/", "--", "/bin/echo", "must not run"]);
     assert_eq!(output.status.code(), Some(125));
     assert!(output.stdout.is_empty());
     let message = String::from_utf8_lossy(&output.stderr);

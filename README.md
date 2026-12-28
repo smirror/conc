@@ -1,4 +1,6 @@
-# Rust で自作するコンテナランタイム
+# terrarium — Rust で自作するコンテナランタイム
+
+リポジトリと Cargo パッケージは `terrarium`、実行コマンドは `tera`。`cargo build --locked` で `target/debug/tera` が生成される。
 
 Rust で Linux 向けの低レベルコンテナランタイムを自作し、**アプリケーションを変更せずに、テストしたい実行条件を作り、失敗を再現できる環境**を目指す。隔離やリソース制限の仕組みを理解するところから始め、[OCI Runtime Specification](https://github.com/opencontainers/runtime-spec) に沿って containerd からも呼び出せるようにする。
 
@@ -15,39 +17,39 @@ Linux 5.9 以降で `clone3`、`close_range`、各 Namespace とマウント操�
 ```sh
 cargo build --locked
 cargo test --locked
-sudo sh tests/busybox.sh target/debug/conc /bin/busybox
+sudo sh tests/busybox.sh target/debug/tera /bin/busybox
 ```
 
 手元で用意した `rootfs` を使う場合は、直下に実ディレクトリ `proc/` を用意する。コマンドはコンテナ内の絶対パスで指定する。シェルを経由しないため、`/bin/sh` がない場合でも実行ファイルと必要なライブラリがあれば起動できる。
 
 ```sh
-sudo target/debug/conc run ./rootfs -- /bin/busybox ps
-sudo target/debug/conc run ./rootfs -- /bin/sh
+sudo target/debug/tera run ./rootfs -- /bin/busybox ps
+sudo target/debug/tera run ./rootfs -- /bin/sh
 ```
 
 環境変数は `PATH` のみを渡す。通常終了時はコマンドの終了コード、シグナル終了時は `128 + シグナル番号` を返す。ランタイムの準備失敗は `125`、実行不可は `126`、実行ファイルやインタープリターが存在しない場合は `127`。PID 1 は一部のシグナルを既定で無視するため、`SIGTERM` で終了するにはアプリ側のハンドラーが必要になる場合がある。
 
 ## 計画と検証
 
-`limits.json` の例。`parent` には CPU・メモリ・PID の各コントローラーを委譲した cgroup v2 ディレクトリを指定する。`conc` は既存の親を変更せず、専用の子を作り、`CLONE_INTO_CGROUP` で起動時から制限を適用する。
+`limits.json` の例。`parent` には CPU・メモリ・PID の各コントローラーを委譲した cgroup v2 ディレクトリを指定する。`tera` は既存の親を変更せず、専用の子を作り、`CLONE_INTO_CGROUP` で起動時から制限を適用する。
 
 ```json
 {"limits":{"parent":"/sys/fs/cgroup/lab","cpu_quota_us":50000,"memory_bytes":536870912,"pids":8}}
 ```
 
 ```sh
-conc plan ./rootfs --config limits.json -- /bin/sh
-conc explain ./rootfs --config limits.json -- /bin/sh
-conc run ./rootfs --config limits.json -- /bin/sh
+tera plan ./rootfs --config limits.json -- /bin/sh
+tera explain ./rootfs --config limits.json -- /bin/sh
+tera run ./rootfs --config limits.json -- /bin/sh
 # 別端末から、コンテナの PID 1 に対応するホスト PID を指定
-conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
+tera verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 ```
 
 `plan` は JSON、`explain` は理由付きのテキストを出す。どちらもコンテナや cgroup を作成しない。`verify` は検証元との Namespace の違い、ルートの同一性、`/proc`、要求した上限を観測する。`--json` を外すとテキスト表示。全項目一致は終了 0、差異 (`different`) や確認不能 (`unknown`) があれば 1。CPU は 100 ms 当たりの µs に換算し、見えている祖先を含めた最小の上限を示す。空き容量や性能の保証ではない。
 
 `verify` は `/proc/PID/root/scratch` に対する `statvfs` とマウント情報から tmpfs 容量を調べ、`/proc/PID/net/tcp` から TCP 待ち受け先を確認する。待ち受けと接続許可は別の条件。既存プロセスの Landlock 許可先や監督側の期限は `/proc` から復元できないため `unknown` とする。
 
-これらも確認するには `conc run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app` を使う。`execve` 前にカーネルが受理した許可内容と制約適用後の子によるディレクトリ・TCP 検査を親へ渡し、観測結果と監督側の期限を照合する。記録先は `rootfs` 外の新規ファイルに限る。[`access` による入力と出力の分離](docs/access.md) では、子の Mount Namespace でルートを再帰的に読み取り専用にし、出力先だけを別マウントで書き込み可能に保つ。入力の所有者でも `chmod` できない。読み取り・実行先と出力先の重複、出力先のハードリンクは拒否する。実行中に外部から変更されない信頼済みのツリーを使うこと。
+これらも確認するには `tera run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app` を使う。`execve` 前にカーネルが受理した許可内容と制約適用後の子によるディレクトリ・TCP 検査を親へ渡し、観測結果と監督側の期限を照合する。記録先は `rootfs` 外の新規ファイルに限る。[`access` による入力と出力の分離](docs/access.md) では、子の Mount Namespace でルートを再帰的に読み取り専用にし、出力先だけを別マウントで書き込み可能に保つ。入力の所有者でも `chmod` できない。読み取り・実行先と出力先の重複、出力先のハードリンクは拒否する。実行中に外部から変更されない信頼済みのツリーを使うこと。
 
 `access.read` の検査では、権限を落とした子が入力ツリー内の各ディレクトリの一覧・検索権限を確認し、通常ファイルを読み取り専用で開く。内容は記録せず、リンクや特殊ファイルは確認不能として拒否する。対象は `execve` 直前の状態に限る。書き込み許可の検査には無名一時ファイル (`O_TMPFILE`) が必要。`access` 付きの `--audit` は制約適用後の子から専用サービスに HTTP リクエストを送り、正常応答と切断を区別する。遅延・DNS はこの検査では保証しない。外部からの `verify` では応答を試さず、既定の正常応答を要求した場合も含め `service.behavior` を `unknown` とする。差異や確認不能がある場合、`--audit` はアプリを起動しない。
 
@@ -75,13 +77,13 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 ## 同じ初期状態から分岐する
 
-`conc branch create BASE WORKSPACE` で `WORKSPACE/merged` に独立した OverlayFS の実行環境を作る。`conc branch diff WORKSPACE` で追加・変更・削除を確認し、`conc branch discard WORKSPACE` で破棄する。下層の `BASE` は使用中に変更しない。[並列実行と全コピーの比較](docs/branches.md) に手順と計測結果を記載している。
+`tera branch create BASE WORKSPACE` で `WORKSPACE/merged` に独立した OverlayFS の実行環境を作る。`tera branch diff WORKSPACE` で追加・変更・削除を確認し、`tera branch discard WORKSPACE` で破棄する。下層の `BASE` は使用中に変更しない。[並列実行と全コピーの比較](docs/branches.md) に手順と計測結果を記載している。
 
 ## 特定の書き込みの失敗と再生
 
 [記録・再生の手順](docs/replay.md) では、同じ動的リンク版 `/bin/save` に合成時刻とテスト用の乱数を渡し、指定した一時ファイルへの2回目の `write` だけを失敗させる。注入の発火、終了コード、元データ保全を別々に確認し、対象を初期状態に戻して `replay` する。`python3 tests/vm.py replay` で10回の再生と入力を変えた対照実験を行う。これは単一スレッドの保存テスト専用で、静的バイナリや任意のプログラム全体の再生ではない。
 
-`conc record ROOTFS TRACE --time 1700000000 --random 42 --scenario rule.json` の `rule.json` では、対象・何回目の書き込みからか・障害・注入回数の上限を指定できる。
+`tera record ROOTFS TRACE --time 1700000000 --random 42 --scenario rule.json` の `rule.json` では、対象・何回目の書き込みからか・障害・注入回数の上限を指定できる。
 
 ```json
 {"target":"/data/value.tmp","nth_write":2,"fault":"short_write","count":2}
@@ -91,11 +93,11 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 ## AI Agent の試行を模擬する
 
-`conc trials BASE REPORT_DIR` は、信頼できる保存プログラムと BusyBox を含む同じ初期ツリーから、保存成功・保存失敗・タイムアウトの3試行を順に分岐する。各試行で `execve` の直前に親から子の実効状態を検査し、確認できない場合は実行を拒否する。失敗した保存は別の新しい分岐で再生する。`REPORT_DIR/review/data/value` に成功した変更だけを出力し、元のツリーには適用しない。[準備とレポートの読み方](docs/trials.md) を参照。任意のエージェントを実行するものではない。
+`tera trials BASE REPORT_DIR` は、信頼できる保存プログラムと BusyBox を含む同じ初期ツリーから、保存成功・保存失敗・タイムアウトの3試行を順に分岐する。各試行で `execve` の直前に親から子の実効状態を検査し、確認できない場合は実行を拒否する。失敗した保存は別の新しい分岐で再生する。`REPORT_DIR/review/data/value` に成功した変更だけを出力し、元のツリーには適用しない。[準備とレポートの読み方](docs/trials.md) を参照。任意のエージェントを実行するものではない。
 
 ## OCI・containerd との連携
 
-[対応している OCI Bundle と5操作](docs/oci.md) を使えば、シナリオを用意せずに `create`・`start`・`state`・`kill`・`delete` を実行できる。[実機テスト](docs/oci-tests.md) では containerd の `io.containerd.runc.v2` shim に `/conc` を指定する。対応は非端末・UID/GID 0・専用の4つの Namespace などに限定され、**汎用の runc 互換実装ではない**。OCI Runtime Tools は BusyBox 用の入力で13件合格、上流の既定入力では `process.capabilities` が未対応で失敗した。
+[対応している OCI Bundle と5操作](docs/oci.md) を使えば、シナリオを用意せずに `create`・`start`・`state`・`kill`・`delete` を実行できる。[実機テスト](docs/oci-tests.md) では containerd の `io.containerd.runc.v2` shim に `/tera` を指定する。対応は非端末・UID/GID 0・専用の4つの Namespace などに限定され、**汎用の runc 互換実装ではない**。OCI Runtime Tools は BusyBox 用の入力で13件合格、上流の既定入力では `process.capabilities` が未対応で失敗した。
 
 ## BusyBox で確認すること
 
@@ -122,7 +124,7 @@ conc verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 
 ## 実験環境
 
-macOS では `cargo test` で CLI を確認できる。`conc run` は Linux 以外ではコマンドを起動せずに終了する。
+macOS では `cargo test` で CLI を確認できる。`tera run` は Linux 以外ではコマンドを起動せずに終了する。
 
 Apple Silicon では Swift、Python 3、Rust の `aarch64-unknown-linux-musl` ターゲットと Docker Desktop 同梱の Linux カーネルを使って `python3 tests/vm.py busybox preflight` を実行できる。`--kernel PATH` でカーネルを指定できる。ホストで SHA-256 照合付きの静的 BusyBox を取得し、ネットワーク・共有ディレクトリのない一時 VM でテストする。Docker デーモンは起動しない。
 

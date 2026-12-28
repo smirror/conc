@@ -41,14 +41,14 @@ def stage(root, suites, upstream):
     for line in result.stdout.splitlines():
         item = json.loads(line)
         if item.get('executable') and item['target']['name'] == 'cli':
-            binary = Path(item['executable']).parent.parent / 'conc'
-            shutil.copy(binary, root / 'conc')
+            binary = Path(item['executable']).parent.parent / 'tera'
+            shutil.copy(binary, root / 'tera')
             # cargo embeds this absolute executable path in integration tests.
             link = root / binary.relative_to('/')
             link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to('/conc')
+            link.symlink_to('/tera')
             shutil.copy(item['executable'], root / 'cli')
-        if item.get('executable') and item['target']['name'] == 'conc' and item['profile']['test']:
+        if item.get('executable') and item['target']['name'] == 'tera' and item['profile']['test']:
             shutil.copy(item['executable'], root / 'unit')
     for suite in suites:
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')

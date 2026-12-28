@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run in the disposable guest with /replay staged by replay-assets.py.
 set -eu
-conc=${1:-/conc}
+conc=${1:-/tera}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM

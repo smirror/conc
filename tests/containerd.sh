@@ -1,7 +1,7 @@
 #!/bin/sh
 # Guest only. Run the upstream TAP suites and an independent shim comparison.
 set -eu
-conc=${1:-/conc}
+conc=${1:-/tera}
 busybox=${2:-/bin/busybox}
 export PATH=/tests/oci/bin:$PATH
 work=$(mktemp -d /tmp/conc-oci.XXXXXX)
