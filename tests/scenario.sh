@@ -12,7 +12,7 @@ echo '+pids +cpu +memory' > /sys/fs/cgroup/cgroup.subtree_control
 cat > "$work/suite" <<'JSON'
 {"count":2,"parallel":2,"cases":[
  {"command":["/bin/save"],"config":{"timeout_ms":3000,"limits":{"pids":8,"memory_bytes":67108864}},"record":{"seconds":1700000000,"byte":42},"expect":{"exit":0,"fired_count":0}},
- {"command":["/bin/save"],"config":{"timeout_ms":3000,"limits":{"pids":8,"cpu_quota_us":50000}},"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"ENOSPC","count":1},"expect":{"exit":28,"fired_count":1}},
+ {"command":["/bin/save"],"config":{"timeout_ms":3000,"limits":{"pids":8,"cpu_quota_us":50000}},"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"ENOSPC","count":1},"expect":{"exit":28,"fired_count":1,"changes":[{"path":"data/attempt","kind":"added"}]}},
  {"command":["/bin/busybox","sh","-ec","echo normal; echo put > /data/added"],"config":{"timeout_ms":3000},"expect":{"exit":0,"stdout":"normal\n"}}
 ]}
 JSON
@@ -36,6 +36,40 @@ grep -q '"data/added":"added"' "$out/0003/result.json"
 run replay "$base" "$out" 0002 "$work/replayed" > "$work/result"
 grep -q '"exit":28' "$work/result"
 grep -q '"replay_match":true' "$work/replayed/stdout"
+grep -Fq '"change_mismatches":[]' "$work/replayed/result.json"
+# The same exit and stdout must not mask a corrupted or unexpected file.
+sha=$(printf 'paid\n' | sha256sum | cut -d' ' -f1)
+change_case() {
+    printf '{"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","sh","-ec","%s"],"config":{"timeout_ms":2000},"expect":{"exit":0,"changes":%s}}]}\n' "$1" "$2" > "$work/files"
+}
+change_case true '[]'
+run test "$base" "$work/files" "$work/clean" > /dev/null
+change_case 'echo paid > /data/value; echo receipt > /data/new' "[{\"path\":\"data/value\",\"kind\":\"modified\",\"sha256\":\"$sha\"},{\"path\":\"data/new\",\"kind\":\"added\"}]"
+run test "$base" "$work/files" "$work/paid" > /dev/null
+change_case 'busybox rm /data/value' '[{"path":"data/value","kind":"deleted"}]'
+run test "$base" "$work/files" "$work/deleted" > /dev/null
+for issue in extra missing wrong-kind wrong-hash link; do
+    case $issue in
+        extra) change_case 'echo junk > /data/tmp' '[]';;
+        missing) change_case true '[{"path":"data/new","kind":"added"}]';;
+        wrong-kind) change_case 'echo paid > /data/value' '[{"path":"data/value","kind":"deleted"}]';;
+        wrong-hash) change_case 'echo lost > /data/value' "[{\"path\":\"data/value\",\"kind\":\"modified\",\"sha256\":\"$sha\"}]";;
+        link) change_case 'busybox ln -s /data/value /data/new' "[{\"path\":\"data/new\",\"kind\":\"added\",\"sha256\":\"$sha\"}]";;
+    esac
+    expect test "$base" "$work/files" "$work/$issue"
+    [ "$code" = 1 ]
+    grep -Fq '"change_mismatches":[{' "$work/$issue/0001/result.json"
+    grep -Fq '"matched":false' "$work/$issue/summary.json"
+done
+for spec in 'null' '[{"path":"/tmp/file","kind":"added"}]' '[{"path":"../x","kind":"added"}]' \
+    '[{"path":"x","kind":"lost"}]' '[{"path":"x","kind":"added"},{"path":"x","kind":"deleted"}]' \
+    '[{"path":"x","kind":"modified","sha256":null}]' '[{"path":"x","kind":"modified","sha256":"bad"}]' \
+    "[{\"path\":\"x\",\"kind\":\"deleted\",\"sha256\":\"$sha\"}]"; do
+    change_case true "$spec"
+    expect test "$base" "$work/files" "$work/invalid-files"
+    [ "$code" = 2 ] && [ ! -e "$work/invalid-files" ] || exit 1
+done
+echo 'file expectations: exact changes and SHA-256, replay, 5 mismatch and 8 invalid controls: OK'
 expect replay "$base" "$out" 0003 "$work/unrecorded"
 expect diff "$out" ../1 0002
 expect test "$base" "$work/suite" "$out"

@@ -19,7 +19,7 @@ tera scenario replay BASE REPORT 0002 REPLAY_REPORT
     {"command":["/bin/save"],"config":{"timeout_ms":3000,"limits":{"pids":8}},
      "record":{"seconds":1700000000,"byte":42},
      "fault":{"target":"/data/value.tmp","nth_write":2,"fault":"ENOSPC","count":1},
-     "expect":{"exit":28,"fired_count":1}}
+     "expect":{"exit":28,"fired_count":1,"changes":[{"path":"data/attempt","kind":"added"}]}}
   ]
 }
 ```
@@ -27,5 +27,13 @@ tera scenario replay BASE REPORT 0002 REPLAY_REPORT
 - 一般コマンドは `{"command":["/bin/busybox","echo","ok"],"config":{"timeout_ms":500},"expect":{"exit":0,"stdout":"ok\n"}}` のように指定する。シェル展開はしない。`config` は `run` と同じで、期限は必須。`stdout` は任意の完全一致。125〜127 は起動エラー用に予約。通常のコマンドには `record` を付けない。
 - `record` と `fault` は [保存アダプター](replay.md) の対象専用。`expect.exit` はアプリの値、`fired_count` は実発火回数で、規則が発火しない対照も指定できる。`diff` は結果と差分パス・変更ファイルのハッシュなどを比較する。`replay` は記録済み ID のみ対象とし、記録のダイジェスト、イベント、初期・終了状態を照合する。ダイジェストは署名ではない。レポートは信頼できる場所で保持する。
 - 合計 1〜256 試行、並列度 1〜16。`summary.json` に単調時計での開始終了時刻と成否、各 ID に設定、標準出力・エラー、`result.json`、記録時は `trace.json` を残す。`test` と `replay` は期待一致なら 0、不一致なら 1。不正な設定は起動前に拒否。障害や割り込み時も実行中のバッチを回収し、診断用の部分ログは残す。出力容量に余裕のある VM を使い、未信頼のプログラム・入力は与えない。
+
+## M15 — 障害後のファイル差分を検査する
+
+上の ENOSPC ケースでは、書き込みに失敗して終了28を返すだけでなく、`data/attempt` だけが追加されることを要求する。`data/value` を上書きしたり、`data/value.tmp` が残ったりすると不合格になる。保存した ID の `replay` でも同じ条件を適用する。
+
+- `expect.changes` を省略すると差分は記録のみ。`[]` は分岐終了時に差分なしを要求する。リストを指定すると、`tera branch diff` の全項目（ディレクトリを含む）が順不同で一致する必要がある。一時的な変更や時刻だけの変更、マウント解除後に残らない tmpfs 内の変更は対象外。
+- `path` は分岐ルートからの相対パス。絶対パス、空の要素、`.`、`..`、重複は起動前に拒否する。`kind` は `added`、`modified`、`deleted` のいずれか。作成・変更された通常ファイルの内容も照合するには `sha256` に小文字の16進64桁を指定する。リンク先をたどってハッシュを計算することはない。
+- 不一致は `result.json` の `change_mismatches` にパス・判定項目・期待値・観測値を残し、試行と全体の `matched` が `false`、コマンドの終了値が1になる。差分の欠落と余分な変更は、それぞれ観測値または期待値が `null` になる。不正な指定は終了2。
 
 検証: `python3 tests/vm.py scenario`。正常、障害、同じ・異なる結果、記録改変、期待外れ、不正設定、分岐破棄と元ファイルの保持を確認する。
