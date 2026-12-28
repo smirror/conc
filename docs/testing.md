@@ -1,0 +1,83 @@
+# テストと検証の手順
+
+[使い方一覧](README.md) · [工程ごとの完了条件](milestones.md) · [次の実装候補](../ROADMAP.md)
+
+リポジトリ直下で実行する。手元の CLI、Linux での実動作、追加の VM・モデル試験を区別する。`cargo test` の合格だけでは Namespace や cgroup の動作は確認できない。
+
+## 実験環境
+
+| 実行場所 | 必要なもの | 確認できること |
+|---|---|---|
+| macOS / Linux | Rust、Cargo、rustfmt、Clippy | ビルド、CLI、計画表示、レポート比較 |
+| Apple Silicon Mac → 一時 Linux VM | Swift、Python 3、Docker Desktop 同梱の Linux カーネル、Rust の `aarch64-unknown-linux-musl` ターゲット | [VM ハーネス](../tests/vm.py)での実行・障害・回収 |
+| 追加試験 | Clang、Go 1.25 以降。実モデル試験のみ Python 3.11 以降、`llama-completion` と指定モデル | 記録再生、実アプリ、OCI、隔離、エージェント |
+
+ホストで依存物を準備し、ゲストは NIC や共有ディレクトリを付けずに起動する。Docker デーモンの起動は不要。`tests/vm.py` のカーネルは `--kernel PATH` で変更できる。BusyBox、musl、Alpine パッケージ、Go モジュールなどはホストからの取得が必要。特権操作は破棄可能な VM でのみ行う。
+
+## 1. ローカルの確認
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Linux ターゲット導入済みなら、macOS で通常のビルド対象にならないコードも確認する。
+
+```sh
+cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings
+```
+
+## 2. 必要な Linux 試験だけを選ぶ
+
+最小の確認は `python3 -B tests/vm.py busybox preflight`。複数のスイートを並べると同じ VM で順に実行する。成功時は `VM-TEST-PASS` を出す。
+
+| 変更した箇所 | `tests/vm.py` に渡すスイート | 見るべき結果 |
+|---|---|---|
+| 起動と診断 | `busybox preflight` | PID 1、ホスト名、ルート、シグナル、子の回収 |
+| 資源・権限 | `limits constraints policy access` | 親 cgroup、監査時の期限、rootless、読み書きと通信の拒否 |
+| 障害と実アプリ | `faults apps` | 正常時との比較、元データの保全 |
+| 分岐と保存 | `branches replay trials` | 全コピーとの実測比較、10回の再生、成功差分だけの抽出 |
+| シナリオと比較 | `scenario` | 期待外れ、破損、同一条件での回帰・改善 |
+| 外部入力・途中からの復元 | `stream checkpoint` | 入力変更後の再生、履歴を再読せず受注集計を継続 |
+| OCI と実 shim | `oci containerd` | 操作、未対応設定の拒否、終了値・削除の一致 |
+
+## 3. 全スイートを確認する
+
+通常の 12＋4 スイートを実行し、OCI の上流既定入力は別途確認する。通常の `containerd` 試験は BusyBox 用に生成入力を変更するので、[上流既定入力の結果](oci-tests.md) と混同しない。
+
+```sh
+python3 -B tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
+python3 -B tests/vm.py scenario apps stream checkpoint
+python3 -B tests/vm.py --upstream-defaults containerd
+```
+
+## 4. VM 隔離と実モデルの試験
+
+この2つは `tests/vm.py` のスイートとは別の入口。最初に Linux 用の `tera` をビルドする。
+
+```sh
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --locked --target aarch64-unknown-linux-musl --bin tera
+python3 -B tests/isolate_vm.py
+```
+
+[隔離試験](isolation.md)では非公開ファイル・ネットワーク・状態の持ち越し、タイムアウトや異常終了時の回収を確認する。これで未信頼コード全般の安全性が証明されるわけではない。
+
+[実モデル試験](agents.md)はローカル推論が許可された環境でのみ実行する。`TERA_MODEL` に固定版 GGUF の絶対パスを指定する。未指定時は約 491 MB のモデルをホストで一時取得する。出力には既存ディレクトリを指定しない。
+
+```sh
+python3 -B tests/agent_trials.py NEW_AGENT_REPORT
+```
+
+`comparison.json` で各試行の成否と候補選択を確認する。推論結果にはばらつきがあり、`selected.go` は合格した候補がある場合だけ生成される。
+
+## 結果を記録するとき
+
+検証したコミット ID、OS・カーネル・アーキテクチャ、コマンド、終了値、ログの場所を残す。速度比較は [同じ入力・並列度](branches.md#並列実行と全コピーの再測定) で行う。未実施や未対応を合格に含めない。レポートや記録は機密データを含み得るため、そのまま公開しない。
+
+## 参考資料
+
+- [namespaces(7)](https://man7.org/linux/man-pages/man7/namespaces.7.html) / [pivot_root(2)](https://man7.org/linux/man-pages/man2/pivot_root.2.html) / [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+- [Control Group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) / [OCI Runtime Specification](https://github.com/opencontainers/runtime-spec)
+- [youki（Rust）](https://github.com/youki-dev/youki) / [runc（Go）](https://github.com/opencontainers/runc) / [crun（C）](https://github.com/containers/crun)
