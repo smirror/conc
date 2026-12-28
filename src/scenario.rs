@@ -18,6 +18,8 @@ use std::{
     time::Instant,
 };
 
+mod checks;
+
 const USAGE: &str = "tera scenario test BASE SPEC NEW_REPORT | diff REPORT ID ID | replay BASE REPORT ID NEW_REPORT";
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned())
@@ -51,10 +53,19 @@ struct Expect {
     exit: u8,
     stdout: Option<String>,
     fired_count: Option<usize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "checks::parse"
+    )]
+    changes: Option<Vec<checks::Change>>,
 }
 impl Case {
     fn validate(&self) -> io::Result<()> {
         self.config.clone().validated()?;
+        if let Some(changes) = &self.expect.changes {
+            checks::validate(changes)?;
+        }
         if !self
             .command
             .first()
@@ -213,6 +224,11 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         }
     } else if let Some(want) = &case.expect.stdout {
         matched &= fs::read(&stdout)? == want.as_bytes();
+    }
+    if let Some(expected) = &case.expect.changes {
+        let failures = checks::compare(expected, &report)?;
+        matched &= failures.is_empty();
+        report["change_mismatches"] = Value::Array(failures);
     }
     report["matched"] = matched.into();
     Ok(report)
