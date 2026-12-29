@@ -12,6 +12,7 @@ fn help_requires_no_privileges() {
     let output = tera(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("tera scenario check SPEC"));
     assert!(help.starts_with("Usage: tera run ROOTFS [--config FILE] --"));
     assert!(help
         .lines()
