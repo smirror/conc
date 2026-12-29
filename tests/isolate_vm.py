@@ -164,7 +164,7 @@ def run(tmp):
         if status == 125:
             assert not result.stdout and 'invalid /out budget' in result.stderr
             assert 'state=absent' not in result.stderr
-            return
+            return None
         report = json.loads(result.stdout)
         assert report['verified'] and report['status'] == status
         assert report['network'] == 'no NIC or active non-loopback; ENETUNREACH'

@@ -17,7 +17,10 @@ import tempfile
 import threading
 import time
 
-import isolate
+if __package__:
+    from . import isolate
+else:
+    import isolate
 
 MODEL = 'Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF'
 REVISION = 'ebb2015119c907b064c512bf053e945850b5875f'

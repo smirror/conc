@@ -12,8 +12,8 @@ import threading
 from types import SimpleNamespace
 from unittest import TestCase, mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-import agent_trials as agents
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import agent_trials as agents
 
 
 def child_environment(tmp):
@@ -151,7 +151,7 @@ def controls(tmp, model, original, report):
     print('all-fail, rejected evidence, unchanged candidates and late cancellation: PASS')
 
 
-def run(out, tmp, model):
+def verify_trials(out, tmp, model):
     original = originals()
     baseline = original['price.go']
     command = [sys.executable, '-B', agents.__file__, '--model', model]
@@ -209,6 +209,6 @@ if __name__ == '__main__':
         raise SystemExit('usage: TERA_MODEL=/path/to/model.gguf python3 -B tests/agent_trials.py NEW_REPORT')
     with tempfile.TemporaryDirectory(prefix='tera-live-model-') as directory:
         root = Path(directory)
-        run(Path(sys.argv[1]).resolve(), root, Path(os.environ['TERA_MODEL']).resolve(strict=True))
+        verify_trials(Path(sys.argv[1]).resolve(), root, Path(os.environ['TERA_MODEL']).resolve(strict=True))
     assert not root.exists()
     print('Agent tests: PASS, temporary workspaces removed')
