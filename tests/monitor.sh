@@ -39,6 +39,44 @@ echo "peak samples cpu_us=$idle/$busy memory_bytes=$low/$high read=$reads write=
 [ "$high" -gt $((low + 2000000)) ]
 [ "$reads" -ge 4194304 ] && [ "$writes" -ge 4194304 ] || exit 1
 "$tera" scenario compare "$work/a" "$work/b" | grep -q '"equal":true'
+"$tera" scenario limits "$work/a" > "$work/stable"
+grep -q '"outcome":"matched"' "$work/stable"
+# Change only our own delegated parent, after the child has passed its startup
+# audit. CPU periods differ between the requested and the inherited limits.
+parent=/sys/fs/cgroup/tera-monitor-$$
+mkdir "$parent"
+echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+echo '+cpu +memory +pids' > "$parent/cgroup.subtree_control"
+cat > "$work/live" <<JSON
+{"count":1,"parallel":1,"cases":[{"audit":true,"monitor":true,
+ "command":["/bin/busybox","sh","-ec","echo ready; busybox sleep 1"],
+ "config":{"timeout_ms":4000,"limits":{"parent":"$parent","cpu_quota_us":80000,"memory_bytes":67108864,"pids":16}},
+ "expect":{"exit":0}}]}
+JSON
+"$tera" scenario test "$base" "$work/live" "$work/steady" >/dev/null
+"$tera" scenario limits "$work/steady" > "$work/verified"
+"$tera" scenario compare --regressions-only --same-inputs "$work/steady" "$work/steady" >/dev/null
+"$tera" scenario test "$base" "$work/live" "$work/drift" > "$work/run-log" 2>&1 &
+live=$!
+for i in $(seq 1 100); do [ ! -s "$work/drift/0001/stdout" ] || break; sleep 0.01; done
+grep -qx ready "$work/drift/0001/stdout"
+sleep 0.1
+echo '50001 200000' > "$parent/cpu.max"
+echo 33554432 > "$parent/memory.max"
+echo 8 > "$parent/pids.max"
+wait "$live"
+rmdir "$parent"
+code=0; "$tera" scenario limits "$work/drift" > "$work/changed" || code=$?
+[ "$code" = 1 ]
+for effective in 5000100000/200000 33554432 8; do
+    grep -q "\"effective\":\"$effective\"" "$work/changed"
+done
+[ "$(grep -o '"ancestor":true' "$work/changed" | wc -l)" -eq 3 ]
+grep -q '"effective":"80000"' "$work/drift/0001/samples.json"
+"$tera" scenario compare "$work/steady" "$work/drift" | grep -q '"equal":true'
+code=0; "$tera" scenario compare --regressions-only --same-inputs "$work/steady" "$work/drift" 2> "$work/strict" || code=$?
+[ "$code" = 2 ] && grep -q 'sampled limits differ' "$work/strict" || exit 1
+echo 'limits: stable then changed ancestor CPU, memory and PIDs; strict gate refused, usage ignored: OK'
 printf x >> "$work/a/0001/samples.json"
 code=0; "$tera" scenario compare "$work/a" "$work/b" 2> "$work/error" || code=$?
 [ "$code" = 2 ] && grep -q 'resource samples' "$work/error" || exit 1

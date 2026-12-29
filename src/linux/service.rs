@@ -5,7 +5,8 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, UdpSocket},
     os::fd::AsRawFd,
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 fn loopback() -> io::Result<()> {
@@ -37,6 +38,12 @@ fn worker(serve: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     Ok(())
 }
 
+// One fixture per launch child. A one-shot, close-on-exec pipe lets the
+// restricted client check the worker's first sleep without changing HTTP or
+// sending any bytes to a client that should see a disconnect. The worker
+// inherits the reader too, so an unaudited exec cannot cause a broken pipe.
+pub(super) static DELAY_PROBE: OnceLock<(Duration, io::PipeReader)> = OnceLock::new();
+
 pub(super) fn start(spec: &Service) -> io::Result<()> {
     loopback()?;
     if spec.dns {
@@ -44,6 +51,16 @@ pub(super) fn start(spec: &Service) -> io::Result<()> {
         worker(move || dns(socket))?;
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, spec.port))?;
+    let delay = Duration::from_millis(spec.delay_ms.into());
+    let mut report = if delay.is_zero() {
+        None
+    } else {
+        let (reader, writer) = io::pipe()?;
+        DELAY_PROBE
+            .set((delay, reader))
+            .map_err(|_| io::Error::other("duplicate HTTP fixture"))?;
+        Some(writer)
+    };
     worker(move || {
         for stream in listener.incoming() {
             let mut stream = stream?;
@@ -51,7 +68,11 @@ pub(super) fn start(spec: &Service) -> io::Result<()> {
             if stream.read(&mut [0; 1024]).is_err() {
                 continue;
             }
-            std::thread::sleep(Duration::from_millis(spec.delay_ms.into()));
+            let started = Instant::now();
+            std::thread::sleep(delay);
+            if let Some(writer) = report.take() {
+                let _ = serde_json::to_writer(writer, &(delay, started.elapsed()));
+            }
             if !spec.disconnect {
                 let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n");
             }

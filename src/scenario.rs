@@ -166,10 +166,10 @@ impl Case {
                 .config
                 .service
                 .as_ref()
-                .is_some_and(|s| self.config.access.is_none() || s.delay_ms != 0 || s.dns)
+                .is_some_and(|s| self.config.access.is_none() || s.dns)
         {
             return Err(invalid(
-                "audit with service requires access and cannot verify delay_ms or dns",
+                "audit with service requires access and cannot verify dns",
             ));
         }
         if self.record.is_some() {

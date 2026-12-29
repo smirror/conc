@@ -2,6 +2,28 @@
 
 [初めて使う](README.md) · [目的別ガイド](docs/README.md) · [工程ごとの検証範囲](docs/milestones.md) · [テスト手順](docs/testing.md)
 
+## M26〜M34：当初の7テーマと追跡先
+
+[当初の7テーマ](https://github.com/smirror/terrarium/blob/c71b79c9814281777b5fb3459d0ceb382f2c5edf/README.md)のうち、Linux カーネル機能の活用・実行過程の説明・実行環境の検証は M26〜M28、決定性と再現性は M28〜M29、高速な複製と分岐は M30〜M31、明示的な権限は M32、AI Agent の試行環境は M34 で進める。OCI・containerd は独立した互換性の工程。以下は受け入れ条件の要約であり、実装済みの範囲や未実施の試験は各 Issue を参照する。
+
+| 工程 | 今回確認すること | 試験 |
+|---|---|---|
+| [M26・M27 #35](https://github.com/smirror/terrarium/issues/35) | 動作中の実効上限と起動前の HTTP 最小遅延を区別 | `monitor`・`audit` |
+| [M28 #36](https://github.com/smirror/terrarium/issues/36) | 隔離 DNS の応答・不一致・不明、HTTP 障害の発火 | VM 内蔵サービスの対照 |
+| [M29 #37](https://github.com/smirror/terrarium/issues/37) | `read`・`pread` 以外の入力経路と旧記録の再生 | `stream` |
+| [M30 #38](https://github.com/smirror/terrarium/issues/38) | `awk` 以外のアプリを改造せず途中保存・再開 | 連続実行との照合 |
+| [M31 #39](https://github.com/smirror/terrarium/issues/39) | CLI から VM を分岐し、一致・差異・未完了を判定 | QEMU で分岐と回収 |
+| [M32 #40](https://github.com/smirror/terrarium/issues/40) | 使い捨て VM での権限・資源制約を追加 | 許可・拒否・適用不能と再起動 |
+| [M33 #41](https://github.com/smirror/terrarium/issues/41) | OCI 対応範囲を広げ、未対応設定は拒否 | 単体・実 shim・上流既定入力 |
+| [M34 #42](https://github.com/smirror/terrarium/issues/42) | 制約付き並列試行で合格した修正だけを取り出す | 実ローカルモデル、全失敗・中断対照 |
+
+## M26〜M27：起動時に確認した条件と実行中の制約を区別する
+
+| 工程 | 実装内容 | 確認方法 |
+|---|---|---|
+| M26 | [実行中の CPU・メモリ・PID 上限](docs/scenarios.md#実行中の実効上限を検査するm26)を親階層込みで測定し、`tera scenario limits` で要求との差を検査 | `python3 -B tests/vm.py monitor` |
+| M27 | [隔離した HTTP サービスの最小遅延](docs/scenarios.md#http-の最小遅延を監査するm27)を提供側・利用側の両方で実測し、比較時にも検証 | `python3 -B tests/vm.py audit constraints` |
+
 ## M20.1〜M25：条件をそろえ、失敗を区別して途中から再開する
 
 | 工程 | 実装内容 | 確認方法 |
@@ -34,5 +56,5 @@ M16 までのレポート比較では、試行の並べ替えと条件変更を�
 ## 残る制約
 
 - 形式3のレポートから `--regressions-only --same-inputs` を使える。入力のハッシュは更新時刻や所有者、ネットワークなど外部入力の同一性を保証しない。
-- 監査は起動直前の検査。使用量の測定は上限変更の追跡ではなく、遅延・DNS の監査も対象外。
+- 監査は起動直前の検査。実行中の上限は離散的な測定であり、測定間の変化や移動先 cgroup は保証しない。DNS の監査、実行中のすべての通信の遅延検証は対象外。
 - 永続化できるのは、協調型アプリが明示的に書き出す状態とファイル。任意プロセスの透過的な復元、汎用のマルチスレッド再生、OCI 全仕様への適合、未信頼コードに対する隔離保証は別途設計が必要。

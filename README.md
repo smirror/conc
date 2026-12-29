@@ -33,6 +33,7 @@ cargo build --locked
 
 | 調べたいこと | コマンド |
 |---|---|
+| 実行中に親の制約などで CPU・メモリ・PID の上限が要求値と異なっていなかったか | [tera scenario limits REPORT](docs/scenarios.md#実行中の実効上限を検査するm26) |
 | 同じ実行で、正常系と障害系の結果はどう違ったか | `tera scenario diff REPORT 0001 0002` |
 | 変更前後で、どの試行の結果が変わったか | `tera scenario compare BEFORE AFTER` |
 | 以前は合格した試行が新たに失敗したか | `tera scenario compare --regressions-only BEFORE AFTER` |

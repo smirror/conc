@@ -144,6 +144,80 @@ fn check_diff(stdout: &[u8], field: Option<&str>, equal: bool, context: &str) {
 }
 
 #[test]
+fn inspect_monitored_limits_without_a_guest() {
+    let root = std::env::temp_dir().join(format!("tera-ceilings-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let tmp = Scratch(root);
+    let dir = tmp.0.join("0001");
+    write_trial(
+        &dir,
+        json!({"command":["/bin/demo"],"monitor":true,"config":{"timeout_ms":3000,
+               "limits":{"memory_bytes":67108864}},"expect":{"exit":0}}),
+        json!({"exit":0,"matched":true,"changes":{},"contents":{}}),
+        "",
+    );
+    let path = tmp.0.to_str().unwrap();
+    let sample = |time, value: &str| {
+        json!({"elapsed_us":time,"ceilings":{
+        "memory.max":{"effective":value,"ancestor":value != "67108864"}}})
+    };
+    let first = sample(0, "67108864");
+    let last = sample(20000, "67108864");
+    let run = |samples: Value, truncated: bool, code, outcome: &str| {
+        let file = json!({"samples":samples,"truncated":truncated}).to_string();
+        fs::write(dir.join("samples.json"), &file).unwrap();
+        let summary = json!({"format_version":3,"case_count":1,"matched":true,"trials":[{
+            "id":"0001","matched":true,"origin":origin("demo", "base"),"samples_sha256":hash(&file)}]});
+        fs::write(tmp.0.join("summary.json"), summary.to_string()).unwrap();
+        let result = tera(&["scenario", "limits", path]);
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["outcome"], outcome);
+        assert_eq!(report["checks"][0]["property"], "memory.max");
+        let strict = tera(&[
+            "scenario",
+            "compare",
+            "--regressions-only",
+            "--same-inputs",
+            path,
+            path,
+        ]);
+        assert_eq!(
+            strict.status.code(),
+            Some(if code == 0 { 0 } else { 2 }),
+            "{strict:?}"
+        );
+        report
+    };
+    run(json!([first, last]), false, 0, "matched");
+    run(json!([first]), false, 2, "unknown");
+    run(json!([]), false, 2, "unknown");
+    run(json!([first, last]), true, 2, "unknown");
+    let legacy = run(
+        json!([{"elapsed_us":0},{"elapsed_us":1}]),
+        false,
+        2,
+        "unknown",
+    );
+    assert_eq!(legacy["checks"][0]["missing"], 2);
+    let changed = run(
+        json!([first, sample(10000, "33554432"), last]),
+        false,
+        1,
+        "different",
+    );
+    assert_eq!(
+        changed["checks"][0]["first_difference"],
+        json!({"elapsed_us":10000,"effective":"33554432","ancestor":true})
+    );
+    run(json!([first, sample(10000, "max")]), true, 1, "different");
+    fs::write(dir.join("samples.json"), b"{}").unwrap();
+    let bad = tera(&["scenario", "limits", path]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
 fn compare_input_evidence_in_both_directions() {
     use Variant::*;
     let root = std::env::temp_dir().join(format!("tera-inputs-{}", std::process::id()));

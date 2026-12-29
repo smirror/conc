@@ -3,12 +3,14 @@ set -eu
 conc=$1
 cg=/sys/fs/cgroup
 parent=$cg/conc-test-$$
-root=$(mktemp -d)
+work=$(mktemp -d)
+root=$work/root
+mkdir "$root"
 runner=
 cleanup() {
     if [ -n "$runner" ]; then touch "$root/stop"; wait "$runner" || :; fi
     rmdir "$parent" || :
-    rm -rf "$root"
+    rm -rf "$work"
 }
 trap cleanup EXIT
 mkdir "$root/proc"
@@ -46,6 +48,11 @@ grep -q '"observed":"268435456".*"status":"different"' "$root/report"
 echo max > "$parent/memory.max"
 "$conc" verify "$root" --pid "$child" --config "$config" --json > "$root/report"
 grep -q '"observed":"536870912"' "$root/report"
+# A half-microsecond difference is not an exact match, even if the
+# integer part of the scaled quota is the requested 50000.
+echo '100001 200000' > "$parent/conc-$runner/cpu.max"
+verify "$child"
+grep -F 'cpu.max: different requested=50000 observed=10000100000/200000' "$root/report"
 touch "$root/stop"
 wait "$runner"
 [ ! -d "$parent/conc-$runner" ]
@@ -54,4 +61,14 @@ verify "$child" --json
 grep -q '"observed":null.*"status":"unknown"' "$root/report"
 verify "$child"
 grep 'memory.max: unknown' "$root/report"
-echo 'cgroup v2 limits, ancestor, plan and unobservable child: OK'
+# Present just the delegated subtree as the cgroup mount in a disposable
+# mount namespace. Its own cap must not disappear from the sample.
+echo 268435456 > "$parent/memory.max"
+echo '{"limits":{"memory_bytes":536870912}}' > "$config"
+unshare -m sh -ec '
+    mount --make-rprivate /
+    mount --bind "$1" /sys/fs/cgroup
+    "$2" run "$3" --config "$4" --samples "$5" -- /busybox sleep 0.15
+' sh "$parent" "$conc" "$root" "$config" "$work/ceilings"
+grep -Fq '"ancestor":true,"effective":"268435456"' "$work/ceilings"
+echo 'cgroup v2 limits, delegated mount root, ancestor, plan and unobservable child: OK'

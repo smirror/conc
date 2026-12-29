@@ -63,7 +63,63 @@ grep -Fq '"observed":"33554432","requested":"67108864"' "$work/result"
 grep -Fq '"regressions":0' "$work/result"
 expect 2 compare --regressions-only "$work/first" "$work/restricted"
 echo max > "$parent/memory.max"
+# Exercise both outcomes, including a sleep longer than the old client timeout.
+# Only the raw receipt carries elapsed times; repeated reports must compare equal.
+for disconnect in true false; do
+    case $disconnect in
+        true) delay=25; response=disconnect;;
+        false) delay=1100; response='HTTP 200';;
+    esac
+    sed "s/\"config\":{/\"config\":{\"service\":{\"port\":9000,\"delay_ms\":$delay,\"disconnect\":$disconnect},/;s/2000/4000/" "$work/suite" > "$work/delayed"
+    run check "$work/delayed"
+    for id in a b; do
+        report=$work/delay-$disconnect-$id
+        expect 0 test "$base" "$work/delayed" "$report"
+        clean "$report"
+        grep -qx started "$report/0001/stdout"
+        audit=$report/0001/audit.json
+        grep -Fq "\"observed\":\"$response\",\"property\":\"service.behavior\"" "$audit"
+        grep -Fq "\"observed\":\"$delay\",\"property\":\"service.delay_ms\"" "$audit"
+        grep -Fq "\"sleep_ms\":$delay" "$audit"
+        for clock in worker_us client_us; do
+            elapsed=$(sed -n "s/.*\"$clock\":\([0-9]*\).*/\1/p" "$audit")
+            [ "$elapsed" -ge "$((delay * 1000))" ]
+        done
+    done
+    run compare "$work/delay-$disconnect-a" "$work/delay-$disconnect-b" | grep -q '"equal":true'
+done
+# A rewritten digest alone cannot promote a short measurement to a match.
+for key in worker_us client_us sleep_ms; do
+    copy=$work/bad-$key
+    cp -a "$report" "$copy"
+    raw=$copy/0001/audit.json
+    old=$(sha256sum "$raw" | cut -d' ' -f1)
+    sed -i "s/\"$key\":[0-9]*/\"$key\":1/" "$raw"
+    new=$(sha256sum "$raw" | cut -d' ' -f1)
+    [ "$old" != "$new" ]
+    sed -i "s/$old/$new/" "$copy/summary.json"
+    expect 2 compare "$copy" "$copy"
+    grep -q 'inconsistent HTTP delay evidence' "$work/err"
+done
+# Changing both copies of the case cannot relabel a receipt with a different delay.
+for file in case.json config.json; do
+    sed -i 's/"delay_ms":1100/"delay_ms":10/' "$report/0001/$file"
+done
+expect 2 compare "$report" "$report"
+grep -q 'inconsistent audit request' "$work/err"
+# A deadline before the first byte is not a successful disconnect or app timeout.
+sed 's/4000/400/;s/"exit":0/"exit":124/' "$work/delayed" > "$work/short"
+expect 125 test "$base" "$work/short" "$work/expired"
+[ ! -s "$work/expired/0001/stdout" ] && [ ! -e "$work/expired/summary.json" ] || exit 1
+grep -q 'deadline exceeded during audit' "$work/expired/0001/stderr"
+echo 'HTTP delay: worker and client minimum, disconnect, repeat equality, changed request and deadline: OK'
 chmod 000 "$base/input/file"
+# An earlier failed probe leaves the delayed response unknown, not verified.
+expect 1 test "$base" "$work/delayed" "$work/unmeasured"
+clean "$work/unmeasured"
+[ ! -s "$work/unmeasured/0001/stdout" ]
+grep -Fq '"observed":null,"property":"service.behavior"' "$work/unmeasured/0001/audit.json"
+expect 2 compare --regressions-only "$work/unmeasured" "$work/unmeasured"
 expect 1 test "$base" "$work/suite" "$work/unknown"
 clean "$work/unknown"
 [ ! -s "$work/unknown/0001/stdout" ]
@@ -79,7 +135,7 @@ expect 1 compare --regressions-only "$work/first" "$work/app"
 grep -Fq '"kind":"regression"' "$work/result"
 printf ' ' >> "$work/app/0001/audit.json"
 expect 2 compare "$work/first" "$work/app"
-for rule in 's/"audit":true/"audit":null/' 's/"config":{/"config":{"service":{"port":9000,"delay_ms":5},/'; do
+for rule in 's/"audit":true/"audit":null/' 's/"access":{.*}}/"service":{"port":9000,"delay_ms":5}}/'; do
     sed "$rule" "$work/suite" > "$work/bad"
     expect 2 check "$work/bad"
     grep -q 'audit' "$work/err"

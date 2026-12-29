@@ -1,7 +1,9 @@
 //! Bounded, single-threaded sampling as part of the existing child wait loop.
-use super::group::Group;
+use super::{group::Group, verify::ceiling};
+use crate::{compare::limits::Reading, plan::Limits};
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     fs, io,
     path::Path,
     time::{Duration, Instant},
@@ -17,10 +19,12 @@ struct Sample {
     memory_bytes: Option<u64>,
     rchar_bytes: Option<u64>,
     wchar_bytes: Option<u64>,
+    ceilings: BTreeMap<&'static str, Option<Reading>>,
 }
 
 pub(super) struct Sampler<'a> {
     group: Option<&'a Group>,
+    limits: &'a Limits,
     start: Instant,
     next: Instant,
     truncated: bool,
@@ -33,10 +37,11 @@ fn field(text: &str, prefix: &str) -> Option<u64> {
 }
 
 impl<'a> Sampler<'a> {
-    pub fn new(group: Option<&'a Group>) -> Self {
+    pub fn new(group: Option<&'a Group>, limits: &'a Limits) -> Self {
         let start = Instant::now();
         Self {
             group,
+            limits,
             start,
             next: start,
             truncated: false,
@@ -52,12 +57,27 @@ impl<'a> Sampler<'a> {
             }
             let read = |key: &str| fs::read_to_string(self.group?.0.join(key)).ok();
             let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+            // Follow the same hierarchy and CPU normalization as the launch
+            // audit. Do not export host paths or confuse a read error with max.
+            let measure = |key| {
+                let group = &self.group?.0;
+                let (effective, file) = ceiling(group, Path::new("/sys/fs/cgroup"), key).ok()?;
+                Some(Reading {
+                    effective,
+                    ancestor: file.parent()? != group,
+                })
+            };
             self.samples.push(Sample {
                 elapsed_us: self.start.elapsed().as_micros(),
                 cpu_usage_us: read("cpu.stat").and_then(|s| field(&s, "usage_usec ")),
                 memory_bytes: read("memory.current").and_then(|s| s.trim().parse().ok()),
                 rchar_bytes: field(&io, "rchar:"),
                 wchar_bytes: field(&io, "wchar:"),
+                ceilings: self
+                    .limits
+                    .controls()
+                    .map(|(k, _)| (k, measure(k)))
+                    .collect(),
             });
             self.next = now + INTERVAL;
         }

@@ -61,8 +61,8 @@ gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
 | 障害と実アプリ | `faults apps` | 正常時との比較、元データの保全 |
 | 分岐と保存 | `branches replay trials` | 全コピーとの実測比較、10回の再生、成功差分だけの抽出 |
 | シナリオと比較 | `scenario` | 期待外れ、破損、回帰・改善、名前と反復の対応、旧版互換 |
-| 試行単位の監査 | `audit` | サンプル実行、親上限による拒否、権限不明、アプリの失敗、割り込み後の回収 |
-| 終了原因と資源測定 | `termination monitor` | OOM と指定時刻の強制終了、実行中の CPU・メモリ・論理 I/O、異常時の回収 |
+| 試行単位の監査 | `audit` | サンプル実行、親上限による拒否、HTTP 応答と切断の最小遅延、権限不明、アプリの失敗、割り込み後の回収 |
+| 終了原因と資源測定 | `termination monitor` | OOM と指定時刻の強制終了、実行中の CPU・メモリ・論理 I/O、親の上限変更と厳密比較の拒否、異常時の回収 |
 | 外部入力・途中からの復元 | `stream checkpoint` | 入力変更後の再生、履歴を再読せず受注集計を継続 |
 | OCI と実 shim | `oci containerd` | 操作、未対応設定の拒否、終了値・削除の一致 |
 

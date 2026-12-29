@@ -8,6 +8,7 @@ use std::{
         unix::fs::OpenOptionsExt,
     },
     path::Path,
+    time::{Duration, Instant},
 };
 
 mod mounts;
@@ -92,6 +93,7 @@ pub(super) struct Receipt {
     pub execute: Vec<std::path::PathBuf>,
     pub tcp: Option<u16>,
     pub http_response: Option<bool>,
+    pub http_delay: Option<crate::audit::HttpDelay>,
     pub probe_error: Option<String>,
 }
 
@@ -180,10 +182,31 @@ impl Receipt {
         }
         let denied = if let Some(port) = self.tcp {
             let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
-            stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+            let probe = super::service::DELAY_PROBE.get();
+            let delay = probe.map_or(Duration::ZERO, |(delay, _)| *delay);
+            stream.set_read_timeout(Some(delay + Duration::from_secs(1)))?;
+            let started = Instant::now();
             stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+            // Measure only to first byte or clean EOF, not time spent draining.
+            stream.peek(&mut [0]).map_err(|e| match e.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "restricted HTTP client timed out before first byte or EOF",
+                ),
+                _ => e,
+            })?;
+            let client = started.elapsed();
             let mut response = Vec::new();
             stream.take(1024).read_to_end(&mut response)?;
+            if let Some((_, reader)) = probe {
+                let (sleep, worker): (Duration, Duration) = serde_json::from_reader(reader)
+                    .map_err(|e| io::Error::other(format!("HTTP fixture delay receipt: {e}")))?;
+                self.http_delay = Some(crate::audit::HttpDelay {
+                    sleep_ms: sleep.as_millis() as u64,
+                    worker_us: worker.as_micros() as u64,
+                    client_us: client.as_micros() as u64,
+                });
+            }
             self.http_response = match response.as_slice() {
                 b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n" => Some(true),
                 b"" => Some(false),

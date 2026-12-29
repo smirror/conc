@@ -60,33 +60,53 @@ fn cgroup(proc: &Path) -> io::Result<PathBuf> {
 
 // Express CPU quotas in microseconds per 100ms so limits with different
 // periods are comparable. These are ceilings, not reserved resources.
-fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)> {
+pub(super) fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)> {
     let mut best = None;
     let mut source = group.join(key);
-    for dir in group.ancestors().take_while(|p| *p != root) {
+    for dir in group.ancestors().take_while(|p| p.starts_with(root)) {
         let file = dir.join(key);
-        let raw = read(&file)?;
+        // Only the real hierarchy root normally lacks control files. A
+        // delegated subtree presented as the mount root can itself be capped.
+        let raw = match fs::read_to_string(&file) {
+            Err(e) if dir == root && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io::Error::other(format!("{}: {e}", file.display()))),
+            Ok(raw) => raw,
+        };
         let mut words = raw.split_whitespace();
         let invalid = || io::Error::other(format!("invalid limit: {}", file.display()));
         let first = words.next().ok_or_else(invalid)?;
         if first == "max" {
             continue;
         }
-        let mut value: u128 = first.parse::<u64>().map_err(|_| invalid())?.into();
-        if key == "cpu.max" {
-            let period = words
+        let value = u128::from(first.parse::<u64>().map_err(|_| invalid())?);
+        let period = if key == "cpu.max" {
+            words
                 .next()
                 .and_then(|w| w.parse::<u64>().ok())
                 .filter(|v| *v != 0)
-                .ok_or_else(invalid)?;
-            value = value * 100000 / u128::from(period);
-        }
-        if best.is_none_or(|v| value < v) {
-            best = Some(value);
+                .map(u128::from)
+                .ok_or_else(invalid)?
+        } else {
+            1
+        };
+        // Compare first, normalize last. Both cross-products fit in u128.
+        if best.is_none_or(|(v, p)| value * p < v * period) {
+            best = Some((value, period));
             source = file;
         }
     }
-    Ok((best.map_or_else(|| "max".into(), |n| n.to_string()), source))
+    let effective = best.map_or_else(
+        || "max".into(),
+        |(n, p)| {
+            let scaled = if key == "cpu.max" { n * 100_000 } else { n };
+            if scaled.is_multiple_of(p) {
+                (scaled / p).to_string()
+            } else {
+                format!("{scaled}/{p}")
+            }
+        },
+    );
+    Ok((effective, source))
 }
 
 mod constraints;
@@ -181,20 +201,27 @@ pub(super) fn audit(
     path: &Path,
     receipt: Option<&super::access::Receipt>,
     timeout: Option<std::time::Duration>,
-) -> io::Result<()> {
+) -> io::Result<fs::File> {
     let rows = observe(request, pid, receipt, timeout);
     let verified = rows.iter().all(|r| r.status == "match");
     let mut report = serde_json::json!({"verified":verified,"host_pid":pid,"checks":rows});
+    if let Some(delay) = receipt
+        .filter(|r| r.probe_error.is_none())
+        .and_then(|r| r.http_delay.as_ref())
+    {
+        report["http_delay"] = serde_json::to_value(delay)?;
+    }
     if let Some(bytes) = request.config.scratch_bytes {
         report["scratch_request"] = bytes.into();
     }
-    serde_json::to_writer(fs::File::create_new(path)?, &report)?;
+    let file = fs::File::create_new(path)?;
+    serde_json::to_writer(&file, &report)?;
     if !verified {
         return Err(io::Error::other(format!(
             "trial verification failed: {report}"
         )));
     }
-    Ok(())
+    Ok(file)
 }
 
 pub(crate) fn verify(request: &Run, pid: u32, json: bool) -> io::Result<u8> {

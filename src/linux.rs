@@ -120,6 +120,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     }
     // Keep short-lived trial workloads at the exec boundary while reading the
     // actual child state. EOF on either end aborts the launch, never bypasses it.
+    let mut pending_audit = None;
     if let Some((mut parent, child)) = audit {
         drop(child);
         let result = (|| {
@@ -127,18 +128,15 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
                 &mut parent,
                 deadline.unwrap_or(started + Duration::from_secs(5)),
             )?;
-            verify::audit(
+            let evidence = verify::audit(
                 &request,
                 pid as u32,
                 request.audit.as_ref().unwrap(),
                 receipt.as_ref(),
                 budget,
             )?;
-            // Even a valid report cannot authorize a launch after its deadline.
-            if expired(deadline) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            parent.write_all(b"+")
+            authorize(&mut parent, &evidence, deadline)?;
+            Ok::<_, io::Error>(evidence)
         })();
         if let Err(err) = result {
             let timed_out = expired(deadline);
@@ -160,12 +158,13 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
             }
             return Err(err);
         }
+        pending_audit = Some((parent, result?));
     }
     let mut observation = Observation::new(request.kill_after_ms);
     let mut samples = request
         .samples
         .as_ref()
-        .map(|_| sampling::Sampler::new(group.as_ref()));
+        .map(|_| sampling::Sampler::new(group.as_ref(), &request.config.limits));
     let code = supervise(
         pid as libc::pid_t,
         &pidfd,
@@ -174,6 +173,14 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         &mut observation,
         samples.as_mut(),
     )?;
+    // The child might not have consumed the token before its own deadline.
+    // Check its acknowledgement after reaping, never holding up supervision.
+    if let Some((mut parent, file)) = pending_audit {
+        if !confirm_release(&mut parent, &file, code)? {
+            eprintln!("tera: deadline exceeded during audit; reaped child {pid}");
+            return Ok(124);
+        }
+    }
     if let (Some(samples), Some(path)) = (samples, request.samples) {
         samples.save(&path)?;
     }
@@ -184,6 +191,73 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
     }
     Ok(code)
+}
+
+// A verified receipt without a release must not be mistaken for an app
+// timeout. Invalidate only the newly created file, never reopen its path.
+fn authorize(
+    parent: &mut UnixStream,
+    evidence: &fs::File,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let release = if expired(deadline) {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        parent.write_all(b"+")
+    };
+    if release.is_err() {
+        evidence.set_len(0)?;
+    }
+    release
+}
+
+// False denotes an expired launch (124), not a workload timeout with evidence.
+fn confirm_release(parent: &mut UnixStream, evidence: &fs::File, code: u8) -> io::Result<bool> {
+    parent.set_nonblocking(true)?;
+    let mut ack = [0];
+    if parent.read_exact(&mut ack).is_err() || ack != *b"+" {
+        evidence.set_len(0)?;
+        if code == 124 {
+            return Ok(false);
+        }
+        return Err(io::Error::other("child did not confirm audit release"));
+    }
+    Ok(true)
+}
+
+fn accept_release(child: &mut UnixStream, deadline: Option<Instant>) -> io::Result<bool> {
+    let mut token = [0];
+    child.read_exact(&mut token)?;
+    if token != *b"+" || expired(deadline) {
+        return Ok(false);
+    }
+    child.write_all(b"+")?;
+    Ok(true)
+}
+
+#[test]
+fn expired_after_audit_cannot_leave_a_passing_receipt() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("tera-receipt-{}", std::process::id()));
+    let file = fs::File::create_new(&path)?;
+    fs::remove_file(&path)?;
+    serde_json::to_writer(&file, &serde_json::json!({"verified":true}))?;
+    let (mut parent, mut child) = UnixStream::pair()?;
+    let error = authorize(&mut parent, &file, Some(Instant::now())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    drop(parent);
+    assert_eq!(child.read(&mut [0])?, 0);
+    assert_eq!(file.metadata()?.len(), 0);
+
+    // Model a token written on time but consumed after expiry, without sleeps.
+    let (mut parent, mut child) = UnixStream::pair()?;
+    file.set_len(32)?;
+    authorize(&mut parent, &file, None)?;
+    assert!(!accept_release(&mut child, Some(Instant::now()))?);
+    drop(child);
+    assert!(!confirm_release(&mut parent, &file, 124)?);
+    assert!(confirm_release(&mut parent, &file, 0).is_err());
+    assert_eq!(file.metadata()?.len(), 0);
+    Ok(())
 }
 
 fn expired(deadline: Option<Instant>) -> bool {
@@ -202,8 +276,15 @@ fn read_receipt(stream: &mut UnixStream, end: Instant) -> io::Result<Option<acce
         }
         stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                // Compact JSON has no literal newlines. Reserve the following
+                // byte for the acknowledgement, sent only after our reply.
+                data.extend_from_slice(&chunk[..n]);
+                if data.ends_with(b"\n") {
+                    break;
+                }
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -291,6 +372,9 @@ fn start(
     }
     envp.extend(vars.iter().map(|v| v.as_ptr()));
     envp.push(ptr::null());
+    if let Some(init) = init {
+        init.before_exec()?;
+    }
     if let Some(mut child) = audit {
         if let Some(receipt) = &mut receipt {
             if let Err(err) = receipt.probe(&request.command) {
@@ -298,15 +382,12 @@ fn start(
             }
         }
         serde_json::to_writer(&child, &receipt)?;
-        child.shutdown(std::net::Shutdown::Write)?;
-        child.read_exact(&mut [0])?;
-    }
-    if let Some(init) = init {
-        init.before_exec()?;
-    }
-    // The parent may be descheduled after its last check, or the child may
-    // not consume the launch token immediately. The token itself never extends it.
-    if expired(deadline) {
+        child.write_all(b"\n")?;
+        if !accept_release(&mut child, deadline)? {
+            eprintln!("tera: deadline exceeded before exec");
+            return Ok(124);
+        }
+    } else if expired(deadline) {
         eprintln!("tera: deadline exceeded before exec");
         return Ok(124);
     }

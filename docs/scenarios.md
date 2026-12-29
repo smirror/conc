@@ -84,7 +84,7 @@ tera scenario compare before after
 
 - `audit.json` にホスト PID、各項目の要求・観測値、判定、根拠となるパスやエラーを保存する。`summary.json` の `audit_sha256` で照合する。PID や参照先が違うだけで差分にならないよう、`result.json` には `audit.outcome` と項目別の `audit.checks` を記録する。起動拒否時の監督プロセスの標準エラーはダイジェストを検査するが、実行間比較には使わない。
 - 指定した上限だけを観測する。例えば `config.limits.memory_bytes` が 64 MiB でも、親 cgroup が 32 MiB なら `memory.max` は `different`。`compare` では前後の値を `checks` に示し、`environment_changed` として扱う。読み取り権限の確認に失敗するなど、どちらかの監査が確認不能で内容が異なる場合は `audit_unknown`。いずれもアプリの回帰数には含めない。
-- `record`・`replay` は [保存操作の監査](#記録再生時の監査m23) に対応する。`service` の監査には `access` が必要で、遅延・DNS は未対応。これらの組み合わせは事前検査で拒否する。監査は実行中の状態を保証しない。
+- `record`・`replay` は [保存操作の監査](#記録再生時の監査m23) に対応する。`service` の監査には `access` が必要。HTTP の応答・切断と[指定した最小遅延](#http-の最小遅延を監査するm27)を検査できる。DNS との組み合わせは事前検査で拒否する。監査は実行中の状態を保証しない。
 
 `python3 -B tests/vm.py audit` で、親の上限だけを変えた実験、権限不足、実際のアプリ失敗、期限超過と割り込み後の回収を検証する。
 
@@ -137,6 +137,27 @@ tera scenario compare --regressions-only --same-inputs before after
 | `rchar_bytes` / `wchar_bytes` | PID 1 の `/proc/PID/io` の `rchar` / `wchar`（論理入出力。物理ディスク転送量ではない） |
 
 専用 cgroup がない場合や取得できない項目は `null`。CPU とメモリも見る場合は `limits.memory_bytes` を設定し、親に必要なコントローラーを用意する。測定差は機能の回帰に含めず、比較時は概要の `samples_sha256` を照合する。`python3 -B tests/vm.py monitor` で低負荷・CPU負荷・ファイルコピーを比較する。
+
+### 実行中の実効上限を検査する（M26）
+
+`monitor: true` と `config.limits` を併用した試行では、`samples.json` の各測定点に `ceilings` を記録する。`memory.max`（バイト）、`pids.max`（タスク数）、`cpu.max`（100 ms あたりのマイクロ秒）のうち、要求した項目だけを対象にする。起動時と同じく専用 cgroup から見える親階層までをたどり、最も厳しい上限を採用する。使用量ではなく、実行中に変わり得る**制約そのもの**の測定である。
+
+```sh
+# 完成したレポートを読むだけ。macOS でも実行できる
+tera scenario limits REPORT
+```
+
+- `matched`（終了0）：対象の全項目で2点以上を測定し、欠測・打ち切りがなく、観測した上限がすべて要求値と一致した。
+- `different`（終了1）：少なくとも1点が要求と異なる。他に欠測があっても、検出した差異を優先する。`checks` の試行番号 `id`・項目 `property` ごとに、`first_difference` に最初の相対時刻 `elapsed_us`、実効値 `effective`（十進整数、100 ms 換算で端数のある CPU 上限は `分子/分母`、無制限は `max`）、祖先が厳しい場合は `ancestor: true` を示す。最初から厳しい場合も含む。
+- `unknown`（終了2）：差異は検出しなかったが、測定点不足、欠測、打ち切り、旧版で上限の記録がない、または対象の試行がない。壊れたレポートも終了2だが、判定 JSON の代わりに診断を出す。
+
+通常の `compare` はこれまでどおり測定差を実行結果の差に含めない。`compare --regressions-only --same-inputs` は監視対象の上限が異なる場合や確認不能の場合、回帰を判定せず終了2とする。監視や上限を指定していない試行にこの検査は追加しない。測定点の間の一時的な変化、別の cgroup への移動や階層をまたぐ同時変更は追跡しきれない。`python3 -B tests/vm.py monitor` では起動時の監査を通過した後に親の3上限を変更する対照を検査する。
+
+### HTTP の最小遅延を監査する（M27）
+
+`audit: true` の通常試行で、例えば `config` に `"service":{"port":9000,"delay_ms":25,"disconnect":true}` と必要な `access` を指定する。隔離したループバック上の内蔵サービスだけが対象。起動直前の制限付きクライアントが、通常応答なら最初のバイト、切断ならデータを受け取らないままの正常な EOF までを測る。サービス側は最初の要求について、実際に指定した待機時間と待機の実測値を専用パイプで伝える。
+
+`audit.json` の `http_delay` に `sleep_ms`、`worker_us`、`client_us` を記録する。`service.behavior` と `service.delay_ms` は別々に判定し、指定時間が異なる場合やどちらかの経過時間が指定値未満なら不一致、証拠がなければ確認不能とし、アプリを起動しない。比較時には測定値から再判定し、待ち時間のばらつき自体は差分にしない。監査中に期限が切れた場合は試行未完了であり、アプリのタイムアウト成功ではない。応答時間の上限や実行開始後の各要求まで保証するものではない。
 
 ### CI で新しい回帰だけを検出する
 

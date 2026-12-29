@@ -1,5 +1,7 @@
 //! Offline comparison of completed `scenario test` reports. Never run a command
 //! from a report, or resolve any path described by the workload itself.
+pub(crate) mod limits;
+
 use crate::artifact::{digest, input, present};
 use crate::provenance::{InputEvidence, ReportBase};
 use serde::Deserialize;
@@ -277,6 +279,10 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         return Err(invalid(
             "required audit failed or unknown; compare without --regressions-only for details",
         ));
+    }
+    if strict {
+        limits::require_consistent(Path::new(before), &left)?;
+        limits::require_consistent(Path::new(after), &right)?;
     }
     let mut differences = Vec::new();
     let mut provenance = Vec::new();

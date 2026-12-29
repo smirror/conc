@@ -104,7 +104,12 @@ for actual in false true; do
         [ "$code" = 1 ]
         grep -q '^tcp.listener: match ' "$work/report"
         grep -q '^service.behavior: unknown ' "$work/report"
-        [ "$(grep -vc ': match ' "$work/report")" = 1 ]
+        unknown=1
+        if [ "$claim" = ',"delay_ms":10' ]; then
+            grep -q '^service.delay_ms: unknown ' "$work/report"
+            unknown=2
+        fi
+        [ "$(grep -vc ': match ' "$work/report")" = "$unknown" ]
         echo "PID $child port 8080 observed=$response claim=${claim:-default} listener=match behavior=unknown exit=$code"
     done
     touch "$root/out/stop"

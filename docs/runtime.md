@@ -111,7 +111,7 @@ sudo ./target/debug/tera run ./rootfs --config policy.json --audit ./new-report.
 |---|---|---|
 | tmpfs 容量 | マウント情報と `/proc/PID/root/scratch` の `statvfs` | 同左 |
 | TCP 待受 | `/proc/PID/net/tcp` | 同左 |
-| 実際のサービス応答 | 接続せず、既定応答も `unknown` | `access` 付きで通常応答と切断を子が検査。遅延・DNS は保証しない |
+| 実際のサービス応答 | 接続せず、既定応答も `unknown` | `access` 付きで通常応答・切断と[最小遅延](scenarios.md#http-の最小遅延を監査するm27)を検査。DNS は対象外 |
 | Landlock の許可先・監督側の期限 | `/proc` からは復元できず `unknown` | 受理された規則・子の検査結果と監督側の期限を照合 |
 
 `policy.json` の例と読み取り専用の境界は [アクセス制御](access.md) を参照。`--audit` は `execve` 直前の検査で、実行成功やその後の状態までは保証しない。

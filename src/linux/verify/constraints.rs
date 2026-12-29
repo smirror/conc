@@ -91,17 +91,21 @@ pub(super) fn append(
         ));
         // Default response is a claim too. LISTEN is not evidence of HTTP
         // behavior; an external verifier never connects to caller-supplied PIDs.
-        let response = receipt
-            .and_then(|r| r.http_response)
-            .filter(|_| service.delay_ms == 0 && !service.dns)
-            .map(|ok| {
-                (
-                    if ok { "HTTP 200" } else { "disconnect" }.into(),
-                    PathBuf::from("restricted HTTP client"),
-                )
-            })
-            .ok_or_else(|| io::Error::other("response behavior requires a separate client test"));
-        let expected = if service.delay_ms != 0 || service.dns {
+        let response = (|| {
+            let ok = receipt
+                .and_then(|r| r.http_response)
+                .filter(|_| !service.dns)
+                .ok_or_else(|| {
+                    io::Error::other(
+                        failure
+                            .unwrap_or("response behavior requires a separate client test")
+                            .to_owned(),
+                    )
+                })?;
+            let behavior = if ok { "HTTP 200" } else { "disconnect" };
+            Ok((behavior.into(), PathBuf::from("restricted HTTP client")))
+        })();
+        let expected = if service.dns {
             serde_json::json!(service).to_string()
         } else if service.disconnect {
             "disconnect".into()
@@ -109,6 +113,22 @@ pub(super) fn append(
             "HTTP 200".into()
         };
         rows.push(Observation::new("service.behavior", &expected, response));
+        if service.delay_ms != 0 {
+            let delay = receipt
+                .and_then(|r| r.http_delay.as_ref())
+                .map(|d| {
+                    (
+                        d.observed(service.delay_ms),
+                        PathBuf::from("HTTP worker and restricted client"),
+                    )
+                })
+                .ok_or_else(|| io::Error::other("missing HTTP fixture delay receipt"));
+            rows.push(Observation::new(
+                "service.delay_ms",
+                &service.delay_ms.to_string(),
+                delay,
+            ));
+        }
     }
     if let Some(profile) = &config.access {
         // /proc/PID/status exposes neither the Landlock rules nor the filter

@@ -10,6 +10,30 @@ struct Report {
     checks: Vec<Check>,
     // Older receipts describe only the rounded tmpfs capacity.
     scratch_request: Option<u64>,
+    http_delay: Option<HttpDelay>,
+}
+
+// Only the requested minimum and its verdict enter the stable snapshot. The
+// raw measurements remain available for offline verification of that verdict.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HttpDelay {
+    pub sleep_ms: u64,
+    pub worker_us: u64,
+    pub client_us: u64,
+}
+
+impl HttpDelay {
+    pub(crate) fn observed(&self, requested: u32) -> String {
+        let ms = u64::from(requested);
+        if self.sleep_ms != ms {
+            return format!("wrong fixture delay: {}", self.sleep_ms);
+        }
+        if self.worker_us.min(self.client_us) < ms * 1000 {
+            return "delay below minimum".into();
+        }
+        ms.to_string()
+    }
 }
 
 #[derive(Deserialize)]
@@ -67,6 +91,12 @@ fn verify_requests(config: &Config, audit: &Report) -> io::Result<()> {
     if config.service.is_some() || config.access.is_some() {
         expected.insert("net", "isolated".into());
     }
+    let delay = config.service.as_ref().map_or(0, |s| s.delay_ms);
+    if delay > 0 {
+        expected.insert("service.delay_ms", delay.to_string());
+    } else if audit.http_delay.is_some() {
+        return Err(invalid());
+    }
     if let Some(service) = &config.service {
         expected.insert("tcp.listener", format!("127.0.0.1:{}", service.port));
         expected.insert(
@@ -102,6 +132,11 @@ fn verify_requests(config: &Config, audit: &Report) -> io::Result<()> {
     for check in &audit.checks {
         if expected.remove(check.property.as_str()).as_ref() != Some(&check.requested) {
             return Err(invalid());
+        }
+        if check.property == "service.delay_ms"
+            && check.observed != audit.http_delay.as_ref().map(|d| d.observed(delay))
+        {
+            return Err(io::Error::other("inconsistent HTTP delay evidence"));
         }
     }
     if !expected.is_empty() {

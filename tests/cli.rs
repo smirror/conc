@@ -105,6 +105,21 @@ fn check_only_validates_spec() {
             "{error}"
         );
     }
+    let mut suite: Value = serde_json::from_str(spec).unwrap();
+    let config = &mut suite["cases"][0]["config"];
+    config["service"] = json!({"port":9000,"delay_ms":25});
+    fs::write(&file, suite.to_string()).unwrap();
+    let missing = run();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("audit with service requires access"));
+    suite["cases"][0]["config"]["access"] = json!({"execute":["/bin"]});
+    fs::write(&file, suite.to_string()).unwrap();
+    assert!(run().status.success());
+    suite["cases"][0]["config"]["service"]["dns"] = true.into();
+    fs::write(&file, suite.to_string()).unwrap();
+    let dns = run();
+    assert_eq!(dns.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dns.stderr).contains("not UDP DNS"));
     assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
 }
 
