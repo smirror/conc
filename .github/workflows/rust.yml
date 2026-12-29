@@ -8,6 +8,7 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'tools/check_docs.py'
+      - 'tools/verify.py'
       - '**/*.md'
       - 'examples/**'
       - '.github/workflows/rust.yml'
