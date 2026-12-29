@@ -31,6 +31,8 @@ struct Case {
     name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     audit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    monitor: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -117,6 +119,9 @@ impl Case {
             return Err(invalid(
                 "expect.exit: 125..127 are reserved for runtime errors",
             ));
+        }
+        if self.monitor && self.record.is_some() {
+            return Err(invalid("monitor requires a regular command"));
         }
         if let Some(effect) = self.termination {
             if self.record.is_some() || self.expect.exit != 137 {

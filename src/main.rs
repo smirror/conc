@@ -55,6 +55,8 @@ struct Run {
     #[cfg(target_os = "linux")]
     observe: Option<PathBuf>,
     #[cfg(target_os = "linux")]
+    samples: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     kill_after_ms: Option<u32>,
     config: plan::Config,
 }
@@ -123,7 +125,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
             }
             #[cfg(target_os = "linux")]
-            Some(flag @ ("--audit" | "--observe")) if verb == "run" => {
+            Some(flag @ ("--audit" | "--observe" | "--samples")) if verb == "run" => {
                 let file = PathBuf::from(args.next().ok_or_else(usage)?);
                 let name = file.file_name().ok_or_else(usage)?;
                 let path = std::path::absolute(&file)?;
@@ -134,6 +136,8 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 }
                 if flag == "--audit" {
                     request.audit = Some(parent.join(name));
+                } else if flag == "--samples" {
+                    request.samples = Some(parent.join(name));
                 } else {
                     request.observe = Some(parent.join(name));
                 }

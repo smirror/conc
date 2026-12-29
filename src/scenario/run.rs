@@ -74,6 +74,9 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     if case.audit {
         cmd.arg("--audit").arg(dir.join("audit.json"));
     }
+    if case.monitor {
+        cmd.arg("--samples").arg(dir.join("samples.json"));
+    }
     if let Some(effect) = case.termination {
         cmd.arg("--observe").arg(dir.join("observation.json"));
         if let super::Termination::Kill { after_ms } = effect {
@@ -205,6 +208,11 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
                     let matched = trial(base, &dir, case, None)?;
                     let mut row = json!({"id":id,"matched":matched,"start_us":start,"end_us":started.elapsed().as_micros()});
                     row["origin"] = json!(origin);
+                    if case.monitor
+                        && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified")
+                    {
+                        row["samples_sha256"] = digest(&dir.join("samples.json"))?.into();
+                    }
                     if case.audit {
                         row["audit_sha256"] = digest(&dir.join("audit.json"))?.into();
                     }

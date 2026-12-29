@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) struct Group(PathBuf);
+pub(super) struct Group(pub(super) PathBuf);
 
 impl Group {
     pub fn create(limits: &Limits) -> io::Result<Option<Self>> {

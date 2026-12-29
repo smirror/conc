@@ -24,6 +24,7 @@ struct Trial {
     id: String,
     matched: bool,
     audit_sha256: Option<String>,
+    samples_sha256: Option<String>,
     origin: Option<crate::provenance::Origin>,
 }
 
@@ -96,6 +97,13 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
         _ => return Err(invalid("inconsistent audit request")),
     }
     let blocked = case["audit"] == true && result["audit"]["outcome"] != "verified";
+    if !blocked && case["monitor"] == true {
+        if trial.samples_sha256.as_ref() != Some(&digest(&dir.join("samples.json"))?) {
+            return Err(invalid("missing or inconsistent resource samples"));
+        }
+    } else if trial.samples_sha256.is_some() {
+        return Err(invalid("unexpected samples"));
+    }
     let recorded = (!blocked && !case["record"].is_null()) || result.get("trace_sha256").is_some();
     if recorded
         && (!case["record"].is_object()

@@ -17,6 +17,7 @@ mod access;
 mod group;
 mod mounts;
 mod preflight;
+mod sampling;
 mod service;
 mod verify;
 pub(crate) use verify::verify;
@@ -161,13 +162,21 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         }
     }
     let mut observation = Observation::new(request.kill_after_ms);
+    let mut samples = request
+        .samples
+        .as_ref()
+        .map(|_| sampling::Sampler::new(group.as_ref()));
     let code = supervise(
         pid as libc::pid_t,
         &pidfd,
         &signals,
         deadline,
         &mut observation,
+        samples.as_mut(),
     )?;
+    if let (Some(samples), Some(path)) = (samples, request.samples) {
+        samples.save(&path)?;
+    }
     if let Some(path) = request.observe {
         // Read counters before the per-run cgroup guard is dropped.
         let evidence = serde_json::json!({"signal":observation.signal,"injected":observation.injected,
@@ -369,6 +378,7 @@ fn supervise(
     signals: &libc::sigset_t,
     mut deadline: Option<Instant>,
     observation: &mut Observation,
+    mut samples: Option<&mut sampling::Sampler<'_>>,
 ) -> io::Result<u8> {
     loop {
         let mut status = 0;
@@ -390,7 +400,12 @@ fn supervise(
             });
         }
         let mut injecting = false;
-        let wake = deadline.into_iter().chain(observation.kill_at).min();
+        let sample_at = samples.as_mut().and_then(|s| s.tick(pid));
+        let wake = deadline
+            .into_iter()
+            .chain(observation.kill_at)
+            .chain(sample_at)
+            .min();
         let remaining = wake
             .map(|at| at.saturating_duration_since(Instant::now()))
             .map(|duration| libc::timespec {
