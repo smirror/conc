@@ -67,6 +67,10 @@ def check(command, cwd, log):
 
 
 def verify(sha, cwd, logs, full):
+    # The runner defines both the required checks and the pass criteria.
+    # Never label a modified runner's result with the exported commit ID.
+    if Path(__file__).read_bytes() != (cwd / 'tools/verify.py').read_bytes():
+        raise SystemExit('tools/verify.py differs from the commit under test')
     tools = versions(cwd, full)
     rows = []
     for name, command in {**HOST, **FULL}.items():

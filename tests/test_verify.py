@@ -13,6 +13,9 @@ class Summary(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        (self.root / 'tools').mkdir()
+        self.runner = self.root / 'tools/verify.py'
+        self.runner.write_bytes(Path(verify.__file__).read_bytes())
         self.logs = self.root / 'private'
         self.logs.mkdir()
         (self.root / 'probe.py').write_text(
@@ -33,6 +36,14 @@ class Summary(unittest.TestCase):
             self.assertIn(marker, private)
             self.assertNotIn(marker, public)
         return report
+
+    def test_uncommitted_runner_cannot_drop_a_required_check(self):
+        modified = self.root / 'modified.py'
+        modified.write_bytes(self.runner.read_bytes() + b'\nFULL.clear()\n')
+        with patch.object(verify, '__file__', str(modified)), patch.object(verify, 'check') as check:
+            with self.assertRaisesRegex(SystemExit, 'differs from the commit'):
+                verify.verify('a' * 40, self.root, self.logs, True)
+            check.assert_not_called()
 
     def test_success(self):
         report = self.run_checks(True)
