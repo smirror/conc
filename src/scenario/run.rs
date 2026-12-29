@@ -164,6 +164,8 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
     let total = suite.count * suite.cases.len();
+    let origins =
+        crate::provenance::origins(base, suite.cases.iter().map(|c| c.command[0].as_str()))?;
     defer_signals()?;
     let out = new_report(base, out)?;
     let started = Instant::now();
@@ -176,12 +178,14 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
             for i in first..total.min(first + suite.parallel) {
                 let id = format!("{:04}", i + 1);
                 let case = &suite.cases[i % suite.cases.len()];
+                let origin = &origins[i % suite.cases.len()];
                 let dir = out.join(&id);
                 let worker = move || -> io::Result<_> {
                     fs::create_dir(&dir)?;
                     let start = started.elapsed().as_micros();
                     let matched = trial(base, &dir, case, None)?;
                     let mut row = json!({"id":id,"matched":matched,"start_us":start,"end_us":started.elapsed().as_micros()});
+                    row["origin"] = json!(origin);
                     if case.audit {
                         row["audit_sha256"] = digest(&dir.join("audit.json"))?.into();
                     }

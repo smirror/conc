@@ -29,9 +29,13 @@ pub(super) fn digest(path: &Path) -> io::Result<String> {
         let n = chunk.len();
         reader.consume(n);
     }
-    let mut hex = String::with_capacity(64);
-    for byte in hash.finalize() {
+    Ok(hex(&hash.finalize()))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         write!(hex, "{byte:02x}").expect("writing to String cannot fail");
     }
-    Ok(hex)
+    hex
 }

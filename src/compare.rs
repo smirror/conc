@@ -24,6 +24,7 @@ struct Trial {
     id: String,
     matched: bool,
     audit_sha256: Option<String>,
+    origin: Option<crate::provenance::Origin>,
 }
 
 fn legacy_version() -> usize {
@@ -37,6 +38,7 @@ enum Key {
 }
 
 struct Entry {
+    origin: Option<crate::provenance::Origin>,
     id: String,
     case: Value,
     result: Value,
@@ -106,6 +108,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     }
     crate::scenario::verify_result(dir, &mut case, &mut result)?;
     Ok(Entry {
+        origin: trial.origin.clone(),
         id: trial.id.clone(),
         case,
         result,
@@ -121,7 +124,7 @@ fn read_report(root: &Path) -> io::Result<Report> {
     use crate::scenario::{valid_name, FORMAT_VERSION};
     let width = match (summary.format_version, summary.case_count) {
         (1, 0) => count,
-        (FORMAT_VERSION, n) if n > 0 && count.is_multiple_of(n) => n,
+        (2 | FORMAT_VERSION, n) if n > 0 && count.is_multiple_of(n) => n,
         _ => return Err(invalid("unsupported format_version or invalid case_count")),
     };
     // Trial directories always use the numeric id, never a user-provided name.
@@ -130,6 +133,11 @@ fn read_report(root: &Path) -> io::Result<Report> {
     let mut first = Vec::new();
     let mut named = None;
     for (i, trial) in summary.trials.into_iter().enumerate() {
+        if (summary.format_version == FORMAT_VERSION) != trial.origin.is_some()
+            || trial.origin.as_ref().is_some_and(|o| !o.validate())
+        {
+            return Err(invalid("missing or invalid origin"));
+        }
         let id = &trial.id;
         if *id != format!("{:04}", i + 1) {
             return Err(invalid("expected unique consecutive four-digit trial IDs"));
@@ -145,7 +153,7 @@ fn read_report(root: &Path) -> io::Result<Report> {
         }
         let key = match name {
             None => Key::Position(id.clone()),
-            Some(Value::String(s)) if summary.format_version == FORMAT_VERSION && valid_name(s) => {
+            Some(Value::String(s)) if summary.format_version >= 2 && valid_name(s) => {
                 Key::Named(s.clone(), i / width + 1)
             }
             _ => return Err(invalid("invalid or unversioned case name")),
@@ -216,12 +224,15 @@ fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
 }
 
 pub(super) fn cli(args: &[String]) -> io::Result<u8> {
-    let (before, after, regressions_only) = match args {
-        [a, b] if !a.starts_with("--") => (a, b, false),
-        [flag, a, b] if flag == "--regressions-only" => (a, b, true),
+    let (before, after, regressions_only, strict) = match args {
+        [a, b] if !a.starts_with("--") => (a, b, false, false),
+        [flag, a, b] if flag == "--regressions-only" => (a, b, true, false),
+        [flag, gate, a, b] if flag == "--regressions-only" && gate == "--same-inputs" => {
+            (a, b, true, true)
+        }
         _ => {
             return Err(invalid(
-                "tera scenario compare [--regressions-only] BEFORE AFTER",
+                "tera scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER",
             ))
         }
     };
@@ -244,8 +255,27 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         ));
     }
     let mut differences = Vec::new();
+    let mut provenance = Vec::new();
     for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (left.get(key), right.get(key));
+        if let (Some(a), Some(b)) = (before, after) {
+            let changes = match (&a.origin, &b.origin) {
+                (Some(x), Some(y)) => {
+                    let mut changes = x.changes(y);
+                    if x.application_sha256.is_none() || y.application_sha256.is_none() {
+                        changes.push("application_unknown");
+                    }
+                    changes
+                }
+                _ => vec!["unknown"],
+            };
+            if strict && changes.iter().any(|s| *s != "application") {
+                return Err(invalid("input or environment changed or unknown"));
+            }
+            if !changes.is_empty() {
+                provenance.push(json!({"before_id":a.id,"after_id":b.id,"fields":changes}));
+            }
+        }
         let mut diff = match (before, after) {
             (Some(a), Some(b)) => match difference(&a.id, a, b) {
                 Some(d) => d,
@@ -277,7 +307,14 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     {
         return Err(invalid("different trial sets or case definitions; compare without --regressions-only for details"));
     }
-    let equal = differences.is_empty();
+    let equal = differences.is_empty()
+        && !provenance.iter().any(|p| {
+            p["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k != "unknown" && k != "application_unknown")
+        });
     let regressions = differences
         .iter()
         .filter(|d| d["kind"] == "regression")
@@ -286,7 +323,7 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         "{}",
         json!({
             "equal": equal, "before_count": left.len(), "after_count": right.len(),
-            "regressions": regressions, "differences": differences
+            "regressions": regressions, "differences": differences, "provenance":provenance
         })
     );
     Ok(u8::from(if regressions_only {

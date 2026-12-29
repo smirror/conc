@@ -13,6 +13,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod oci;
 mod plan;
+mod provenance;
 #[cfg(target_os = "linux")]
 mod replay;
 mod scenario;
@@ -34,7 +35,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera scenario check SPEC
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
-       tera scenario compare [--regressions-only] BEFORE AFTER
+       tera scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER
        tera scenario replay BASE REPORT ID NEW_REPORT
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
        tera stream record ROOTFS TRACE -- /bin/count INPUT ...

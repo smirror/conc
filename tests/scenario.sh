@@ -27,7 +27,7 @@ run test "$base" "$work/suite" "$out" || { find "$out" -name stderr -exec cat {}
 grep -q '"matched":true' "$out/summary.json"
 [ "$(find "$out" -name result.json | wc -l)" -eq 6 ]
 # First pair must actually overlap, not just claim parallelism.
-start=$(sed -n 's/.*"id":"0002","matched":true,"start_us":\([0-9]*\).*/\1/p' "$out/summary.json")
+start=$(sed -n 's/.*"id":"0002","matched":true,"origin":{[^}]*},"start_us":\([0-9]*\).*/\1/p' "$out/summary.json")
 end=$(sed -n 's/^[^[]*\[{"end_us":\([0-9]*\),"id":"0001".*/\1/p' "$out/summary.json")
 [ "$start" -lt "$end" ]
 run diff "$out" 0001 0002 | grep -q '"equal":false'
@@ -110,13 +110,22 @@ for other in "$a" '{"command":["/app"],"config":{"timeout_ms":1},"expect":{"exit
     expect check "$work/names"
     [ "$code" = 2 ] && grep -Fq 'cases[1].name' "$work/err" || exit 1
 done
-sed -i 's/"format_version":2/"format_version":99/' "$work/ba/summary.json"
+sed -i 's/"format_version":3/"format_version":99/' "$work/ba/summary.json"
 expect compare "$work/ab" "$work/ba"
 [ "$code" = 2 ]
 cp -a "$work/clean" "$work/legacy"
-sed -i 's/"case_count":1,"format_version":2,//' "$work/legacy/summary.json"
+sed -i 's/"case_count":1,"format_version":3,//;s/"origin":{[^}]*},//' "$work/legacy/summary.json"
 ! grep -q format_version "$work/legacy/summary.json" || exit 1
-run compare "$work/legacy" "$work/clean" | grep -Fq '"equal":true'
+run compare "$work/legacy" "$work/clean" > "$work/result"
+grep -Fq '"equal":true' "$work/result"
+grep -Fq '"fields":["unknown"]' "$work/result"
+expect compare --regressions-only --same-inputs "$work/legacy" "$work/clean"
+[ "$code" = 2 ]
+cp -a "$base" "$work/app-only"
+printf '\000' >> "$work/app-only/bin/busybox"
+change_case true '[]'
+run test "$work/app-only" "$work/files" "$work/new-app" >/dev/null
+run compare --regressions-only --same-inputs "$work/clean" "$work/new-app" | grep -Fq '"fields":["application"]'
 echo 'identity: reordered repetitions, additions, duplicate/mixed names, unknown version and legacy: OK'
 # Compare independently executed reports, not only two IDs in the same suite.
 # The suite includes recordings and file expectations. Durations are not results.
@@ -139,6 +148,12 @@ expect compare "$work/before" "$work/after"
 grep -Fq '"kind":"changed","paths":["data/output"]' "$work/result"
 grep -Fq '"kind":"regression"' "$work/result"
 grep -Fq '"stdout_sha256"' "$work/result"
+grep -Fq '"fields":["inputs"]' "$work/result"
+if grep -Eq 'good|bad' "$work/result"; then exit 1; fi
+expect compare --regressions-only --same-inputs "$work/before" "$work/after"
+[ "$code" = 2 ]
+run compare --regressions-only --same-inputs "$work/before" "$work/before" | grep -Fq '"equal":true'
+echo 'origin: same inputs, input change, application-only change and missing legacy origin: OK'
 expect compare "$work/after" "$work/before"
 [ "$code" = 1 ]
 grep -Fq '"kind":"fixed"' "$work/result"

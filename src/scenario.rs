@@ -56,7 +56,7 @@ struct Expect {
     )]
     changes: Option<Vec<checks::Change>>,
 }
-pub(crate) const FORMAT_VERSION: usize = 2;
+pub(crate) const FORMAT_VERSION: usize = 3;
 
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
