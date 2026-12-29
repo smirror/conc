@@ -17,6 +17,7 @@
 ## 1. ローカルの確認
 
 ```sh
+python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 python3 -B tools/check_docs.py
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -25,11 +26,27 @@ cargo test --locked
 
 [Rust ワークフロー](../.github/workflows/rust.yml) は `main` 向け PR、`main` と検証用 `ci-check/**` への push のうち、依存定義・ソース・テスト・ガイドや例・検査自身の変更で起動する。Linux と macOS の双方で相対リンク・見出し・JSON と CLI を検査し、Linux で整形・Clippy も確認する。チェックアウトへの書き戻しや特権実行は行わない。Actions の実績は対象コミットのチェックで確認する。
 
+[VM 準備のスモークテスト](../tests/test_vm.py)は Cargo の旧・新出力配置と全順序、通常バイナリ・単体テスト・統合テストの欠落を合成データで検査する。`unittest` は VM、ダウンロード、特権を必要としない。
+
 Linux ターゲット導入済みなら、macOS で通常のビルド対象にならないコードも確認する。
 
 ```sh
 cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings
 ```
+
+### macOS ジョブがキャンセルされたとき
+
+`cancelled` だけでは原因を断定できない。PR の現在の HEAD と Actions の対象 SHA を照合し、ジョブの実行ステップと注釈を確認する。以下の `RUN` は対象の Rust ワークフロー実行 ID、`JOB` は一覧の macOS ジョブ ID に置き換える。
+
+```sh
+gh api repos/{owner}/{repo}/actions/runs/RUN/jobs --jq '.jobs[] | [.id,.name,.head_sha,.run_attempt,.status,.conclusion,.runner_name,(.steps|length)]'
+gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
+```
+
+- 実行ステップがありテストが失敗した場合は、該当ステップのログで原因を調べて修正する。新しい push で置き換えられた旧 SHA や、手動で停止された実行は勝手に再開しない。
+- ランナー未割当・実行ステップなしで、注釈にも `not acquired` や `capacity constraints` がある場合は、テスト未実施として扱う。[実例の初回](https://github.com/smirror/terrarium/actions/runs/52454855306/job/162269463032)はこの状態だった。
+- 対象 SHA が変わらず、権限・利用枠がある場合に限り、担当者が `gh api --method POST repos/{owner}/{repo}/actions/jobs/JOB/rerun` で当該ジョブを指定する。依存ジョブも再実行され得る。完了後に上の一覧を再取得し、同じ SHA、増えた `run_attempt`、新しいジョブ ID と `success` を確認する。[実例の再実行](https://github.com/smirror/terrarium/actions/runs/52454855306/job/162279475122)は同じ `c4563cf` の試行2で成功した。
+- 解消しなければ GitHub Status と利用枠を確認し、SHA・実行 URL・注釈・未実施項目を PR に残す。担当者に再開を引き継ぎ、容量回復後の成功まで保留する。自動再試行ループや保護設定の緩和で代替しない。
 
 ## 2. 必要な Linux 試験だけを選ぶ
 
