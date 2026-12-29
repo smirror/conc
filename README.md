@@ -50,6 +50,7 @@ cargo build --locked
 | 通常系と障害系を並べて試す | [シナリオと期待値](docs/scenarios.md) / [Python・Node.js・Rust の実例](docs/apps.md) |
 | OOM と強制終了を区別して CPU・メモリ・I/O を測る | [障害設定](docs/scenarios.md#メモリ不足と強制終了m22) / [測定項目](docs/scenarios.md#実行中の測定m24) |
 | 実行中の VM を分岐する | [`tera vm-branch` の使い方](docs/checkpoint.md#vm-全体の一時分岐) / [SQLite の未確定トランザクション](docs/sqlite.md) / [速度とメモリの計測](docs/vm-bench.md) |
+| 応答待ちの同じ TCP 接続で通信条件を変える | [`tera vm-http` で 200・503・応答前の切断を比較](docs/vm-http.md) |
 | 同じ保存点で書き込み障害を比較する | [`tera vm-faults` で正常・容量不足・読み取り専用を照合](docs/vm-faults.md) |
 | 通信応答を記録してオフラインで再生する | [`tera wire` の固定 HTTP・DNS・バイナリ TCP 試験](docs/wire.md) |
 | VM 停止後に受注集計を再開する | [協調型アプリの保存と復元](docs/checkpoint.md#永続チェックポイントm25) |

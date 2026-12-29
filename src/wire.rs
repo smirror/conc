@@ -1,19 +1,22 @@
 //! One trusted client and three one-shot fixtures, not a socket interceptor.
 use crate::artifact::{hex, input};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket},
-    os::unix::fs::OpenOptionsExt,
+    os::fd::AsRawFd,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::Duration,
 };
 
 const USAGE: &str = "Usage: tera wire direct
        tera wire record TRACE
-       tera wire replay TRACE";
+       tera wire replay TRACE
+       tera wire pending";
 const FORMAT: &str = "tera.wire.v1";
 const MAX_TRACE: u64 = 4096;
 const LIMIT: usize = 128;
@@ -59,10 +62,10 @@ fn require(ok: bool, message: &'static str) -> io::Result<()> {
 
 // The messages fit in the socket buffers. Alternate endpoints in this process
 // so no background server, child or listening socket survives an exchange.
-fn tcp(request: &[u8], reply: &[u8]) -> io::Result<Vec<u8>> {
+fn accepted(request: &[u8]) -> io::Result<(TcpStream, TcpStream)> {
     let listener = TcpListener::bind(LOCAL)?;
     let mut client = TcpStream::connect_timeout(&listener.local_addr()?, TIMEOUT)?;
-    let (mut server, peer) = listener.accept()?;
+    let (server, peer) = listener.accept()?;
     require(peer == client.local_addr()?, "unexpected TCP peer")?;
     for socket in [&client, &server] {
         socket.set_read_timeout(Some(TIMEOUT))?;
@@ -73,12 +76,81 @@ fn tcp(request: &[u8], reply: &[u8]) -> io::Result<Vec<u8>> {
     let mut sent = Vec::new();
     (&server).take(LIMIT as u64 + 1).read_to_end(&mut sent)?;
     require(sent == request, "unexpected TCP request")?;
+    Ok((client, server))
+}
+
+fn respond((client, mut server): (TcpStream, TcpStream), reply: &[u8]) -> io::Result<Vec<u8>> {
     server.write_all(reply)?;
     server.shutdown(Shutdown::Write)?;
     let mut received = Vec::new();
     client.take(LIMIT as u64 + 1).read_to_end(&mut received)?;
     require(received.len() <= LIMIT, "oversized TCP reply")?;
     Ok(received)
+}
+
+fn tcp(request: &[u8], reply: &[u8]) -> io::Result<Vec<u8>> {
+    respond(accepted(request)?, reply)
+}
+
+// Identify the two sockets, not just the requested scenario. The host compares
+// this observation across the split; it is not an authentication credential.
+fn connection(pair: &(TcpStream, TcpStream)) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    for socket in [&pair.0, &pair.1] {
+        let fd = socket.as_raw_fd();
+        hash.update(
+            fs::metadata(format!("/proc/self/fd/{fd}"))?
+                .ino()
+                .to_be_bytes(),
+        );
+        hash.update(socket.local_addr()?.port().to_be_bytes());
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+fn pending() -> io::Result<u8> {
+    const UNAVAILABLE: &[u8] = b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+    let command = || -> io::Result<String> {
+        let mut line = String::new();
+        io::BufRead::read_line(&mut io::stdin().lock().take(32), &mut line)?;
+        Ok(line)
+    };
+    require(command()? == "prepare\n", "expected prepare")?;
+    let mut cached = b"previous".to_vec();
+    let pair = accepted(GET)?;
+    println!("pending={}", connection(&pair)?);
+    println!("SPLIT");
+    io::stdout().flush()?;
+    // The GET and the accepted TCP stream already exist. Each restored
+    // fixture sees only the response policy, never another request.
+    let ok = [HEADER, b"ok"].concat();
+    let reply: &[u8] = match command()?.as_str() {
+        "ok\n" => &ok,
+        "unavailable\n" => UNAVAILABLE,
+        "disconnect\n" => b"",
+        _ => return Err(io::Error::other("unknown response policy")),
+    };
+    println!("connection={}", connection(&pair)?);
+    let received = respond(pair, reply)?;
+    let (observed, code) = if let Some(body) = received.strip_prefix(HEADER) {
+        require(body == b"ok", "invalid HTTP body")?;
+        cached = body.to_vec();
+        ("200", 0)
+    } else if received == UNAVAILABLE {
+        ("503", 7)
+    } else if received.is_empty() {
+        ("eof", 8)
+    } else {
+        return Err(io::Error::other("unrecognized client response"));
+    };
+    let result = match cached.as_slice() {
+        b"previous" => "retained",
+        b"ok" => "updated",
+        _ => return Err(io::Error::other("invalid cached result")),
+    };
+    println!("observed={observed}");
+    println!("result={result}");
+    Ok(code)
 }
 
 fn dns(request: &[u8]) -> io::Result<Vec<u8>> {
@@ -187,6 +259,7 @@ fn save(path: &Path, events: Vec<Event>) -> io::Result<()> {
 
 pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
     let (observed, recording) = match args.as_slice() {
+        [mode] if mode == "pending" => return pending(),
         [mode] if mode == "direct" => (client(live)?, None),
         [mode, path] if mode == "record" && !path.is_empty() => {
             let mut events = Vec::new();

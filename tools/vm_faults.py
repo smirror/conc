@@ -58,7 +58,37 @@ def _fault_report(before, results):
                 boot_id=boot, initial='original', branches=rows)
 
 
-def fault_main(kernel, image):
+_HTTP = {'ok': ('200', 'updated', 0), 'unavailable': ('503', 'retained', 7),
+         'disconnect': ('eof', 'retained', 8)}
+
+
+def _http_report(before, results):
+    boot, pending = (line.decode('ascii') for line in before)
+    if not re.fullmatch('[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', boot):
+        raise ValueError('missing boot identity')
+    if not re.fullmatch('pending=[0-9a-f]{64}', pending):
+        raise ValueError('missing pending connection')
+    token = pending.removeprefix('pending=')
+    rows = []
+    for (case, expected), lines in zip(_HTTP.items(), results, strict=True):
+        identity, response, outcome, status, end = (line.decode('ascii') for line in lines)
+        if identity != 'connection=' + token or end != boot:
+            raise ValueError('different boot or TCP connection')
+        if (response not in ('observed=200', 'observed=503', 'observed=eof')
+                or outcome not in ('result=updated', 'result=retained')
+                or not re.fullmatch('status=[078]', status)):
+            raise ValueError('invalid client evidence')
+        actual = (response[9:], outcome[7:], int(status[-1]))
+        rows.append(dict(case=case, observed=actual[0], result=actual[1], status=actual[2],
+                         verdict='pass' if actual == expected else 'fail'))
+    return dict(status='pass' if all(row['verdict'] == 'pass' for row in rows) else 'fail',
+                boot_id=boot, connection=token, branches=rows)
+
+
+def dispatch(verb, kernel, image, *args):
+    if verb == 'vm-branch':
+        return main(kernel, image, *args)
+    cases, report = (_HTTP, _http_report) if verb == 'vm-http' else (_FAULT_CASES, _fault_report)
     run = globals().get('branch')
     if run is None:
         from tools.vm_branch import branch as run
@@ -69,11 +99,11 @@ def fault_main(kernel, image):
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
     try:
-        tails = [(case + '\n').encode() for case in _FAULT_CASES]
-        result = _fault_report(*run(kernel, image, b'prepare\n', tails, ready=b'READY',
-                                    split=b'SPLIT', done=b'DONE', parallel=True))
+        tails = [(case + '\n').encode() for case in cases]
+        result = report(*run(kernel, image, b'prepare\n', tails, ready=b'READY',
+                             split=b'SPLIT', done=b'DONE', parallel=True))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        print('tera vm-faults:', type(error).__name__, file=sys.stderr)
+        print(f'tera {verb}:', type(error).__name__, file=sys.stderr)
         print(json.dumps(dict(status='incomplete')))
         return 125
     print(json.dumps(result))

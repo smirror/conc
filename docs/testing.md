@@ -112,10 +112,12 @@ python3 -B tests/vm_branch.py --tera target/debug/tera
 python3 -B tests/vm_bench.py --rounds 3
 python3 -B tests/vm_sqlite.py
 python3 -B tests/vm_faults.py --tera target/debug/tera
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --locked --target aarch64-unknown-linux-musl --bin tera
+python3 -B tests/vm_http.py --tera target/debug/tera --guest target/aarch64-unknown-linux-musl/debug/tera
 python3 -B tests/git_trials.py "$REPORT"
 ```
 
-[性能の測り方](vm-bench.md) · [SQLite の固定 APK とオフライン実行](sqlite.md) · [障害の検査](vm-faults.md) · [Git 試行と選択基準](git-trials.md)
+[性能の測り方](vm-bench.md) · [SQLite の固定 APK とオフライン実行](sqlite.md) · [障害の検査](vm-faults.md) · [通信条件の分岐](vm-http.md) · [Git 試行と選択基準](git-trials.md)
 
 ## 結果を記録するとき
 
