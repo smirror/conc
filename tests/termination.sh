@@ -34,6 +34,36 @@ for id in 0002 0003; do
     grep -q '"signal":null' "$work/miss/$id/observation.json"
     cat "$work/out/$id/observation.json";echo
 done
+run compare "$work/miss" "$work/miss" | grep -q '"equal":true'
+# A real deadline before OOM is a valid failed trial. A changed status or
+# impossible observation is a corrupt report even if matched stays false.
+echo 'exec busybox sleep 2' > "$base/load"
+echo '{"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","sh","/load"],"config":{"timeout_ms":150,"limits":{"memory_bytes":8388608}},"termination":{"kind":"oom"},"expect":{"exit":137}}]}' > "$work/timeout"
+code=0; run test "$base" "$work/timeout" "$work/late" >/dev/null || code=$?
+[ "$code" = 1 ]
+grep -q '"timed_out":true' "$work/late/0001/observation.json"
+grep -q '"exit":124' "$work/late/0001/result.json"
+run compare "$work/late" "$work/late" | grep -q '"equal":true'
+invalid=0
+for field in deadline signal unknown missing injection; do
+    source=late; id=0001; files='observation.json result.json'
+    case "$field" in
+        deadline) files=result.json; edit='s/"exit":124/"exit":137/' ;;
+        signal) source=miss; id=0003; edit='s/"signal":null/"signal":15/' ;;
+        unknown) edit='s/"oom_kill":0/"oom_kill":null/' ;;
+        missing) edit='s/"signal":9,//' ;;
+        injection) edit='s/"injected":false/"injected":true/' ;;
+    esac
+    cp -a "$work/$source" "$work/$field-copy"
+    for file in $files; do
+        sed -i "$edit" "$work/$field-copy/$id/$file"
+        if cmp -s "$work/$source/$id/$file" "$work/$field-copy/$id/$file"; then exit 1; fi
+    done
+    code=0; run compare "$work/$field-copy" "$work/$field-copy" > "$work/diff" 2> "$work/error" || code=$?
+    echo "termination mismatch $field: compare=$code"
+    if [ "$code" != 2 ] || [ -s "$work/diff" ]; then invalid=1; fi
+done
+[ "$invalid" = 0 ]
 grep -qx original "$base/data/value"
 [ -z "$(find "$work" -name .branch)" ]
 [ -z "$(find /sys/fs/cgroup -name 'conc-*' -type d)" ]

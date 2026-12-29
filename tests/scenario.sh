@@ -61,11 +61,11 @@ for id in 0001 0002; do
     grep -q '"matched":true' "$work/verified-$id/result.json"
     grep -q '"replay_match":true' "$work/verified-$id/stdout"
 done
-# The original report is valid for both consumers. In each copy below the
-# audit observations, stdout and trace stay byte-for-byte intact.
+# Both consumers accept the original. Each copy below changes one invariant
+# while retaining the original audit observations and trace.
 run compare "$work/capture" "$work/capture" | grep -q '"equal":true'
 invalid=0
-for field in seconds byte fault contents missing_hash change_kind origin timeout memory no_limit access; do
+for field in seconds byte fault rule missing_rule extra_rule both_rules injection preserved contents missing_hash change_kind origin timeout memory no_limit access; do
     id=0001
     files=case.json
     error='inconsistent recording'
@@ -73,6 +73,12 @@ for field in seconds byte fault contents missing_hash change_kind origin timeout
         seconds) edit='s/1700000000/1700000001/' ;;
         byte) edit='s/"byte":42/"byte":43/' ;;
         fault) id=0002; edit='s/ENOSPC/EIO/' ;;
+        rule) id=0002; files=rule.json; edit='s/ENOSPC/EIO/' ;;
+        missing_rule) id=0002; files='' ;;
+        extra_rule) files='' ;;
+        both_rules) id=0002; files='rule.json case.json'; edit='s/ENOSPC/EIO/' ;;
+        injection) id=0002; files=stdout; edit='s/"injection":"fired"/"injection":"disabled"/' ;;
+        preserved) id=0002; files=stdout; edit='s/"preserved":true/"preserved":false/' ;;
         contents) files=result.json; edit='s|"data/value":"[a-f0-9]\{64\}"|"data/value":"0000000000000000000000000000000000000000000000000000000000000000"|' ;;
         missing_hash) files=result.json; edit='s|,"data/value":"[a-f0-9]\{64\}"||' ;;
         change_kind) files=result.json; edit='s|"data/value":"modified"|"data/value":"added"|' ;;
@@ -90,10 +96,18 @@ for field in seconds byte fault contents missing_hash change_kind origin timeout
     esac
     altered="$work/altered-$field"
     cp -a "$work/capture" "$altered"
+    case "$field" in
+        missing_rule) mv "$altered/$id/rule.json" "$work/removed-rule" ;;
+        extra_rule) cp "$altered/0002/rule.json" "$altered/$id/rule.json" ;;
+    esac
     for file in $files; do
         sed -i "$edit" "$altered/$id/$file"
         if cmp -s "$altered/$id/$file" "$work/capture/$id/$file"; then exit 1; fi
     done
+    if [ "$files" = stdout ]; then
+        hash=$(sha256sum "$altered/$id/stdout" | cut -d' ' -f1)
+        sed -i "s/\"stdout_sha256\":\"[a-f0-9]*\"/\"stdout_sha256\":\"$hash\"/" "$altered/$id/result.json"
+    fi
     comparison=0; replay=0
     run compare "$altered" "$altered" > /dev/null 2> "$work/cmp-err" || comparison=$?
     run replay "$fixture" "$altered" "$id" "$work/replay-$field" > /dev/null 2> "$work/replay-err" || replay=$?
@@ -124,6 +138,12 @@ for denial in different unknown; do
     if [ "$denial" = unknown ]; then kind=audit_unknown; fi
     echo "reordered assertions $denial: exit=$code $(grep -o '"kind":"[a-z_]*"' "$work/result" | tr '\n' ' ')"
     if [ "$(grep -o "\"kind\":\"$kind\"" "$work/result" | wc -l)" -ne 2 ]; then invalid=1; fi
+    # The rule is written even when the audit prevents execution.
+    cp -a "$work/blocked-$denial" "$work/no-rule-$denial"
+    mv "$work/no-rule-$denial/0002/rule.json" "$work/rule-$denial"
+    expect compare "$work/capture" "$work/no-rule-$denial"
+    [ "$code" = 2 ] && grep -q 'inconsistent recording rule' "$work/err" || exit 1
+    echo "blocked $denial missing rule: compare=$code"
     # A refusal still needs a receipt for the requested configuration.
     sed -i 's/"timeout_ms":3000/"timeout_ms":4000/' "$work/blocked-$denial/0001/case.json" "$work/blocked-$denial/0001/config.json"
     expect compare "$work/capture" "$work/blocked-$denial"

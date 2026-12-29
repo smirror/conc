@@ -143,6 +143,39 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
     }
     assert!(run().status.success());
     let dir = after.join("0001");
+    // No file assertions: consistency still applies to every observed entry.
+    // Directories have no digest, and a symlink target is data, not a path to open.
+    let mut codes = Vec::new();
+    for (changes, contents, expected) in [
+        (json!({"a":"modified"}), json!({"a":EMPTY}), 1),
+        (
+            json!({"d":"added","l":"modified"}),
+            json!({"l":{"link":"../x"}}),
+            1,
+        ),
+        (json!({"a":"deleted"}), json!({}), 1),
+        (json!({}), json!({"a":EMPTY}), 2),
+        (json!({"a":"deleted"}), json!({"a":EMPTY}), 2),
+        (json!({"a":"unknown"}), json!({}), 2),
+        (json!({"a":"added"}), json!({"a":"not-a-digest"}), 2),
+        (json!({"a":"modified"}), json!({"a":{"link":null}}), 2),
+        (json!({"../x":"added"}), json!({}), 2),
+    ] {
+        let mut altered = result.clone();
+        altered["changes"] = changes;
+        altered["contents"] = contents;
+        fs::write(dir.join("result.json"), altered.to_string()).unwrap();
+        let diff = run();
+        codes.push((diff.status.code().unwrap(), expected));
+        if diff.status.code() == Some(2) {
+            assert!(diff.stdout.is_empty());
+        }
+    }
+    assert!(
+        codes.iter().all(|(got, want)| got == want),
+        "diff (actual,expected): {codes:?}"
+    );
+    fs::write(dir.join("result.json"), result.to_string()).unwrap();
     fs::write(dir.join("stdout"), b"private text").unwrap();
     let invalid = run();
     assert_eq!(invalid.status.code(), Some(2));

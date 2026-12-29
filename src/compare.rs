@@ -1,6 +1,6 @@
 //! Offline comparison of completed `scenario test` reports. Never run a command
 //! from a report, or resolve any path described by the workload itself.
-use crate::artifact::{digest, input};
+use crate::artifact::{digest, input, present};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -66,8 +66,6 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
         || case["config"] != read("config.json")?
         || !case["expect"]["exit"].as_u64().is_some_and(|n| n <= 255)
         || !result["exit"].as_u64().is_some_and(|n| n <= 255)
-        || !result["changes"].is_object()
-        || !result["contents"].is_object()
         || result["matched"] != trial.matched
     {
         return Err(invalid("incomplete or inconsistent case/result"));
@@ -93,7 +91,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
         }
         None if trial.audit_sha256.is_none()
             && result.get("audit").is_none()
-            && !dir.join("audit.json").try_exists()? => {}
+            && !present(&dir.join("audit.json"))? => {}
         _ => return Err(invalid("inconsistent audit request")),
     }
     let blocked = case["audit"] == true && result["audit"]["outcome"] != "verified";
@@ -101,7 +99,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
         if trial.samples_sha256.as_ref() != Some(&digest(&dir.join("samples.json"))?) {
             return Err(invalid("missing or inconsistent resource samples"));
         }
-    } else if trial.samples_sha256.is_some() {
+    } else if trial.samples_sha256.is_some() || present(&dir.join("samples.json"))? {
         return Err(invalid("unexpected samples"));
     }
     let recorded = (!blocked && !case["record"].is_null()) || result.get("trace_sha256").is_some();

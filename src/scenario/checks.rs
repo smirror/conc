@@ -33,22 +33,53 @@ pub(super) fn parse<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 
+fn relative(path: &str) -> bool {
+    !path.contains('\0') && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
+}
+
+fn digest(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// Contents is a partial map: a changed directory has no file bytes. Every
+// entry that *is* present must describe a surviving path in the branch diff.
+pub(super) fn verify_diff(report: &Value) -> io::Result<()> {
+    let invalid_diff = || invalid("inconsistent branch diff");
+    let changes = report["changes"].as_object().ok_or_else(invalid_diff)?;
+    let contents = report["contents"].as_object().ok_or_else(invalid_diff)?;
+    for (path, kind) in changes {
+        if !relative(path) || !matches!(kind.as_str(), Some("added" | "modified" | "deleted")) {
+            return Err(invalid_diff());
+        }
+    }
+    for (path, entry) in contents {
+        let link = entry.as_object().is_some_and(|obj| {
+            obj.len() == 1
+                && entry["link"]
+                    .as_str()
+                    .is_some_and(|target| !target.is_empty() && !target.contains('\0'))
+        });
+        if !matches!(
+            changes.get(path).and_then(Value::as_str),
+            Some("added" | "modified")
+        ) || !(entry.as_str().is_some_and(digest) || link)
+        {
+            return Err(invalid_diff());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate(changes: &[Change]) -> io::Result<()> {
     let mut paths = BTreeSet::new();
     for change in changes {
-        if change.path.contains('\0')
-            || change.path.split('/').any(|s| matches!(s, "" | "." | ".."))
-            || !paths.insert(&change.path)
-        {
+        if !relative(&change.path) || !paths.insert(&change.path) {
             return Err(invalid(
                 "expect.changes requires unique relative paths without . or ..",
             ));
         }
         if let Some(hash) = &change.sha256 {
-            if change.kind == Kind::Deleted
-                || hash.len() != 64
-                || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            {
+            if change.kind == Kind::Deleted || !digest(hash) {
                 return Err(invalid(
                     "expect.changes.sha256: expected lowercase SHA-256 for an added or modified file",
                 ));

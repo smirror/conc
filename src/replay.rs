@@ -30,29 +30,6 @@ impl Target {
 }
 
 impl Scenario {
-    fn load(path: &OsStr) -> io::Result<Self> {
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected regular scenario file",
-            ));
-        }
-        let text = fs::read_to_string(path)?;
-        // Serde also accepts positional arrays for structs; a rule must name its fields.
-        if !text.trim_start().starts_with('{') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected scenario object",
-            ));
-        }
-        serde_json::from_str(&text).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid scenario: {e}"),
-            )
-        })
-    }
-
     fn enospc(n: u32) -> io::Result<Self> {
         Ok(Self {
             target: Target::Temp,
@@ -333,14 +310,6 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
         .iter()
         .filter(|e| matches!(e, Event::Write { injected: true, .. }))
         .count();
-    let injection = if fired_count > 0 {
-        "fired"
-    } else if scenario.is_some() {
-        "not-fired"
-    } else {
-        "disabled"
-    };
-    let preserved = initial["/data/value"] == output["/data/value"];
     let trace = Trace {
         format: FORMAT.into(),
         initial,
@@ -360,9 +329,9 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
     }
     let report = json!({
         "trace": trace,
-        "injection": injection,
+        "injection": trace.injection(fired_count as u64),
         "fired_count": fired_count,
-        "preserved": preserved,
+        "preserved": trace.preserved(),
         "replay_match": matches!(mode, Mode::Replay(_)).then_some(true),
     });
     println!("{report}");

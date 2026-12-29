@@ -47,6 +47,20 @@ impl Trace {
         self.format == FORMAT && self.target == self.scenario.map_or(Target::Temp, |s| s.target)
     }
 
+    pub fn injection(&self, fired: u64) -> &'static str {
+        if fired > 0 {
+            "fired"
+        } else if self.scenario.is_some() {
+            "not-fired"
+        } else {
+            "disabled"
+        }
+    }
+
+    pub fn preserved(&self) -> bool {
+        self.initial.get("/data/value") == self.output.get("/data/value")
+    }
+
     // Trace paths are absolute fixture names, branch paths are relative.
     // Never resolve a report path on the host. Equal bytes can still have a
     // metadata-only change; a changed regular file always has a content hash.

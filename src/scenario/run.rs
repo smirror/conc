@@ -143,10 +143,7 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     }
     if let Some(effect) = case.termination {
         let evidence: Value = serde_json::from_reader(File::open(dir.join("observation.json"))?)?;
-        if matches!(effect, super::Termination::Oom {}) && !evidence["oom_kill"].is_u64() {
-            return Err(io::Error::other("missing memory.events.local oom_kill"));
-        }
-        matched &= effect.fired(&evidence);
+        matched &= effect.fired(&evidence, code as u8)?;
         report["termination"] = evidence;
     }
     if let Some(n) = case.expect.fired_count {

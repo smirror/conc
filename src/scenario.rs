@@ -52,19 +52,37 @@ enum Termination {
     Kill { after_ms: u32 },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    // A null signal/counter is meaningful; a missing field is not.
+    #[serde(deserialize_with = "Option::deserialize")]
+    signal: Option<u8>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    oom_kill: Option<u64>,
+    injected: bool,
+    timed_out: bool,
+}
+
 impl Termination {
-    fn fired(self, evidence: &serde_json::Value) -> bool {
-        evidence["signal"] == 9
-            && evidence["timed_out"] == false
+    fn fired(self, evidence: &serde_json::Value, exit: u8) -> io::Result<bool> {
+        let observed = Observation::deserialize(evidence)?;
+        // Match linux::supervise: a deadline overrides the final wait status.
+        // Without a signal a process may voluntarily return any byte, even 137.
+        if !evidence.is_object()
+            || observed.signal.is_some_and(|sig| !(1..=64).contains(&sig))
+            || (observed.timed_out && exit != 124)
+            || (!observed.timed_out && observed.signal.is_some_and(|sig| exit != 128 + sig))
+            || (matches!(self, Self::Oom {}) && (observed.injected || observed.oom_kill.is_none()))
+        {
+            return Err(invalid("inconsistent termination evidence"));
+        }
+        Ok(observed.signal == Some(9)
+            && !observed.timed_out
             && match self {
-                Self::Oom {} => {
-                    evidence["oom_kill"].as_u64().is_some_and(|n| n > 0)
-                        && evidence["injected"] == false
-                }
-                Self::Kill { .. } => {
-                    evidence["injected"] == true && evidence["oom_kill"].as_u64().unwrap_or(0) == 0
-                }
-            }
+                Self::Oom {} => observed.oom_kill.is_some_and(|n| n > 0),
+                Self::Kill { .. } => observed.injected && observed.oom_kill.unwrap_or(0) == 0,
+            })
     }
 }
 
@@ -177,10 +195,16 @@ pub(crate) fn verify_result(
     result: &mut serde_json::Value,
     origin: Option<&crate::provenance::Origin>,
 ) -> io::Result<()> {
-    use crate::artifact::input;
+    use crate::artifact::{input, present};
     use serde_json::Value;
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
+    checks::verify_diff(result)?;
+    // The recorder writes its rule before the audit can block execution.
+    let rule = dir.join("rule.json");
+    if present(&rule)?.then(|| Scenario::load(&rule)).transpose()? != case.fault {
+        return Err(invalid("inconsistent recording rule"));
+    }
     let expect = &case.expect;
     // The case identity is independent of whether the application ran.
     if let Some(changes) = spec["expect"]
@@ -192,7 +216,12 @@ pub(crate) fn verify_result(
     if case.audit && result["audit"] != crate::audit::snapshot(dir, &case.config)? {
         return Err(invalid("inconsistent audit result"));
     }
-    if case.audit && result["audit"]["outcome"] != "verified" {
+    let blocked = case.audit && result["audit"]["outcome"] != "verified";
+    let observation = dir.join("observation.json");
+    if present(&observation)? != (!blocked && case.termination.is_some()) {
+        return Err(invalid("missing or unexpected termination evidence"));
+    }
+    if blocked {
         if result["matched"] != false
             || !matches!(result["exit"].as_u64(), Some(124 | 125))
             || [
@@ -208,7 +237,7 @@ pub(crate) fn verify_result(
             || result["changes"] != serde_json::json!({})
             || result["contents"] != serde_json::json!({})
             || input(&dir.join("stdout"))?.metadata()?.len() != 0
-            || dir.join("trace.json").try_exists()?
+            || present(&dir.join("trace.json"))?
         {
             return Err(invalid("inconsistent blocked execution"));
         }
@@ -216,11 +245,11 @@ pub(crate) fn verify_result(
     }
     let mut matched = true;
     if let Some(effect) = case.termination {
-        let evidence: Value = serde_json::from_reader(input(&dir.join("observation.json"))?)?;
-        if evidence != result["termination"] || !evidence.is_object() {
+        let evidence: Value = serde_json::from_reader(input(&observation)?)?;
+        if evidence != result["termination"] {
             return Err(invalid("inconsistent termination evidence"));
         }
-        matched &= effect.fired(&evidence);
+        matched &= effect.fired(&evidence, u8::deserialize(&result["exit"])?)?;
     } else if result.get("termination").is_some() {
         return Err(invalid("unexpected termination evidence"));
     }
@@ -241,6 +270,9 @@ pub(crate) fn verify_result(
             })
             || result["exit"] != status
             || trace != event["trace"]
+            || event["injection"] != recorded.injection(fired)
+            || event["preserved"] != recorded.preserved()
+            || !event["replay_match"].is_null()
             || result["application_exit"] != trace["code"]
             || result["files"] != trace["output"]
             || result["fired_count"] != event["fired_count"]
@@ -252,7 +284,7 @@ pub(crate) fn verify_result(
         if ["files", "application_exit", "fired_count", "trace_sha256"]
             .iter()
             .any(|key| result.get(key).is_some())
-            || dir.join("trace.json").try_exists()?
+            || present(&dir.join("trace.json"))?
         {
             return Err(invalid("unexpected recording"));
         }
