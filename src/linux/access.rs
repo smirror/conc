@@ -92,6 +92,7 @@ pub(super) struct Receipt {
     pub write: Vec<std::path::PathBuf>,
     pub execute: Vec<std::path::PathBuf>,
     pub tcp: Option<u16>,
+    pub dns_answer: Option<std::net::Ipv4Addr>,
     pub http_response: Option<bool>,
     pub http_delay: Option<crate::audit::HttpDelay>,
     pub probe_error: Option<String>,
@@ -179,6 +180,14 @@ impl Receipt {
         }
         if !matches!(fs::read_dir("/"),Err(e) if e.kind()==io::ErrorKind::PermissionDenied) {
             return Err(io::Error::other("ungranted root is readable"));
+        }
+        if self.dns_answer.is_some()
+            && !matches!(
+                std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)),
+                Err(e) if e.raw_os_error() == Some(libc::EPERM)
+            )
+        {
+            return Err(io::Error::other("restricted UDP socket was not denied"));
         }
         let denied = if let Some(port) = self.tcp {
             let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;

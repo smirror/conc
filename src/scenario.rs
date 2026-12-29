@@ -161,16 +161,9 @@ impl Case {
                 _ => (),
             }
         }
-        if self.audit
-            && self
-                .config
-                .service
-                .as_ref()
-                .is_some_and(|s| self.config.access.is_none() || s.dns)
-        {
-            return Err(invalid(
-                "audit with service requires access and cannot verify dns",
-            ));
+        self.config.validate_audit(self.audit)?;
+        if self.audit && self.config.service.is_some() && self.config.access.is_none() {
+            return Err(invalid("audit with service requires access"));
         }
         if self.record.is_some() {
             if self.command != ["/bin/save"]

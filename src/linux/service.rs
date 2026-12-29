@@ -98,3 +98,33 @@ fn dns(socket: UdpSocket) -> io::Result<()> {
         socket.send_to(&reply, peer)?;
     }
 }
+
+// The connected socket accepts only the fixture peer and is dropped before
+// restrict(). Neither the query nor its destination depends on the expectation.
+pub(super) fn probe_dns(deadline: Option<Instant>) -> io::Result<Ipv4Addr> {
+    const QUERY: &[u8] = b"\x54\x41\x01\0\0\x01\0\0\0\0\0\0\x04conc\x04test\0\0\x01\0\x01";
+    // Exact ID, flags, counts, echoed question, compressed owner, A/IN, TTL and length.
+    const PREFIX: &[u8] = b"\x54\x41\x81\x80\0\x01\0\x01\0\0\0\0\x04conc\x04test\0\0\x01\0\x01\xc0\x0c\0\x01\0\x01\0\0\0\0\0\x04";
+    let limit = Instant::now() + Duration::from_secs(1);
+    let end = deadline.map_or(limit, |d| d.min(limit));
+    let remaining = || {
+        end.checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(io::ErrorKind::TimedOut)
+    };
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    socket.connect((Ipv4Addr::LOCALHOST, 53))?;
+    socket.set_write_timeout(Some(remaining()?))?;
+    if socket.send(QUERY)? != QUERY.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    socket.set_read_timeout(Some(remaining()?))?;
+    // One extra byte distinguishes an oversized datagram from an exact reply.
+    let mut buf = [0; PREFIX.len() + 5];
+    let n = socket.recv(&mut buf)?;
+    remaining()?;
+    let Some(&[a, b, c, d]) = buf[..n].strip_prefix(PREFIX) else {
+        return Err(io::ErrorKind::InvalidData.into());
+    };
+    Ok(Ipv4Addr::new(a, b, c, d))
+}

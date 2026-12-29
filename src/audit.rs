@@ -98,6 +98,9 @@ fn verify_requests(config: &Config, audit: &Report) -> io::Result<()> {
         return Err(invalid());
     }
     if let Some(service) = &config.service {
+        if let Some(ip) = service.dns_expect {
+            expected.insert("service.dns", ip.to_string());
+        }
         expected.insert("tcp.listener", format!("127.0.0.1:{}", service.port));
         expected.insert(
             "service.behavior",
@@ -132,6 +135,14 @@ fn verify_requests(config: &Config, audit: &Report) -> io::Result<()> {
     for check in &audit.checks {
         if expected.remove(check.property.as_str()).as_ref() != Some(&check.requested) {
             return Err(invalid());
+        }
+        if check.property == "service.dns"
+            && check
+                .observed
+                .as_ref()
+                .is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_err())
+        {
+            return Err(io::Error::other("invalid DNS fixture observation"));
         }
         if check.property == "service.delay_ms"
             && check.observed != audit.http_delay.as_ref().map(|d| d.observed(delay))

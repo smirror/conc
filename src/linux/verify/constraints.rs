@@ -92,20 +92,39 @@ pub(super) fn append(
         // Default response is a claim too. LISTEN is not evidence of HTTP
         // behavior; an external verifier never connects to caller-supplied PIDs.
         let response = (|| {
-            let ok = receipt
-                .and_then(|r| r.http_response)
-                .filter(|_| !service.dns)
-                .ok_or_else(|| {
-                    io::Error::other(
-                        failure
-                            .unwrap_or("response behavior requires a separate client test")
-                            .to_owned(),
-                    )
-                })?;
+            let ok = receipt.and_then(|r| r.http_response).ok_or_else(|| {
+                io::Error::other(
+                    failure
+                        .unwrap_or("response behavior requires a separate client test")
+                        .to_owned(),
+                )
+            })?;
             let behavior = if ok { "HTTP 200" } else { "disconnect" };
             Ok((behavior.into(), PathBuf::from("restricted HTTP client")))
         })();
-        let expected = if service.dns {
+        if let Some(expected) = service.dns_expect {
+            let answer = receipt
+                .and_then(|r| r.dns_answer)
+                .map(|ip| {
+                    (
+                        ip.to_string(),
+                        PathBuf::from("pre-restriction conc.test A fixture probe"),
+                    )
+                })
+                .ok_or_else(|| {
+                    io::Error::other(
+                        failure
+                            .unwrap_or("missing valid DNS fixture receipt")
+                            .to_owned(),
+                    )
+                });
+            rows.push(Observation::new(
+                "service.dns",
+                &expected.to_string(),
+                answer,
+            ));
+        }
+        let expected = if service.dns && service.dns_expect.is_none() {
             serde_json::json!(service).to_string()
         } else if service.disconnect {
             "disconnect".into()

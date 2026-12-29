@@ -40,6 +40,7 @@ pub(crate) fn run_oci(request: Run, init: &crate::oci::Init<'_>) -> io::Result<u
 }
 
 fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
+    request.config.validate_audit(request.audit.is_some())?;
     // Validate the directory we entered, not a second lookup of the CLI path.
     env::set_current_dir(&request.rootfs).map_err(|err| {
         io::Error::new(
@@ -335,8 +336,14 @@ fn start(
     if let Some(size) = request.config.scratch_bytes {
         mounts::scratch(size)?;
     }
+    let mut dns_answer = None;
     if let Some(service) = &request.config.service {
         service::start(service)?;
+        // Only the trusted launch child may use UDP, before the socket filter.
+        // A missing or malformed reply leaves this check unknown, not HTTP.
+        if service.dns_expect.is_some() {
+            dns_answer = service::probe_dns(deadline).ok();
+        }
     }
     let mut receipt = request
         .config
@@ -377,6 +384,7 @@ fn start(
     }
     if let Some(mut child) = audit {
         if let Some(receipt) = &mut receipt {
+            receipt.dns_answer = dns_answer;
             if let Err(err) = receipt.probe(&request.command) {
                 receipt.probe_error = Some(err.to_string());
             }
