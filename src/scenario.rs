@@ -138,20 +138,16 @@ impl Case {
                 _ => (),
             }
         }
-        if self.audit {
-            if self.record.is_some() {
-                return Err(invalid("audit is not supported with record or replay"));
-            }
-            if self
+        if self.audit
+            && self
                 .config
                 .service
                 .as_ref()
                 .is_some_and(|s| self.config.access.is_none() || s.delay_ms != 0 || s.dns)
-            {
-                return Err(invalid(
-                    "audit with service requires access and cannot verify delay_ms or dns",
-                ));
-            }
+        {
+            return Err(invalid(
+                "audit with service requires access and cannot verify delay_ms or dns",
+            ));
         }
         if self.record.is_some() {
             if self.command != ["/bin/save"]
@@ -180,7 +176,17 @@ pub(crate) fn verify_result(
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
     let expect = &case.expect;
-    let mut matched = !case.audit || result["audit"]["outcome"] == "verified";
+    if case.audit && result["audit"]["outcome"] != "verified" {
+        if result["matched"] != false
+            || !matches!(result["exit"].as_u64(), Some(124 | 125))
+            || result.get("trace_sha256").is_some()
+            || result.get("application_exit").is_some()
+        {
+            return Err(invalid("inconsistent blocked execution"));
+        }
+        return Ok(());
+    }
+    let mut matched = true;
     if let Some(effect) = case.termination {
         let evidence: Value = serde_json::from_reader(input(&dir.join("observation.json"))?)?;
         if evidence != result["termination"] || !evidence.is_object() {

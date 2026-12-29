@@ -85,8 +85,20 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
         }
         _ => (Default::default(), rest),
     };
+    let (audit, rest) = match rest {
+        [flag, file, rest @ ..] if flag == "--audit" && (verb == "record" || verb == "replay") => {
+            let path = std::path::absolute(file)?;
+            let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
+            if parent.starts_with(Path::new(root).canonicalize()?) || path.try_exists()? {
+                return Err(io::Error::other("use a new audit outside rootfs"));
+            }
+            (Some(parent.join(path.file_name().ok_or_else(usage)?)), rest)
+        }
+        _ => (None, rest),
+    };
     let request = Run {
         config,
+        audit,
         rootfs: root.into(),
         command: PROGRAM.into(),
         ..Run::default()

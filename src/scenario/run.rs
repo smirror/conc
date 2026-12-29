@@ -130,8 +130,13 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     if case.audit {
         // A missing receipt is an incomplete run, never a passing timeout.
         let snapshot = crate::audit::snapshot(dir)?;
-        matched &= snapshot["outcome"] == "verified";
+        let denied = snapshot["outcome"] != "verified";
         report["audit"] = snapshot;
+        if denied {
+            // No application ran; there can be no recording or injected exit.
+            report["matched"] = false.into();
+            return Ok(report);
+        }
     }
     if let Some(effect) = case.termination {
         let evidence: Value = serde_json::from_reader(File::open(dir.join("observation.json"))?)?;
@@ -237,6 +242,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         }
         [op, base, report, id, out] if op == "replay" => {
             let from = report_dir(report, id)?;
+            crate::compare::validate_recording(Path::new(report), id)?;
             let case: Case = serde_json::from_reader(File::open(from.join("case.json"))?)?;
             case.validate()?;
             if case.record.is_none()

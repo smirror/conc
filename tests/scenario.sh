@@ -37,6 +37,50 @@ run replay "$base" "$out" 0002 "$work/replayed" > "$work/result"
 grep -q '"exit":28' "$work/result"
 grep -q '"replay_match":true' "$work/replayed/stdout"
 grep -Fq '"change_mismatches":[]' "$work/replayed/result.json"
+# Require the same pre-exec checks at capture and at replay.
+parent=/sys/fs/cgroup/record-audit
+mkdir "$parent"
+echo +memory > "$parent/cgroup.subtree_control"
+cp -a "$base" "$work/restricted-base"
+fixture=$work/restricted-base
+mkdir "$fixture/input"
+echo readable > "$fixture/input/file"
+chown -R 0:0 "$fixture/data" "$fixture/input"
+chmod 700 "$fixture/data"
+policy='"audit":true,"config":{"timeout_ms":3000,"access":{"read":["/input"],"write":["/data"],"execute":["/bin","/lib"]},"limits":{"parent":"/sys/fs/cgroup/record-audit","memory_bytes":67108864}}'
+cat > "$work/audited" <<JSON
+{"count":1,"parallel":2,"cases":[
+ {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"expect":{"exit":0,"fired_count":0}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"ENOSPC","count":1},"expect":{"exit":28,"fired_count":1}}
+]}
+JSON
+run test "$fixture" "$work/audited" "$work/capture" > /dev/null || { find "$work/capture" -name stderr -exec cat {} \;; exit 1; }
+for id in 0001 0002; do
+    run replay "$fixture" "$work/capture" "$id" "$work/verified-$id" > /dev/null
+    grep -q '"verified":true' "$work/verified-$id/audit.json"
+    grep -q '"matched":true' "$work/verified-$id/result.json"
+    grep -q '"replay_match":true' "$work/verified-$id/stdout"
+done
+for denial in different unknown; do
+    if [ "$denial" = different ]; then echo 33554432 > "$parent/memory.max"; else echo max > "$parent/memory.max"; chmod 000 "$fixture/input/file"; fi
+    expect test "$fixture" "$work/audited" "$work/blocked-$denial"
+    [ "$code" = 1 ]
+    expect replay "$fixture" "$work/capture" 0002 "$work/refused-$denial"
+    [ "$code" = 1 ]
+    for trial in "$work/blocked-$denial/0001" "$work/blocked-$denial/0002" "$work/refused-$denial"; do
+        grep -Fq "\"outcome\":\"$denial\"" "$trial/result.json"
+        grep -Fq '"changes":{}' "$trial/result.json"
+        [ ! -s "$trial/stdout" ] && [ ! -e "$trial/trace.json" ] || exit 1
+    done
+    expect compare "$work/capture" "$work/blocked-$denial"
+    [ "$code" = 1 ]
+done
+chmod 644 "$fixture/input/file"
+printf x >> "$work/capture/0002/audit.json"
+expect replay "$fixture" "$work/capture" 0002 "$work/corrupt-audit"
+[ "$code" = 2 ] && [ ! -e "$work/corrupt-audit" ] || exit 1
+rmdir "$parent"
+echo 'audited capture/replay: success and ENOSPC, blocked parent and unreadable input, changed audit refused: OK'
 # The same exit and stdout must not mask a corrupted or unexpected file.
 sha=$(printf 'paid\n' | sha256sum | cut -d' ' -f1)
 change_case() {

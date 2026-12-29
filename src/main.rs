@@ -26,9 +26,9 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
        tera plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        tera verify ROOTFS --pid HOST_PID [--config FILE] [--json]
-       tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       tera record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
-       tera replay ROOTFS TRACE [--scenario FILE]
+       tera replay ROOTFS [--config FILE] [--audit NEW_FILE] TRACE [--scenario FILE]
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR

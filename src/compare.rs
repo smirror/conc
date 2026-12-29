@@ -80,7 +80,6 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
         Some(Value::Bool(true)) => {
             if trial.audit_sha256.as_ref() != Some(&digest(&dir.join("audit.json"))?)
                 || result["audit"] != crate::audit::snapshot(dir)?
-                || !case["record"].is_null()
             {
                 return Err(invalid("missing or inconsistent audit"));
             }
@@ -96,7 +95,8 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
         None if trial.audit_sha256.is_none() && result.get("audit").is_none() => (),
         _ => return Err(invalid("inconsistent audit request")),
     }
-    let recorded = !case["record"].is_null() || result.get("trace_sha256").is_some();
+    let blocked = case["audit"] == true && result["audit"]["outcome"] != "verified";
+    let recorded = (!blocked && !case["record"].is_null()) || result.get("trace_sha256").is_some();
     if recorded
         && (!case["record"].is_object()
             || result["trace_sha256"] != digest(&dir.join("trace.json"))?
@@ -168,6 +168,18 @@ fn read_report(root: &Path) -> io::Result<Report> {
         }
     }
     Ok(entries)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_recording(root: &Path, id: &str) -> io::Result<()> {
+    let entries = read_report(root).map_err(|e| invalid(&format!("invalid replay source: {e}")))?;
+    if !entries
+        .values()
+        .any(|entry| entry.id == id && entry.result["trace_sha256"].is_string())
+    {
+        return Err(invalid("not a completed recording"));
+    }
+    Ok(())
 }
 
 fn changed_keys<'a>(before: &'a Value, after: &'a Value) -> BTreeSet<&'a str> {
