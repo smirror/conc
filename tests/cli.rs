@@ -1,5 +1,8 @@
 use std::process::{Command, Output};
 
+#[path = "cli/compare.rs"]
+mod compare;
+
 fn tera(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tera"))
         .args(args)
