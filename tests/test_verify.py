@@ -12,7 +12,8 @@ class Summary(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        # The probe reports its physical cwd even when TMPDIR is a symlink.
+        self.root = Path(tmp.name).resolve()
         (self.root / 'tools').mkdir()
         self.runner = self.root / 'tools/verify.py'
         self.runner.write_bytes(Path(verify.__file__).read_bytes())
