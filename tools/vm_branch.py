@@ -104,14 +104,15 @@ def _machine(base, directory, deadline, restore):
                     qmp.command('migrate-incoming', uri='file:state')
                     qmp.command('cont')
                 yield qmp, Channel(serial, deadline)
-                # Only after the final marker (or completed migration) may the
-                # guest power off before QMP acknowledges the quit command.
+                quit_error = None
                 try:
                     qmp.command('quit')
-                except (BrokenPipeError, ConnectionResetError, ChannelClosed):
-                    pass
+                except (BrokenPipeError, ConnectionResetError, ChannelClosed) as error:
+                    # Poweroff after DONE can beat the reply. Keep the transport
+                    # error for diagnosis if the exit status also indicates failure.
+                    quit_error = error
                 if process.wait(timeout=5):
-                    raise RuntimeError('VM did not exit cleanly')
+                    raise RuntimeError('VM did not exit cleanly') from quit_error
             finally:
                 if process.poll() is None:
                     process.kill()

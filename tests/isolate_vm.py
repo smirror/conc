@@ -93,6 +93,7 @@ def check_teardown(options, reason):
                 vm.kill()
         return collect(vm, timeout)
 
+    console = None
     with patch.object(isolate, 'collect', watch):
         try:
             isolate.isolate(options)
@@ -108,7 +109,10 @@ def check_teardown(options, reason):
             raise AssertionError('unexpected VM completion')
     vm, = children
     assert vm.returncode == -signal.SIGKILL
-    if reason != 'console limit':
+    if reason == 'console limit':
+        assert console is None  # Never return a partial result on overflow.
+    else:
+        assert console is not None
         assert b'TERA-SUPERVISOR-STARTED' in console and b'TERA-RESULT ' not in console
     try:
         os.kill(vm.pid, 0)
