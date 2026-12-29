@@ -38,6 +38,8 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER
        tera scenario replay BASE REPORT ID NEW_REPORT
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
+       tera checkpoint save BASE CHECKPOINT -- /absolute/program [ARG ...]
+       tera checkpoint restore CHECKPOINT OUT -- /absolute/program [ARG ...]
        tera stream record ROOTFS TRACE -- /bin/count INPUT ...
        tera stream replay ROOTFS TRACE
        tera [--root STATE_DIR] create|start|state|kill|delete ...";

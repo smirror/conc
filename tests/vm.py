@@ -64,6 +64,17 @@ def stage(root, suites, upstream):
     (root / 'stage').write_text('SUITES="' + ' '.join(suites) + '"\n' + (TESTS / 'guest.sh').read_text())
 
 
+def boot(d, kernel):
+    """Boot one read-only ISO. Return only once the VM process has exited."""
+    run('tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.',
+        cwd=d, env=dict(os.environ, COPYFILE_DISABLE='1'))
+    (d / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
+    run('swiftc', TESTS / 'vm.swift', '-o', 'vm', cwd=d)
+    run('codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm', cwd=d)
+    result = run('./vm', str(Path(kernel).resolve()), cwd=d, stdout=subprocess.PIPE, timeout=180)
+    return result.stdout.decode(errors='replace')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
@@ -73,17 +84,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
         stage(d / 'iso', args.suites, args.upstream_defaults)
-        run('tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.',
-            cwd=d, env=dict(os.environ, COPYFILE_DISABLE='1'))
-        (d / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
-        run('swiftc', TESTS / 'vm.swift', '-o', 'vm', cwd=d)
-        run('codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm', cwd=d)
         try:
-            result = run('./vm', str(Path(args.kernel).resolve()), cwd=d, stdout=subprocess.PIPE, timeout=180)
+            output = boot(d, args.kernel)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
             print((error.stdout or b'')[-3000:].decode(errors='replace'))
             raise
-        output = result.stdout.decode(errors='replace')
         print(output)
         if 'VM-TEST-PASS' not in output.splitlines():
             raise SystemExit('guest verification failed')
