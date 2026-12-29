@@ -61,15 +61,61 @@ for id in 0001 0002; do
     grep -q '"matched":true' "$work/verified-$id/result.json"
     grep -q '"replay_match":true' "$work/verified-$id/stdout"
 done
-# Both consumers accept the original. Each copy below changes one invariant
-# while retaining the original audit observations and trace.
+# Real adapter controls: a retry counts as an attempt, errors can stop
+# before count, and a one-byte tail cannot consume a short-write injection.
+cat > "$work/rules" <<JSON
+{"count":1,"parallel":2,"cases":[
+ {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"short_write","count":2},"expect":{"exit":0,"fired_count":2}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":0,"byte":0},"fault":{"target":"/data/attempt","nth_write":1,"fault":"EIO","count":2},"expect":{"exit":1,"fired_count":1}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":7,"byte":255},"fault":{"target":"/data/value","nth_write":1,"fault":"EIO","count":1},"expect":{"exit":0,"fired_count":0}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":7,"byte":0},"fault":{"target":"/data/value.tmp","nth_write":1,"fault":"short_write","count":6},"expect":{"exit":0,"fired_count":6}}
+]}
+JSON
+run test "$fixture" "$work/rules" "$work/events" >/dev/null
+run compare "$work/events" "$work/events" | grep -q '"equal":true'
+for id in 0001 0002 0003 0004; do
+    run replay "$fixture" "$work/events" "$id" "$work/event-$id" >/dev/null
+    grep -q '"replay_match":true' "$work/event-$id/stdout"
+done
+echo 'write controls: retries, early EIO, unselected value, one-byte tail: compare and replay OK'
 run compare "$work/capture" "$work/capture" | grep -q '"equal":true'
 invalid=0
-for field in seconds byte fault rule missing_rule extra_rule both_rules injection preserved contents missing_hash change_kind origin timeout memory no_limit access; do
+for field in seconds byte fault rule missing_rule extra_rule both_rules injection preserved contents missing_hash change_kind origin timeout memory no_limit access \
+             errno unknown_errno wrong_eio early late over_budget skipped short_result retry_size no_retry too_large wrong_size order dirty missing_loader changed_sample no_match attempt_bytes; do
+    source=$work/capture
     id=0001
     files=case.json
     error='inconsistent recording'
     case "$field" in
+        # Keep the trace in stdout and both digests consistent. For rule
+        # changes, also update the case and the rule passed to the recorder.
+        no_match) files=stdout; edit='s/"replay_match":null,//' ;;
+        attempt_bytes)
+            # EIO on the first attempt cannot leave a nonempty file.
+            source=$work/events; id=0002; files='result.json trace.json stdout'
+            empty=$(printf '' | sha256sum | cut -d' ' -f1)
+            other=$(printf x | sha256sum | cut -d' ' -f1)
+            edit="s/\(data\/attempt\":\"\)$empty/\1$other/g" ;;
+        errno|unknown_errno|wrong_eio|early|late|over_budget|skipped|short_result|retry_size|no_retry|too_large|wrong_size|order|dirty|missing_loader|changed_sample)
+            files='trace.json stdout'
+            case "$field" in
+                errno) id=0002; edit='s/"result":-28/"result":-5/' ;;
+                unknown_errno) id=0002; edit='s/"result":-28/"result":-9999/' ;;
+                wrong_eio) source=$work/events; id=0002; edit='s/"result":-5/"result":-28/' ;;
+                early) id=0002; files="$files rule.json case.json"; edit='s/"nth_write":2/"nth_write":3/' ;;
+                late) id=0002; files="$files rule.json case.json"; edit='s/"nth_write":2/"nth_write":1/' ;;
+                over_budget) source=$work/events; files="$files rule.json case.json"; edit='s/"count":2/"count":1/' ;;
+                skipped) source=$work/events; files="$files rule.json case.json"; edit='s/"count":2/"count":3/' ;;
+                short_result) source=$work/events; edit='s/"result":1,/"result":2,/' ;;
+                retry_size) source=$work/events; edit='s/"size":20/"size":18/' ;;
+                no_retry) source=$work/events; edit='s/,{[^}]*"size":19[^}]*}//' ;;
+                dirty) edit='s|"/data/attempt":null|"/data/attempt":"bad"|' ;;
+                missing_loader) edit='s|,"/lib/ld-musl-aarch64.so.1":"[a-f0-9]*"||' ;;
+                changed_sample) files="$files case.json"; edit='s/"byte":42/"byte":43/' ;;
+                too_large) edit='s/"result":6/"result":7/' ;;
+                wrong_size) edit='s/"size":6/"size":7/' ;;
+                order) edit='s/\("events":\[\)\({[^}]*}\),\({[^}]*}\)/\1\3,\2/' ;;
+            esac ;;
         seconds) edit='s/1700000000/1700000001/' ;;
         byte) edit='s/"byte":42/"byte":43/' ;;
         fault) id=0002; edit='s/ENOSPC/EIO/' ;;
@@ -95,23 +141,26 @@ for field in seconds byte fault rule missing_rule extra_rule both_rules injectio
             esac ;;
     esac
     altered="$work/altered-$field"
-    cp -a "$work/capture" "$altered"
+    cp -a "$source" "$altered"
     case "$field" in
         missing_rule) mv "$altered/$id/rule.json" "$work/removed-rule" ;;
         extra_rule) cp "$altered/0002/rule.json" "$altered/$id/rule.json" ;;
     esac
     for file in $files; do
         sed -i "$edit" "$altered/$id/$file"
-        if cmp -s "$altered/$id/$file" "$work/capture/$id/$file"; then exit 1; fi
+        if cmp -s "$altered/$id/$file" "$source/$id/$file"; then exit 1; fi
+        case "$file" in
+            stdout|trace.json)
+                hash=$(sha256sum "$altered/$id/$file" | cut -d' ' -f1)
+                sed -i "s/\"${file%.json}_sha256\":\"[a-f0-9]*\"/\"${file%.json}_sha256\":\"$hash\"/" "$altered/$id/result.json" ;;
+        esac
     done
-    if [ "$files" = stdout ]; then
-        hash=$(sha256sum "$altered/$id/stdout" | cut -d' ' -f1)
-        sed -i "s/\"stdout_sha256\":\"[a-f0-9]*\"/\"stdout_sha256\":\"$hash\"/" "$altered/$id/result.json"
-    fi
     comparison=0; replay=0
     run compare "$altered" "$altered" > /dev/null 2> "$work/cmp-err" || comparison=$?
     run replay "$fixture" "$altered" "$id" "$work/replay-$field" > /dev/null 2> "$work/replay-err" || replay=$?
-    echo "record mismatch $field: compare=$comparison replay=$replay"
+    created=no
+    if [ -e "$work/replay-$field" ]; then created=yes; fi
+    echo "record mismatch $field: compare=$comparison replay=$replay output=$created"
     if [ "$comparison" != 2 ] || [ "$replay" != 2 ] || [ -e "$work/replay-$field" ] ||
        ! grep -q "$error" "$work/cmp-err" || ! grep -q "$error" "$work/replay-err"; then
         cat "$work/cmp-err" "$work/replay-err"

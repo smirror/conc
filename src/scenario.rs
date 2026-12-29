@@ -270,9 +270,10 @@ pub(crate) fn verify_result(
             })
             || result["exit"] != status
             || trace != event["trace"]
+            || trace != serde_json::to_value(&recorded)?
             || event["injection"] != recorded.injection(fired)
             || event["preserved"] != recorded.preserved()
-            || !event["replay_match"].is_null()
+            || event.get("replay_match") != Some(&Value::Null)
             || result["application_exit"] != trace["code"]
             || result["files"] != trace["output"]
             || result["fired_count"] != event["fired_count"]

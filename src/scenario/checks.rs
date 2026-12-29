@@ -37,10 +37,6 @@ fn relative(path: &str) -> bool {
     !path.contains('\0') && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
 }
 
-fn digest(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 // Contents is a partial map: a changed directory has no file bytes. Every
 // entry that *is* present must describe a surviving path in the branch diff.
 pub(super) fn verify_diff(report: &Value) -> io::Result<()> {
@@ -62,7 +58,7 @@ pub(super) fn verify_diff(report: &Value) -> io::Result<()> {
         if !matches!(
             changes.get(path).and_then(Value::as_str),
             Some("added" | "modified")
-        ) || !(entry.as_str().is_some_and(digest) || link)
+        ) || !(entry.as_str().is_some_and(crate::artifact::valid_digest) || link)
         {
             return Err(invalid_diff());
         }
@@ -79,7 +75,7 @@ pub(super) fn validate(changes: &[Change]) -> io::Result<()> {
             ));
         }
         if let Some(hash) = &change.sha256 {
-            if change.kind == Kind::Deleted || !digest(hash) {
+            if change.kind == Kind::Deleted || !crate::artifact::valid_digest(hash) {
                 return Err(invalid(
                     "expect.changes.sha256: expected lowercase SHA-256 for an added or modified file",
                 ));

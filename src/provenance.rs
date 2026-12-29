@@ -14,14 +14,13 @@ pub(crate) struct Origin {
 
 impl Origin {
     pub fn validate(&self) -> bool {
-        let hash =
-            |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'));
+        use crate::artifact::valid_digest;
         ![&self.os, &self.kernel, &self.architecture, &self.runtime]
             .iter()
             .any(|s| s.is_empty())
-            && hash(&self.runtime_sha256)
-            && hash(&self.inputs_sha256)
-            && self.application_sha256.as_deref().is_none_or(hash)
+            && valid_digest(&self.runtime_sha256)
+            && valid_digest(&self.inputs_sha256)
+            && self.application_sha256.as_deref().is_none_or(valid_digest)
     }
 
     pub fn changes(&self, next: &Self) -> Vec<&'static str> {

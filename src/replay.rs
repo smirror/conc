@@ -1,7 +1,7 @@
 //! Opt-in, single-process musl save fixture. No general process tracing.
 use crate::artifact::digest;
 use crate::fault::{Fault, Scenario, Target};
-use crate::save_trace::{Event, Hashes, Trace, FILES, FORMAT, TEMP};
+use crate::save_trace::{Event, Hashes, Trace, BINARIES, FILES, FORMAT, PROGRAM, TEMP};
 use crate::Run;
 use serde_json::json;
 use std::{
@@ -17,7 +17,6 @@ const USAGE: &str =
     "Usage: tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
        tera replay ROOTFS TRACE [--scenario FILE]";
-const PROGRAM: &str = "/bin/save";
 
 impl Target {
     fn path(self) -> &'static str {
@@ -245,10 +244,7 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
         }
     }
     let mut initial = hashes(&root, &FILES)?;
-    initial.extend(hashes(
-        &root,
-        &[PROGRAM, "/lib/conc-test.so", "/lib/ld-musl-aarch64.so.1"],
-    )?);
+    initial.extend(hashes(&root, &BINARIES)?);
     let target = scenario.map_or(Target::Temp, |s| s.target);
     let errno = match scenario.map(|s| s.fault) {
         Some(Fault::Enospc) => libc::ENOSPC,
@@ -274,10 +270,8 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
             request.env.push(trace.tape()?);
         }
     }
-    for (file, hash) in &initial {
-        if hash.is_none() != (file == "/data/attempt" || file == TEMP) {
-            return Err(io::Error::other(format!("need clean save fixture: {file}")));
-        }
+    if !Trace::clean_start(&initial) {
+        return Err(io::Error::other("need clean save fixture"));
     }
     let (code, events, complete) = execute(request)?;
     if let Mode::Replay(trace) = &mode {

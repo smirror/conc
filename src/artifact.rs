@@ -26,6 +26,10 @@ pub(super) fn input(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
+pub(crate) fn valid_digest(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub(super) fn digest(path: &Path) -> io::Result<String> {
     let mut reader = BufReader::new(input(path)?);
     let mut hash = Sha256::new();
