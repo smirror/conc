@@ -1,10 +1,13 @@
 // Count newlines, whitespace-delimited words and bytes in each named file.
 #include <ctype.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
-static int count(const char *path) {
+static int count(const char *path, off_t offset) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         perror(path);
@@ -14,7 +17,10 @@ static int count(const char *path) {
     int in_word = 0;
     unsigned char buf[256];
     ssize_t n;
-    while ((n = read(fd, buf, sizeof buf)) > 0) {
+    for (;;) {
+        n = offset < 0 ? read(fd, buf, sizeof buf) : pread(fd, buf, sizeof buf, offset);
+        if (n <= 0) break;
+        if (offset >= 0) offset += n;
         bytes += n;
         for (ssize_t i = 0; i < n; ++i) {
             lines += buf[i] == '\n';
@@ -35,11 +41,22 @@ static int count(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        fprintf(stderr, "usage: count FILE ...\n");
+    int first = 1;
+    off_t offset = -1;
+    if (argc >= 2 && !strcmp(argv[1], "--offset")) {
+        if (argc < 4) return 1;
+        size_t len = strlen(argv[2]);
+        if (!len || len > 10 || strspn(argv[2], "0123456789") != len) return 1;
+        unsigned long start = strtoul(argv[2], NULL, 10);
+        if (start > UINT32_MAX) return 1;
+        offset = start;
+        first = 3;
+    }
+    if (argc <= first) {
+        fprintf(stderr, "usage: count [--offset N] FILE ...\n");
         return 1;
     }
     int failed = 0;
-    for (int i = 1; i < argc; ++i) failed |= count(argv[i]);
+    for (int i = first; i < argc; ++i) failed |= count(argv[i], offset);
     return failed || fflush(stdout) != 0;
 }

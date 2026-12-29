@@ -83,13 +83,20 @@ int open(const char *path, int flags, ...) {
     return deliver(result, saved);
 }
 
-ssize_t read(int fd, void *buf, size_t size) {
+static ssize_t read_chunk(int fd, void *buf, size_t size, int positioned, off_t offset) {
     int saved = errno;
     begin();
     if (current < 0 || fd != current || exhausted || size != CHUNK) stop("unsupported\n");
-    char request[96];
-    snprintf(request, sizeof request, "{\"op\":\"read\",\"fd\":%d,\"size\":%zu,\"result\":", fd, size);
-    int result = tape ? replay(request) : actual(syscall(SYS_read, fd, buf, size));
+    char request[128];
+    if (positioned)
+        snprintf(request, sizeof request, "{\"op\":\"pread\",\"fd\":%d,\"size\":%zu,\"offset\":%lld,\"result\":",
+                 fd, size, (long long)offset);
+    else
+        snprintf(request, sizeof request, "{\"op\":\"read\",\"fd\":%d,\"size\":%zu,\"result\":", fd, size);
+    int result;
+    if (tape) result = replay(request);
+    else if (positioned) result = actual(syscall(SYS_pread64, fd, buf, size, offset));
+    else result = actual(syscall(SYS_read, fd, buf, size));
     if (result > (int)size) stop("unsupported\n");
     unsigned char *bytes = buf;
     if (tape) {
@@ -108,6 +115,14 @@ ssize_t read(int fd, void *buf, size_t size) {
     fputs("]}\n", log_file);
     exhausted = result <= 0;
     return deliver(result, saved);
+}
+
+ssize_t read(int fd, void *buf, size_t size) {
+    return read_chunk(fd, buf, size, 0, 0);
+}
+
+ssize_t pread(int fd, void *buf, size_t size, off_t offset) {
+    return read_chunk(fd, buf, size, 1, offset);
 }
 
 int close(int fd) {

@@ -100,12 +100,16 @@ python3 -B tests/agent_trials.py NEW_AGENT_REPORT
 
 `comparison.json` で各試行の成否と候補選択を確認する。推論結果にはばらつきがあり、`selected.go` は合格した候補がある場合だけ生成される。
 
+## 5. QEMU での VM 分岐試験
+
+[VM 全体の一時分岐](checkpoint.md#vm-全体の一時分岐)は `python3 -B tests/vm_branch.py` で実行する。前提は Apple Silicon Mac、Docker Desktop の Linux カーネル、`bsdtar`（`tar`）、QEMU 11 の `qemu-system-aarch64`。ホストから検査用 BusyBox を取得してハッシュを照合する。ゲストはオフラインで、元 VM 終了後の3分岐と異常終了時の回収を検査する。QEMU がない環境では実 VM の分岐は未検証。制御プロトコルの単体試験だけは 1 のホスト検査に含まれる。
+
 ## 結果を記録するとき
 
 [検証の集約](../tools/verify.py)は **コミット済みの HEAD** を一時領域に展開して実行する。未コミットの差分は含まない。検査項目や判定がすり替わらないように、実行中の `tools/verify.py` が展開した版と異なる場合は検査を開始せず終了する。信頼できる版で、既存ファイルを上書きしない出力先を使う。
 
 ```sh
-# Apple Silicon Mac。上記 1〜3 と設定例2件を実行（4 の隔離・実モデル試験は対象外）
+# Apple Silicon Mac。上記 1〜3 と設定例2件を実行（4 と 5 は別途実行）
 python3 -B tools/verify.py --full --logs target/private-full
 # ホストのみ。Linux ターゲットと VM は未実施として記録する（正常に検査できても終了2）
 python3 -B tools/verify.py --host-only --logs target/private-host

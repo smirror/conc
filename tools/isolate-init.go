@@ -140,7 +140,8 @@ func main() {
 	}
 	r := report{Status: 125}
 	if err := run(&r); err != nil {
-		r.Output += "\n" + err.Error()
+		// Include supervisor diagnostics in the same output budget.
+		fmt.Fprint(&r, "\n", err)
 	}
 	body, err := json.Marshal(r)
 	if err != nil {

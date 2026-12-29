@@ -3,6 +3,7 @@ mod capabilities;
 mod config;
 mod devices;
 mod mounts;
+mod rlimits;
 mod seccomp;
 mod state;
 mod syscalls;
@@ -120,19 +121,7 @@ impl Init<'_> {
             }
         }
         std::env::set_current_dir(&self.config.process.cwd)?;
-        if let Some(limit) = self.config.process.rlimits.first() {
-            let value = libc::rlimit {
-                rlim_cur: limit.soft,
-                rlim_max: limit.hard,
-            };
-            // SAFETY: a valid limit for this child only.
-            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &value) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // Fail create before publishing a PID if accept() would have no
-            // descriptor available for start under the new soft limit.
-            drop(self.listener.try_clone()?);
-        }
+        rlimits::apply(&self.config.process.rlimits, &self.listener)?;
         if let Some(policy) = &self.config.linux.seccomp {
             policy.install()?;
         }

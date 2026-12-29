@@ -7,17 +7,21 @@ from pathlib import Path
 import platform
 import plistlib
 import secrets
+import selectors
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO = Path(__file__).resolve().parents[1]
 KERNEL = Path('/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', REPO / 'target')).resolve()
 TERA = TARGET / 'aarch64-unknown-linux-musl/debug/tera'
+# Includes boot messages and the signed JSON (up to six bytes per escaped byte).
+MAX_CONSOLE_BYTES = 64 * 1024
 PROFILE = {
     'access': {'execute': ['/bin'], 'write': ['/out']},
     'limits': {'cpu_quota_us': 100000, 'memory_bytes': 268435456, 'pids': 64},
@@ -82,6 +86,29 @@ def authenticate(console, key):
     return report
 
 
+def collect(vm, timeout):
+    # Bound the entire serial stream before parsing, not just the workload output.
+    deadline = time.monotonic() + timeout
+    console = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(vm.stdout, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise subprocess.TimeoutExpired(vm.args, timeout, output=bytes(console))
+            chunk = os.read(vm.stdout.fileno(), MAX_CONSOLE_BYTES + 1 - len(console))
+            if not chunk:
+                break
+            console.extend(chunk)
+            if len(console) > MAX_CONSOLE_BYTES:
+                raise ValueError('VM console byte limit exceeded')
+    # EOF is not evidence of a normal guest shutdown. Share the read deadline.
+    status = vm.wait(timeout=max(0, deadline - time.monotonic()))
+    if status:
+        raise subprocess.CalledProcessError(status, vm.args, output=bytes(console))
+    return bytes(console)
+
+
 def isolate(options):
     if sys.platform != 'darwin' or platform.machine() != 'arm64':
         raise ValueError('requires Apple Silicon macOS and Virtualization.framework')
@@ -96,11 +123,14 @@ def isolate(options):
         build(directory, env)
         key = secrets.token_bytes(32)
         stage(directory, env, options.app, options.args, key)
-        # run kills and waits on timeout/exception. VM ownership ends with this
-        # process; only guestDidStop exits successfully in the Swift launcher.
-        vm = subprocess.run(['./vm', kernel], cwd=directory, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, timeout=options.timeout, check=True)
-        return authenticate(vm.stdout, key)
+        with subprocess.Popen(['./vm', kernel], cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE) as vm:
+            try:
+                console = collect(vm, options.timeout)
+            finally:
+                if vm.returncode is None:
+                    vm.kill()  # Popen.__exit__ waits before the staging directory is removed.
+        return authenticate(console, key)
 
 
 def main():

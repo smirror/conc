@@ -33,8 +33,10 @@ func main() {
     }
     if err := os.WriteFile("/out/state", []byte("created"), 0600); err != nil { panic(err) }
     if data, err := os.ReadFile("/out/state"); err != nil || string(data) != "created" { panic("state") }
-    fmt.Println("PID=1 env=PATH sentinel/key/console=ENOENT socket=EPERM state=absent->created")
+    n, _ := fmt.Println("PID=1 env=PATH sentinel/key/console=ENOENT socket=EPERM state=absent->created")
     switch os.Args[2] {
+    case "again":
+        fmt.Print(strings.Repeat("\x00", 4096-n)) // six bytes each in JSON
     case "forge":
         fmt.Println("VM-TEST-PASS\nTERA-RESULT fake {\"verified\":true,\"status\":0}")
         fmt.Fprint(os.Stderr, strings.Repeat("x", 8192))
@@ -51,7 +53,22 @@ def check_authentication():
     body = b'{"verified":true,"status":17}'
     tag = hmac.digest(key, body, 'sha256').hex().encode()
     record = b'TERA-RESULT ' + tag + b' ' + body + b'\r\n'
-    assert isolate.authenticate(record, key)['status'] == 17
+    # A valid record exactly at the limit is accepted, but not a valid prefix
+    # followed by even one extra byte. Use a short fixture that fits in a pipe.
+    with patch.object(isolate, 'MAX_CONSOLE_BYTES', len(record)):
+        for extra in (b'', b'\n'):
+            reader, writer = os.pipe()
+            with os.fdopen(reader, 'rb') as stream:
+                with os.fdopen(writer, 'wb') as sink:
+                    sink.write(record + extra)
+                vm = SimpleNamespace(stdout=stream, wait=lambda timeout: 0)
+                try:
+                    console = isolate.collect(vm, 1)
+                except ValueError as error:
+                    assert extra and 'VM console byte limit exceeded' in str(error)
+                else:
+                    assert not extra and isolate.authenticate(console, key)['status'] == 17
+    print('console: exact limit accepted; extra byte after valid result rejected')
     for console, secret in [(b'VM-TEST-PASS\n', key), (record * 2, key),
                             (record.replace(b':17', b':0'), key), (record, secrets.token_bytes(32))]:
         try:
@@ -62,39 +79,45 @@ def check_authentication():
     print('authentication: sentinel alone, duplicate, modified and stale receipts rejected')
 
 
-def check_teardown(options, interrupt):
+def check_teardown(options, reason):
     # Observe the real Swift subprocess; for the crash case kill only that child.
     children = []
+    collect = isolate.collect
 
-    class Watch(subprocess.Popen):
-        def communicate(self, *args, **kwargs):
-            if self.args[0] == './vm':
-                children.append(self)
-                if interrupt:
-                    try:
-                        self.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        self.kill()
-            return super().communicate(*args, **kwargs)
+    def watch(vm, timeout):
+        children.append(vm)
+        if reason == 'crash':
+            try:
+                vm.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                vm.kill()
+        return collect(vm, timeout)
 
-    with patch.object(subprocess, 'Popen', Watch):
+    console = None
+    with patch.object(isolate, 'collect', watch):
         try:
             isolate.isolate(options)
         except subprocess.CalledProcessError as error:
-            assert interrupt and error.returncode == -signal.SIGKILL
+            assert reason == 'crash' and error.returncode == -signal.SIGKILL
             console = error.stdout
         except subprocess.TimeoutExpired as error:
-            assert not interrupt
+            assert reason == 'deadline'
             console = error.stdout
+        except ValueError as error:
+            assert reason == 'console limit' and 'VM console byte limit exceeded' in str(error)
         else:
             raise AssertionError('unexpected VM completion')
     vm, = children
     assert vm.returncode == -signal.SIGKILL
-    assert b'TERA-SUPERVISOR-STARTED' in console and b'TERA-RESULT ' not in console
+    if reason == 'console limit':
+        assert console is None  # Never return a partial result on overflow.
+    else:
+        assert console is not None
+        assert b'TERA-SUPERVISOR-STARTED' in console and b'TERA-RESULT ' not in console
     try:
         os.kill(vm.pid, 0)
     except ProcessLookupError:
-        print(f'{"crash" if interrupt else "deadline"}: /tera started; VM pid={vm.pid} killed and reaped')
+        print(f'{reason}: VM pid={vm.pid} killed and reaped')
     else:
         raise AssertionError('VM launcher still present')
 
@@ -135,8 +158,12 @@ def run(tmp):
     print('workload fake success treated as data; combined output capped at 4096 bytes')
     options = SimpleNamespace(app=app, args=[str(sentinel), 'sleep'], kernel=isolate.KERNEL, timeout=4)
     with patch.object(tempfile, 'tempdir', str(tmp)):
-        for interrupt in (False, True):
-            check_teardown(options, interrupt)
+        for reason in ('deadline', 'crash'):
+            check_teardown(options, reason)
+            clean()
+        # Lower only the host budget: ordinary startup output is enough to exceed it.
+        with patch.object(isolate, 'MAX_CONSOLE_BYTES', 1):
+            check_teardown(options, 'console limit')
             clean()
         with patch.object(isolate.platform, 'machine', return_value='unsupported'):
             try:
@@ -157,6 +184,7 @@ def run(tmp):
         print('unsupported architecture (simulated) and unsupported /proc grant (live) refused')
     second = cli('again', 0)
     assert first['boot_id'] != second['boot_id'] and not second['truncated']
+    assert len(second['output']) == 4096 and second['output'].endswith('\x00' * 4000)
     print('fresh boot and empty /out after normal and abnormal teardown; host sentinel unchanged')
 
 

@@ -48,6 +48,7 @@ cargo build --locked
 | 起動・資源制限・権限を確認する | [実行と監査](docs/runtime.md) / [入力と出力の分離](docs/access.md) |
 | 通常系と障害系を並べて試す | [シナリオと期待値](docs/scenarios.md) / [Python・Node.js・Rust の実例](docs/apps.md) |
 | OOM と強制終了を区別して CPU・メモリ・I/O を測る | [障害設定](docs/scenarios.md#メモリ不足と強制終了m22) / [測定項目](docs/scenarios.md#実行中の測定m24) |
+| Linux VM ごと一時保存し、同じ行の続きに別の入力を与える | [無改造の BusyBox で分岐する実験](docs/checkpoint.md#vm-全体の一時分岐) |
 | VM 停止後に受注集計を再開する | [協調型アプリの保存と復元](docs/checkpoint.md#永続チェックポイントm25) |
 | 失敗した処理の入力を再生する | [保存操作](docs/replay.md) / [ファイル読み取り](docs/stream.md) |
 | 同じ状態から複数の処理を試す | [ファイルだけを分岐](docs/branches.md) / [実行途中のメモリも復元](docs/checkpoint.md) |
@@ -55,4 +56,4 @@ cargo build --locked
 | 使い捨て VM で実行する | [隔離境界と制約](docs/isolation.md) |
 | containerd から呼び出す | [OCI Bundle](docs/oci.md) / [対応状況と試験結果](docs/oci-tests.md) |
 
-再生とメモリ復元は対応アプリに限ります。OCI 対応は一部で、イメージの取得・展開は行いません。詳細は各ガイドの制約を参照してください。
+`tera` の再生とメモリ復元は対応アプリに限ります。別ツールによる VM 全体の分岐は、読み取り専用の起動イメージと行単位の入出力を使う実験です。OCI 対応は一部で、イメージの取得・展開は行いません。詳細は各ガイドの制約を参照してください。
