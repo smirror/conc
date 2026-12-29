@@ -27,6 +27,9 @@ fn planning_does_not_require_a_live_rootfs() {
     assert_eq!(plan[0]["operation"], "clone3");
     assert_eq!(plan[1]["target"], "/proc");
     assert_eq!(plan[2]["target"], "/does/not/exist");
+    let explanation = tera(&["explain", "/does/not/exist", "--", "/app"]);
+    assert!(explanation.status.success());
+    assert!(String::from_utf8_lossy(&explanation.stdout).contains("execve /app:"));
 }
 
 #[test]
@@ -44,20 +47,71 @@ fn rejects_ambiguous_commands_before_setup() {
     }
 }
 
+struct Scratch(std::path::PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn check_only_validates_spec() {
+    use serde_json::{json, Value};
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("tera-check-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let tmp = Scratch(root);
+    let file = tmp.0.join("suite.json");
+    let spec = include_str!("../examples/scratch.json");
+    fs::write(&file, spec).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_tera"))
+            .current_dir(&tmp.0)
+            .args(["scenario", "check", "suite.json"])
+            .output()
+            .unwrap()
+    };
+    let good = run();
+    assert!(good.status.success(), "{good:?}");
+    let info: Value = serde_json::from_slice(&good.stdout).unwrap();
+    assert_eq!(info["runtime_checked"], false);
+    assert_eq!(info["trials"], 2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), spec);
+    for (field, value, reason) in [
+        ("parallel", json!(17), "parallel"),
+        ("config", json!({}), "timeout_ms"),
+        ("fault", json!({"fault":"unknown"}), "fault"),
+        (
+            "expect",
+            json!({"exit":1,"changes":[{"path":"x","kind":"added"},{"path":"x","kind":"deleted"}]}),
+            "expect.changes",
+        ),
+    ] {
+        let mut suite: Value = serde_json::from_str(spec).unwrap();
+        if field == "parallel" {
+            suite[field] = value;
+        } else {
+            suite["cases"][1][field] = value;
+        }
+        fs::write(&file, suite.to_string()).unwrap();
+        let bad = run();
+        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+        let error = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            error.contains(reason) && (field == "parallel" || error.contains("cases[1]")),
+            "{error}"
+        );
+    }
+    assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+}
+
 #[test]
 fn compare_is_offline_and_does_not_execute_recorded_commands() {
     use serde_json::json;
     // Independent SHA-256 fixtures retain the original lowercase report format.
     const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const PRIVATE: &str = "66c279b1e928c2dd31a931998f6239872230eb459535a6ae9ccef3b5dcb8c99c";
-    use std::{fs, path::PathBuf};
-
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
+    use std::fs;
     let root = std::env::temp_dir().join(format!("tera-compare-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let tmp = Scratch(root);

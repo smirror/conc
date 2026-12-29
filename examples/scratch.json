@@ -1,0 +1,20 @@
+{
+  "count": 1,
+  "parallel": 2,
+  "cases": [
+    {
+      "command": ["/bin/busybox", "cp", "/input", "/scratch/copy"],
+      "name": "copy-roomy",
+      "audit": true,
+      "config": {"scratch_bytes": 1048576, "timeout_ms": 3000},
+      "expect": {"exit": 0, "changes": []}
+    },
+    {
+      "command": ["/bin/busybox", "cp", "/input", "/scratch/copy"],
+      "name": "copy-small",
+      "audit": true,
+      "config": {"scratch_bytes": 65536, "timeout_ms": 3000},
+      "expect": {"exit": 1, "changes": []}
+    }
+  ]
+}

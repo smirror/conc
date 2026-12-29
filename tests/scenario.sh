@@ -79,6 +79,45 @@ for rule in 's/"parallel":2/"parallel":0/' 's/"pids":8/"pids":0/' 's/"nth_write"
     expect test "$base" "$work/invalid" "$work/bad"
     [ "$code" = 2 ] && [ ! -e "$work/bad" ] || exit 1
 done
+# Named cases are keyed by (name, repetition), never by storage path.
+a='{"name":"../literal","command":["/bin/busybox","true"],"config":{"timeout_ms":2000},"expect":{"exit":0}}'
+b='{"name":"check","command":["/bin/busybox","false"],"config":{"timeout_ms":2000},"expect":{"exit":1}}'
+named() { printf '{"count":2,"parallel":2,"cases":[%s]}\n' "$1" > "$work/names"; }
+named "$a,$b"
+run test "$base" "$work/names" "$work/ab" >/dev/null
+named "$b,$a"
+run test "$base" "$work/names" "$work/ba" >/dev/null
+run compare --regressions-only "$work/ab" "$work/ba" | grep -Fq '"equal":true'
+[ ! -e "$work/literal" ]
+# A settings change follows the same name to a different directory in each round.
+sed 's/"timeout_ms":2000/"timeout_ms":2100/' "$work/names" > "$work/changed-names"
+run test "$base" "$work/changed-names" "$work/changed-ba" >/dev/null
+expect compare "$work/ab" "$work/changed-ba"
+[ "$code" = 1 ]
+grep -Fq '"after_id":"0003","before_id":"0004","fields":["config"],"id":"0004","kind":"case_changed","name":"check","repetition":2' "$work/result"
+expect compare --regressions-only "$work/ab" "$work/changed-ba"
+[ "$code" = 2 ]
+named "$a"
+run test "$base" "$work/names" "$work/a" >/dev/null
+expect compare "$work/a" "$work/ba"
+[ "$code" = 1 ] && grep -q '"kind":"added","name":"check","repetition":2' "$work/result" || exit 1
+expect compare --regressions-only "$work/ab" "$work/a"
+[ "$code" = 2 ]
+expect compare --regressions-only "$work/ab" "$work/clean"
+[ "$code" = 2 ]
+for other in "$a" '{"command":["/app"],"config":{"timeout_ms":1},"expect":{"exit":0}}'; do
+    named "$a,$other"
+    expect check "$work/names"
+    [ "$code" = 2 ] && grep -Fq 'cases[1].name' "$work/err" || exit 1
+done
+sed -i 's/"format_version":2/"format_version":99/' "$work/ba/summary.json"
+expect compare "$work/ab" "$work/ba"
+[ "$code" = 2 ]
+cp -a "$work/clean" "$work/legacy"
+sed -i 's/"case_count":1,"format_version":2,//' "$work/legacy/summary.json"
+! grep -q format_version "$work/legacy/summary.json" || exit 1
+run compare "$work/legacy" "$work/clean" | grep -Fq '"equal":true'
+echo 'identity: reordered repetitions, additions, duplicate/mixed names, unknown version and legacy: OK'
 # Compare independently executed reports, not only two IDs in the same suite.
 # The suite includes recordings and file expectations. Durations are not results.
 run test "$base" "$work/suite" "$work/rerun" > /dev/null

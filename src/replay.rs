@@ -1,7 +1,8 @@
 //! Opt-in, single-process musl save fixture. No general process tracing.
 use crate::artifact::digest;
+use crate::fault::{string_enum, Fault, Scenario, Target};
 use crate::Run;
-use serde::{de::IntoDeserializer, Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -22,16 +23,6 @@ const PROGRAM: &str = "/bin/save";
 const TEMP: &str = "/data/value.tmp";
 const FILES: [&str; 3] = ["/data/value", "/data/attempt", TEMP];
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-enum Target {
-    #[serde(rename = "/data/value")]
-    Value,
-    #[serde(rename = "/data/attempt")]
-    Attempt,
-    #[serde(rename = "/data/value.tmp")]
-    Temp,
-}
-
 impl Target {
     fn path(self) -> &'static str {
         match self {
@@ -42,39 +33,7 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-enum Fault {
-    Enospc,
-    Eio,
-    #[serde(rename = "short_write")]
-    ShortWrite,
-}
-
-// Require JSON strings, not serde's alternate {"Variant": null} syntax.
-fn string_enum<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
-    T::deserialize(String::deserialize(d)?.into_deserializer())
-}
-
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Scenario {
-    #[serde(deserialize_with = "string_enum")]
-    target: Target,
-    nth_write: NonZeroU32,
-    #[serde(deserialize_with = "string_enum")]
-    fault: Fault,
-    count: NonZeroU32,
-}
-
 impl Scenario {
-    pub(crate) fn valid(&self) -> bool {
-        self.nth_write
-            .get()
-            .checked_add(self.count.get() - 1)
-            .is_some()
-    }
-
     fn load(path: &OsStr) -> io::Result<Self> {
         if !fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::new(

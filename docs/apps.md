@@ -4,7 +4,7 @@
 python3 tests/vm.py apps
 ```
 
-[VM の実験環境](../README.md#実験環境)で実行する。[3つの CLI](../fixtures/apps/) は標準ライブラリだけを使い、障害注入用の分岐やライブラリを含まない。[ゲストのテスト](../tests/apps.sh) は各 CLI を `tera run ROOTFS --config CONFIG --audit REPORT -- COMMAND ...` で2回起動する。実行ファイル・引数・入力・出力の初期内容を同じにして、設定の1項目だけを変える。
+[VM の実験環境](testing.md#実験環境)で実行する。[3つの CLI](../fixtures/apps/) は標準ライブラリだけを使い、障害注入用の分岐やライブラリを含まない。[ゲストのテスト](../tests/apps.sh) は各 CLI を `tera run ROOTFS --config CONFIG --audit REPORT -- COMMAND ...` で2回起動する。実行ファイル・引数・入力・出力の初期内容を同じにして、設定の1項目だけを変える。
 
 | 処理 | 設定（通常時 → 障害時） | 通常時の標準出力と保存内容 | 障害時の標準エラー |
 |---|---|---|---|

@@ -1,11 +1,13 @@
 use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 mod artifact;
+mod audit;
 #[cfg(target_os = "linux")]
 mod branch;
 #[cfg(target_os = "linux")]
 mod checkpoint;
 mod compare;
+mod fault;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -13,7 +15,6 @@ mod oci;
 mod plan;
 #[cfg(target_os = "linux")]
 mod replay;
-#[cfg(target_os = "linux")]
 mod scenario;
 #[cfg(target_os = "linux")]
 mod stream;
@@ -30,6 +31,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
+       tera scenario check SPEC
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
        tera scenario compare [--regressions-only] BEFORE AFTER
@@ -75,6 +77,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 .map(|s| s.into_string().map_err(|_| usage()))
                 .collect::<io::Result<Vec<_>>>()?;
             return match (verb, args.as_slice()) {
+                ("scenario", [op, spec]) if op == "check" => scenario::check(spec),
                 ("scenario", [op, rest @ ..]) if op == "compare" => compare::cli(rest),
                 #[cfg(target_os = "linux")]
                 ("scenario", _) => scenario::cli(&args),
