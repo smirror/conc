@@ -93,6 +93,26 @@ class Monitor:
 
 
 @contextmanager
+def _launch(args, directory, monitor, uart):
+    # A pending cancellation must not unwind Popen before we own a child
+    # handle. Normal QEMU shutdown uses QMP; forced cleanup uses SIGKILL.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGHUP, signal.SIGTERM})
+    try:
+        process = subprocess.Popen(args, cwd=directory, stdin=monitor, stdout=monitor,
+                                   pass_fds=(uart.fileno(),))
+    except BaseException:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        raise
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        yield process
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@contextmanager
 def _machine(base, directory, deadline, restore):
     control, monitor = socket.socketpair()
     serial, uart = socket.socketpair()
@@ -101,29 +121,22 @@ def _machine(base, directory, deadline, restore):
                 '-serial', 'chardev:tty']
         if restore:
             args.extend(['-S', '-incoming', 'defer'])
-        with subprocess.Popen(args, cwd=directory, stdin=monitor, stdout=monitor,
-                              pass_fds=(uart.fileno(),)) as process:
+        with _launch(args, directory, monitor, uart) as process:
             monitor.close()
             uart.close()
+            qmp = Monitor(Channel(control, deadline))
+            if restore:
+                qmp.command('migrate-incoming', uri='file:state')
+                qmp.command('cont')
+            yield qmp, Channel(serial, deadline)
+            quit_error = None
             try:
-                qmp = Monitor(Channel(control, deadline))
-                if restore:
-                    qmp.command('migrate-incoming', uri='file:state')
-                    qmp.command('cont')
-                yield qmp, Channel(serial, deadline)
-                quit_error = None
-                try:
-                    qmp.command('quit')
-                except (BrokenPipeError, ConnectionResetError, ChannelClosed) as error:
-                    # Poweroff after DONE can beat the reply. Keep the transport
-                    # error for diagnosis if the exit status also indicates failure.
-                    quit_error = error
-                if process.wait(timeout=5):
-                    raise RuntimeError('VM did not exit cleanly') from quit_error
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
+                qmp.command('quit')
+            except (BrokenPipeError, ConnectionResetError, ChannelClosed) as error:
+                # Poweroff after DONE can beat the reply.
+                quit_error = error
+            if process.wait(timeout=5):
+                raise RuntimeError('VM did not exit cleanly') from quit_error
 
 
 def branch(kernel, image, prefix, tails, *, ready, split, done, timeout=60):

@@ -10,13 +10,14 @@
 
 ```sh
 # Apple Silicon Mac。QEMU 11 の qemu-system-aarch64 が PATH にあること
+# 事前取得した固定版 APK があれば export TERA_BUSYBOX_APK=/path/to/busybox-static.apk
 cargo build --locked --bin tera
 python3 -B tests/vm_branch.py --tera target/debug/tera
 ```
 
 ### CLI で同じ保存点から比較する
 
-`tera vm-branch KERNEL ISO PLAN` はホストで動かす。組み込みの分岐ツールを実行するため、信頼できる `python3`（3.11 以降）と QEMU を `PATH` に用意する。`KERNEL` と `ISO` はローカルの読み取り専用入力。上の試験はゲスト用 ISO を一時作成し、CLI を実際に呼ぶ。自分の ISO なら `PLAN` に次の形式の UTF-8 JSON を渡す（例は下記 `awk` 用）。
+`tera vm-branch KERNEL ISO PLAN` はホストで動かす。組み込みの分岐ツールを実行するため、信頼できる `python3`（3.11 以降）と QEMU を `PATH` に用意する。`KERNEL` と `ISO` はローカルの読み取り専用入力。上の試験はゲスト用 ISO を一時作成し、CLI を実際に呼ぶ。`TERA_BUSYBOX_APK` が未指定ならホストで [固定版 APK](../tests/vm.py) を取得する。指定の有無によらず SHA-256 を照合し、ゲストに NIC は付けない。自分の ISO なら `PLAN` に次の形式の UTF-8 JSON を渡す（例は下記 `awk` 用）。
 
 ```json
 {"ready":"READY","split":"2 53","done":"DONE","prefix":"41\n12\n","tails":["5\n","-17\n","5\n"]}

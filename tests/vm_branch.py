@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -48,7 +49,9 @@ TAILS = [b'x+7\nquit\n', b'x*2\nquit\n', b'x+7\nquit\n']
 
 
 def make_image(root, program=AWK):
-    package = subprocess.check_output(['curl', '-fsSL', '--max-time', '30', BUSYBOX])
+    source = os.environ.get('TERA_BUSYBOX_APK')
+    package = (Path(source).read_bytes() if source else
+               subprocess.check_output(['curl', '-fsSL', '--max-time', '30', BUSYBOX]))
     if hashlib.sha256(package).hexdigest() != DIGEST:
         raise ValueError('unexpected BusyBox package digest')
     for directory in ['bin', 'dev', 'proc']:
@@ -98,9 +101,23 @@ def verify(kernel):
                 raise RuntimeError('unexpected guest shutdown accepted')
         if len(children) != 7 or any(c.returncode is None for c in children):
             raise RuntimeError('unexpected VM count or unreaped child')
+        # Deliver cancellation after the OS has launched QEMU but before the
+        # caller receives its handle. The supervisor must still reap it.
+        def cancel_at_spawn(*args, **kwargs):
+            child = observe(*args, **kwargs)
+            signal.raise_signal(signal.SIGINT)
+            return child
+
+        with patch.object(tempfile, 'tempdir', tmp), patch.object(subprocess, 'Popen', cancel_at_spawn):
+            try:
+                split([b'5\n', b'5\n'])
+            except KeyboardInterrupt:
+                assert len(children) == 8 and children[-1].returncode is not None
+            else:
+                raise RuntimeError('launch cancellation was ignored')
         if list(Path(tmp).glob('tera-branch-*')):
             raise RuntimeError('temporary VM state still present')
-    print('VM branch: PASS; 3 restores, same boot, totals 58/36/58; early shutdown refused, cleanup OK')
+    print('VM branch: PASS; 3 restores, same boot, totals 58/36/58; early shutdown refused, spawn cancelled, cleanup OK')
 
 
 def verify_bc(kernel):
