@@ -176,7 +176,10 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     // The child might not have consumed the token before its own deadline.
     // Check its acknowledgement after reaping, never holding up supervision.
     if let Some((mut parent, file)) = pending_audit {
-        confirm_release(&mut parent, &file)?;
+        if !confirm_release(&mut parent, &file, code)? {
+            eprintln!("tera: deadline exceeded during audit; reaped child {pid}");
+            return Ok(124);
+        }
     }
     if let (Some(samples), Some(path)) = (samples, request.samples) {
         samples.save(&path)?;
@@ -208,14 +211,18 @@ fn authorize(
     release
 }
 
-fn confirm_release(parent: &mut UnixStream, evidence: &fs::File) -> io::Result<()> {
+// False denotes an expired launch (124), not a workload timeout with evidence.
+fn confirm_release(parent: &mut UnixStream, evidence: &fs::File, code: u8) -> io::Result<bool> {
     parent.set_nonblocking(true)?;
     let mut ack = [0];
     if parent.read_exact(&mut ack).is_err() || ack != *b"+" {
         evidence.set_len(0)?;
+        if code == 124 {
+            return Ok(false);
+        }
         return Err(io::Error::other("child did not confirm audit release"));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn accept_release(child: &mut UnixStream, deadline: Option<Instant>) -> io::Result<bool> {
@@ -247,7 +254,8 @@ fn expired_after_audit_cannot_leave_a_passing_receipt() -> io::Result<()> {
     authorize(&mut parent, &file, None)?;
     assert!(!accept_release(&mut child, Some(Instant::now()))?);
     drop(child);
-    assert!(confirm_release(&mut parent, &file).is_err());
+    assert!(!confirm_release(&mut parent, &file, 124)?);
+    assert!(confirm_release(&mut parent, &file, 0).is_err());
     assert_eq!(file.metadata()?.len(), 0);
     Ok(())
 }

@@ -61,14 +61,14 @@ live=$!
 for i in $(seq 1 100); do [ ! -s "$work/drift/0001/stdout" ] || break; sleep 0.01; done
 grep -qx ready "$work/drift/0001/stdout"
 sleep 0.1
-echo '12500 50000' > "$parent/cpu.max"
+echo '50001 200000' > "$parent/cpu.max"
 echo 33554432 > "$parent/memory.max"
 echo 8 > "$parent/pids.max"
 wait "$live"
 rmdir "$parent"
 code=0; "$tera" scenario limits "$work/drift" > "$work/changed" || code=$?
 [ "$code" = 1 ]
-for effective in 25000 33554432 8; do
+for effective in 5000100000/200000 33554432 8; do
     grep -q "\"effective\":\"$effective\"" "$work/changed"
 done
 [ "$(grep -o '"ancestor":true' "$work/changed" | wc -l)" -eq 3 ]

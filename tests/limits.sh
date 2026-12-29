@@ -48,6 +48,11 @@ grep -q '"observed":"268435456".*"status":"different"' "$root/report"
 echo max > "$parent/memory.max"
 "$conc" verify "$root" --pid "$child" --config "$config" --json > "$root/report"
 grep -q '"observed":"536870912"' "$root/report"
+# A half-microsecond difference is not an exact match, even if the
+# integer part of the scaled quota is the requested 50000.
+echo '100001 200000' > "$parent/conc-$runner/cpu.max"
+verify "$child"
+grep -F 'cpu.max: different requested=50000 observed=10000100000/200000' "$root/report"
 touch "$root/stop"
 wait "$runner"
 [ ! -d "$parent/conc-$runner" ]

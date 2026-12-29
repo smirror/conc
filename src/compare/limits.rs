@@ -53,6 +53,16 @@ struct Difference {
     reading: Reading,
 }
 
+fn valid_value(key: &str, raw: &str) -> bool {
+    let canonical = |text: &str| text.parse::<u128>().ok().filter(|v| v.to_string() == text);
+    if let Some((n, p)) = raw.split_once('/') {
+        return key == "cpu.max"
+            && matches!((canonical(n), canonical(p)),
+            (Some(n), Some(p)) if p > 0 && !n.is_multiple_of(p));
+    }
+    raw == "max" || canonical(raw).is_some()
+}
+
 impl History {
     fn check(&self, key: &'static str, requested: u64, id: &str) -> io::Result<Check> {
         let expected = requested.to_string();
@@ -68,12 +78,7 @@ impl History {
                 missing += 1;
                 continue;
             };
-            if value.effective != "max"
-                && !value
-                    .effective
-                    .parse::<u128>()
-                    .is_ok_and(|v| v.to_string() == value.effective)
-            {
+            if !valid_value(key, &value.effective) {
                 return Err(invalid("invalid sampled ceiling"));
             }
             if value.effective != expected && first.is_none() {

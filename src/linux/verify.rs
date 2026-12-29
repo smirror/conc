@@ -78,21 +78,35 @@ pub(super) fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(Strin
         if first == "max" {
             continue;
         }
-        let mut value: u128 = first.parse::<u64>().map_err(|_| invalid())?.into();
-        if key == "cpu.max" {
-            let period = words
+        let value = u128::from(first.parse::<u64>().map_err(|_| invalid())?);
+        let period = if key == "cpu.max" {
+            words
                 .next()
                 .and_then(|w| w.parse::<u64>().ok())
                 .filter(|v| *v != 0)
-                .ok_or_else(invalid)?;
-            value = value * 100000 / u128::from(period);
-        }
-        if best.is_none_or(|v| value < v) {
-            best = Some(value);
+                .map(u128::from)
+                .ok_or_else(invalid)?
+        } else {
+            1
+        };
+        // Compare first, normalize last. Both cross-products fit in u128.
+        if best.is_none_or(|(v, p)| value * p < v * period) {
+            best = Some((value, period));
             source = file;
         }
     }
-    Ok((best.map_or_else(|| "max".into(), |n| n.to_string()), source))
+    let effective = best.map_or_else(
+        || "max".into(),
+        |(n, p)| {
+            let scaled = if key == "cpu.max" { n * 100_000 } else { n };
+            if scaled.is_multiple_of(p) {
+                (scaled / p).to_string()
+            } else {
+                format!("{scaled}/{p}")
+            }
+        },
+    );
+    Ok((effective, source))
 }
 
 mod constraints;
