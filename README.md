@@ -49,11 +49,13 @@ cargo build --locked
 | 起動・資源制限・権限を確認する | [実行と監査](docs/runtime.md) / [入力と出力の分離](docs/access.md) |
 | 通常系と障害系を並べて試す | [シナリオと期待値](docs/scenarios.md) / [Python・Node.js・Rust の実例](docs/apps.md) |
 | OOM と強制終了を区別して CPU・メモリ・I/O を測る | [障害設定](docs/scenarios.md#メモリ不足と強制終了m22) / [測定項目](docs/scenarios.md#実行中の測定m24) |
-| Linux VM ごと一時保存し、同じ行の続きに別の入力を与える | [`tera vm-branch` で無改造の awk・bc を分岐](docs/checkpoint.md#vm-全体の一時分岐) |
+| 実行中の VM を分岐する | [`tera vm-branch` の使い方](docs/checkpoint.md#vm-全体の一時分岐) / [SQLite の未確定トランザクション](docs/sqlite.md) / [速度とメモリの計測](docs/vm-bench.md) |
+| 同じ保存点で書き込み障害を比較する | [`tera vm-faults` で正常・容量不足・読み取り専用を照合](docs/vm-faults.md) |
+| 通信応答を記録してオフラインで再生する | [`tera wire` の固定 HTTP・DNS・バイナリ TCP 試験](docs/wire.md) |
 | VM 停止後に受注集計を再開する | [協調型アプリの保存と復元](docs/checkpoint.md#永続チェックポイントm25) |
 | 失敗した処理の入力を再生する | [保存操作](docs/replay.md) / [ファイル読み取り](docs/stream.md) |
 | 同じ状態から複数の処理を試す | [ファイルだけを分岐](docs/branches.md) / [実行途中のメモリも復元](docs/checkpoint.md) |
-| コードの修正候補を比較する | [模擬試行](docs/trials.md) / [実モデルでの並列修正](docs/agents.md) |
+| コードの修正候補を比較する | [模擬試行](docs/trials.md) / [実モデルでの並列修正](docs/agents.md) / [Git と VM 分岐による評価](docs/git-trials.md) |
 | 使い捨て VM で実行する | [隔離境界と制約](docs/isolation.md) |
 | containerd から呼び出す | [OCI Bundle](docs/oci.md) / [対応状況と試験結果](docs/oci-tests.md) |
 
