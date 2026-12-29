@@ -31,12 +31,41 @@ struct Case {
     name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     audit: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "checks::parse"
+    )]
+    termination: Option<Termination>,
     command: Vec<String>,
     config: Config,
     fault: Option<Scenario>,
     record: Option<Inputs>,
     expect: Expect,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Termination {
+    Oom {},
+    Kill { after_ms: u32 },
+}
+
+impl Termination {
+    fn fired(self, evidence: &serde_json::Value) -> bool {
+        evidence["signal"] == 9
+            && evidence["timed_out"] == false
+            && match self {
+                Self::Oom {} => {
+                    evidence["oom_kill"].as_u64().is_some_and(|n| n > 0)
+                        && evidence["injected"] == false
+                }
+                Self::Kill { .. } => {
+                    evidence["injected"] == true && evidence["oom_kill"].as_u64().unwrap_or(0) == 0
+                }
+            }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inputs {
@@ -89,6 +118,26 @@ impl Case {
                 "expect.exit: 125..127 are reserved for runtime errors",
             ));
         }
+        if let Some(effect) = self.termination {
+            if self.record.is_some() || self.expect.exit != 137 {
+                return Err(invalid(
+                    "termination requires a regular command and expect.exit 137",
+                ));
+            }
+            match effect {
+                Termination::Oom {} if self.config.limits.memory_bytes.is_none() => {
+                    return Err(invalid("termination.oom requires limits.memory_bytes"))
+                }
+                Termination::Kill { after_ms }
+                    if after_ms == 0 || after_ms >= self.config.timeout_ms.unwrap() =>
+                {
+                    return Err(invalid(
+                        "termination.after_ms must be positive and below timeout_ms",
+                    ))
+                }
+                _ => (),
+            }
+        }
         if self.audit {
             if self.record.is_some() {
                 return Err(invalid("audit is not supported with record or replay"));
@@ -132,6 +181,15 @@ pub(crate) fn verify_result(
     case.validate()?;
     let expect = &case.expect;
     let mut matched = !case.audit || result["audit"]["outcome"] == "verified";
+    if let Some(effect) = case.termination {
+        let evidence: Value = serde_json::from_reader(input(&dir.join("observation.json"))?)?;
+        if evidence != result["termination"] || !evidence.is_object() {
+            return Err(invalid("inconsistent termination evidence"));
+        }
+        matched &= effect.fired(&evidence);
+    } else if result.get("termination").is_some() {
+        return Err(invalid("unexpected termination evidence"));
+    }
     if let Some(n) = expect.fired_count {
         let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
         let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;

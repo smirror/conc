@@ -52,6 +52,10 @@ struct Run {
     env: Vec<OsString>,
     #[cfg(target_os = "linux")]
     audit: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    observe: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    kill_after_ms: Option<u32>,
     config: plan::Config,
 }
 
@@ -119,7 +123,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
             }
             #[cfg(target_os = "linux")]
-            Some("--audit") if verb == "run" => {
+            Some(flag @ ("--audit" | "--observe")) if verb == "run" => {
                 let file = PathBuf::from(args.next().ok_or_else(usage)?);
                 let name = file.file_name().ok_or_else(usage)?;
                 let path = std::path::absolute(&file)?;
@@ -128,7 +132,20 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 if parent.starts_with(&request.rootfs) {
                     return Err(io::Error::other("audit must be outside rootfs"));
                 }
-                request.audit = Some(parent.join(name));
+                if flag == "--audit" {
+                    request.audit = Some(parent.join(name));
+                } else {
+                    request.observe = Some(parent.join(name));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Some("--kill-after-ms") if request.observe.is_some() => {
+                request.kill_after_ms = Some(
+                    args.next()
+                        .and_then(|s| s.to_str()?.parse().ok())
+                        .filter(|&n| n > 0 && request.config.timeout_ms.is_some_and(|t| n < t))
+                        .ok_or_else(usage)?,
+                );
             }
             Some("--pid") if verb == "verify" => {
                 pid = Some(

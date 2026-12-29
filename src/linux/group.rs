@@ -42,6 +42,13 @@ impl Group {
         Ok(Some(group))
     }
 
+    pub fn oom_kills(&self) -> Option<u64> {
+        fs::read_to_string(self.0.join("memory.events.local"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
+    }
+
     // Keep the descriptor alive through clone3. Moving the child afterwards
     // would leave a window where the workload could run without its limits.
     pub fn attach(&self, args: &mut libc::clone_args) -> io::Result<File> {

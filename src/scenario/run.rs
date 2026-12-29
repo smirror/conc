@@ -74,6 +74,12 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     if case.audit {
         cmd.arg("--audit").arg(dir.join("audit.json"));
     }
+    if let Some(effect) = case.termination {
+        cmd.arg("--observe").arg(dir.join("observation.json"));
+        if let super::Termination::Kill { after_ms } = effect {
+            cmd.arg("--kill-after-ms").arg(after_ms.to_string());
+        }
+    }
     if let Some(input) = &case.record {
         if let Some(from) = replay {
             cmd.arg(from.join("trace.json"));
@@ -126,6 +132,14 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         let snapshot = crate::audit::snapshot(dir)?;
         matched &= snapshot["outcome"] == "verified";
         report["audit"] = snapshot;
+    }
+    if let Some(effect) = case.termination {
+        let evidence: Value = serde_json::from_reader(File::open(dir.join("observation.json"))?)?;
+        if matches!(effect, super::Termination::Oom {}) && !evidence["oom_kill"].is_u64() {
+            return Err(io::Error::other("missing memory.events.local oom_kill"));
+        }
+        matched &= effect.fired(&evidence);
+        report["termination"] = evidence;
     }
     if let Some(n) = case.expect.fired_count {
         // A failed recorder or a mismatch is not a valid application exit.
