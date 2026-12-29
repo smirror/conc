@@ -4,7 +4,7 @@ import socket
 import time
 import unittest
 
-from tools.vm_branch import Channel, Monitor, branch
+from tools.vm_branch import Channel, Monitor, branch, compare
 
 
 class BranchProtocol(unittest.TestCase):
@@ -48,6 +48,13 @@ class BranchProtocol(unittest.TestCase):
         failed = {'event': 'MIGRATION', 'data': {'status': 'failed'}}
         with self.assertRaisesRegex(RuntimeError, 'failed'):
             self.monitor([reply, failed]).command('migrate-incoming')
+
+    def test_comparison_keeps_line_boundaries_and_shorter_outputs(self):
+        result = compare([b'secret'], [[b'a', b'b'], [b'a'], [b'ab'], [b'a', b'b'], [b'a', b'b', b'']])
+        self.assertNotIn('secret', json.dumps(result))
+        rows = result['branches']
+        self.assertEqual([r['first_difference'] for r in rows], [None, 2, 1, None, 3])
+        self.assertEqual(len({r['sha256'] for r in rows}), 4)
 
     def test_reject_bad_request_before_startup(self):
         for tails, split in [([b'x'], b'2'), ([b'x'] * 9, b'2'), ([b'x' * 4097, b'y'], b'2'),

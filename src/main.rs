@@ -30,6 +30,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
        tera replay ROOTFS [--config FILE] [--audit NEW_FILE] TRACE [--scenario FILE]
+       tera vm-branch KERNEL ISO PLAN
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
@@ -80,6 +81,20 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         #[cfg(target_os = "linux")]
         "record" | "replay" | "inject" => {
             return replay::cli(std::iter::once(verb.into()).chain(args).collect())
+        }
+        #[cfg(unix)]
+        "vm-branch" => {
+            use std::os::unix::process::CommandExt;
+            let paths: Vec<_> = args.collect();
+            if paths.len() != 3 {
+                return Err(usage());
+            }
+            // Replace the CLI so the VM supervisor owns cancellation and cleanup.
+            // Embed the reviewed driver; never load code from the trial directory.
+            return Err(std::process::Command::new("python3")
+                .args(["-I", "-B", "-c", include_str!("../tools/vm_branch.py")])
+                .args(paths)
+                .exec());
         }
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),

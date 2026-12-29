@@ -10,8 +10,21 @@
 
 ```sh
 # Apple Silicon Mac。QEMU 11 の qemu-system-aarch64 が PATH にあること
-python3 -B tests/vm_branch.py
+cargo build --locked --bin tera
+python3 -B tests/vm_branch.py --tera target/debug/tera
 ```
+
+### CLI で同じ保存点から比較する
+
+`tera vm-branch KERNEL ISO PLAN` はホストで動かす。組み込みの分岐ツールを実行するため、信頼できる `python3`（3.11 以降）と QEMU を `PATH` に用意する。`KERNEL` と `ISO` はローカルの読み取り専用入力。上の試験はゲスト用 ISO を一時作成し、CLI を実際に呼ぶ。自分の ISO なら `PLAN` に次の形式の UTF-8 JSON を渡す（例は下記 `awk` 用）。
+
+```json
+{"ready":"READY","split":"2 53","done":"DONE","prefix":"41\n12\n","tails":["5\n","-17\n","5\n"]}
+```
+
+- `ready` 後に `prefix` を一度だけ送り、`split` を受け取った状態から `tails` の各要素を別々に送る。改行も入力の一部。プラン全体は256 KiB、各文字列は4096バイト以内。3つの目印は互いに異なる空でない1行にする。
+- `done` まで受信した全分岐の行列を比較し、標準出力に JSON を返す。`common` は `ready` と `split` の間、`branches` は継続後（いずれも目印を除く）。各区間の `lines` は行数、`sha256` は各行のバイト長（8バイト・ビッグエンディアン）と行本体を順に連結した値のダイジェスト。LF と CRLF は同一扱い。`index` は0始まりで、`first_difference` は分岐0と最初に異なる行番号（1始まり、同じなら `null`）。本文は出力しない。比較対象はコンソールの結果で、メモリ全体やプロセス終了値の一致ではない。
+- 全件一致は `status: same`（終了0）、差ありは `different`（1）。不正なプランは2。途中停止や期限超過は `incomplete`（125）で、完了した分だけを比較しない。通常終了・検出した失敗では一時保存物を片付ける。ホストの強制終了や電源断後の回収は保証しない。
 
 [実例](../tests/vm_branch.py)は配布版 BusyBox の `awk` で、3行分の累計を計算する。最初の2行は元 VM でだけ送る。通常出力の `2 53` を受け取ったら一時停止し、保存を完了して元の QEMU を終了する。その後、同じ状態から新しい QEMU を1つずつ起動する。続きに `5`、`-17`、`5` を別々に渡すと、同じ起動 ID のまま、いずれも3行目として `58`、`36`、`58` を返す。途中でゲストが停止する対照では、先に成功した分岐も結果として返さず、残りを起動しない。
 

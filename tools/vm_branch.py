@@ -4,13 +4,20 @@ No writable disk, NIC, host share or external checkpoint input. The entire guest
 one process, is restored. The caller owns the private console output.
 """
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+
+
+class InvalidPlan(ValueError):
+    """Caller error before launching QEMU."""
 
 
 class ChannelClosed(RuntimeError):
@@ -128,14 +135,14 @@ def branch(kernel, image, prefix, tails, *, ready, split, done, timeout=60):
     immutable boot files, a trusted QEMU and a private temporary filesystem.
     """
     if not 0 < timeout <= 300:
-        raise ValueError('timeout must be positive and at most 300 seconds')
+        raise InvalidPlan('timeout must be positive and at most 300 seconds')
     if not 2 <= len(tails) <= 8 or any(not isinstance(data, bytes) or len(data) > 4096
                                        for data in (prefix, *tails)):
-        raise ValueError('expected 2–8 branches and at most 4096 bytes per input')
+        raise InvalidPlan('expected 2–8 branches and at most 4096 bytes per input')
     markers = (ready, split, done)
     if any(not isinstance(line, bytes) or not line or b'\n' in line or b'\r' in line
            for line in markers) or len(set(markers)) != 3:
-        raise ValueError('expected three distinct nonempty marker lines')
+        raise InvalidPlan('expected three distinct nonempty marker lines')
     base = _command(kernel, image)
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix='tera-branch-') as directory:
@@ -166,3 +173,77 @@ def _command(kernel, image):
             '-kernel', str(Path(kernel).resolve(strict=True)),
             '-blockdev', json.dumps(disk), '-device', 'virtio-blk-device,drive=root',
             '-append', 'console=ttyAMA0 root=/dev/vda rootfstype=iso9660 ro init=/init quiet panic=1']
+
+
+def _plan(path):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError('duplicate key')
+        return dict(pairs)
+
+    with open(path, 'rb') as f:
+        data = f.read(262145)
+    if len(data) > 262144:
+        raise ValueError('plan too large')
+    p = json.loads(data.decode('utf-8'), object_pairs_hook=unique)
+    if not isinstance(p, dict) or p.keys() != {'prefix', 'tails', 'ready', 'split', 'done'}:
+        raise ValueError('invalid fields')
+    if not isinstance(p['tails'], list) or not 2 <= len(p['tails']) <= 8:
+        raise ValueError('expected 2–8 tails')
+
+    def encode(text):
+        if not isinstance(text, str) or len(text.encode()) > 4096:
+            raise ValueError('expected a bounded string')
+        return text.encode()
+
+    tails = [encode(s) for s in p.pop('tails')]
+    return dict(tails=tails, **{k: encode(v) for k, v in p.items()})
+
+
+def _summary(lines):
+    # Length-prefix every line so an empty line differs from no output.
+    digest = hashlib.sha256()
+    for line in lines:
+        digest.update(len(line).to_bytes(8, 'big'))
+        digest.update(line)
+    return dict(lines=len(lines), sha256=digest.hexdigest())
+
+
+def compare(before, results):
+    reference = results[0]
+    rows = []
+    for index, lines in enumerate(results):
+        different = None
+        if lines != reference:
+            different = next((i for i, (a, b) in enumerate(zip(reference, lines), 1) if a != b),
+                             min(len(reference), len(lines)) + 1)
+        rows.append(dict(index=index, first_difference=different, **_summary(lines)))
+    same = all(r['first_difference'] is None for r in rows)
+    return dict(status='same' if same else 'different', common=_summary(before), branches=rows)
+
+
+def main(kernel, image, path):
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    try:
+        try:
+            plan = _plan(path)
+        except (ValueError, RecursionError) as error:
+            raise InvalidPlan from error
+        result = compare(*branch(kernel, image, **plan))
+    except InvalidPlan:
+        print('tera vm-branch: invalid plan', file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        print('tera vm-branch:', type(error).__name__, file=sys.stderr)
+        print(json.dumps(dict(status='incomplete')))
+        return 125
+    print(json.dumps(result))
+    return 0 if result['status'] == 'same' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(*sys.argv[1:]))

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -132,11 +133,44 @@ def verify_bc(kernel):
     print('bc: PASS; prefix once, continuous controls match 58/102/58, same boot, cleanup OK')
 
 
+def verify_cli(kernel, tera):
+    with tempfile.TemporaryDirectory(prefix='tera-cli-') as tmp:
+        root = Path(tmp)
+        image = make_image(root)
+        plan = root / 'plan.json'
+
+        def trial(tails, code):
+            plan.write_text(json.dumps(dict(prefix='41\n12\n', ready='READY', split='2 53',
+                                            done='DONE', tails=tails)))
+            result = subprocess.run([tera, 'vm-branch', kernel, image, plan], cwd=root,
+                                    env=dict(os.environ, TMPDIR=tmp), capture_output=True, timeout=85)
+            assert result.returncode == code, (result.returncode, result.stderr[-300:])
+            assert not list(root.glob('tera-branch-*'))
+            return json.loads(result.stdout) if code != 2 else None
+
+        trial(['5\n'], 2)
+        same = trial(['5\n', '5\n'], 0)
+        diff = trial(['5\n', '-17\n', '5\n'], 1)
+        for report, status, changes in [(same, 'same', [None, None]),
+                                        (diff, 'different', [None, 1, None])]:
+            assert report['status'] == status and report['common']['lines'] == 2
+            rows = report['branches']
+            assert [r['index'] for r in rows] == list(range(len(changes)))
+            assert [r['first_difference'] for r in rows] == changes
+            assert all(r['lines'] == 2 and len(r['sha256']) == 64 for r in rows)
+            assert [(r['sha256'] == rows[0]['sha256']) for r in rows] == [c is None for c in changes]
+        assert trial(['5\n', 'invalid\n'], 125) == {'status': 'incomplete'}
+    print('tera vm-branch: PASS; same=0, different=1, invalid=2, incomplete=125, cleanup OK')
+
+
 if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('assertions required')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
+    parser.add_argument('--tera', type=Path, help='also exercise the host CLI')
     options = parser.parse_args()
     verify(options.kernel)
     verify_bc(options.kernel)
+    if options.tera:
+        verify_cli(options.kernel, options.tera.resolve(strict=True))
