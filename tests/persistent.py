@@ -1,7 +1,9 @@
 """Cold restore across two offline VMs. Only a synthetic bundle crosses boots."""
 import argparse
 import base64
+import json
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -29,17 +31,30 @@ def phase(root, name, kernel, archive=None):
     return lines, payload
 
 
+def check_reports(lines, operation, saved, boot, count):
+    reports = [json.loads(line) for line in lines if line.startswith('{')]
+    if len(reports) != count or any(
+            report.get('operation') != operation or report.get('format') != 'tera.cooperative.v1'
+            or report.get('saved_boot_id') != saved or report.get('boot_id') != boot
+            for report in reports):
+        raise RuntimeError(f'inconsistent {operation} reports or boot IDs')
+
+
 def verify(root, kernel):
     common = root / 'common'
     vm.stage(common, [], False)
     vm.run(sys.executable, vm.TESTS / 'checkpoint-assets.py', common)
     first, payload = phase(root, 'save', kernel)
-    _, old, nonce = next(line.split() for line in first if line.startswith('SAVED '))
-    controls = {name: digest for _, name, digest in
-                (line.split() for line in first if line.startswith('CONTROL '))}
+    [(_, old, nonce)] = [line.split() for line in first if line.startswith('SAVED ')]
+    check_reports(first, 'save', old, old, 1)
+    rows = [line.split() for line in first if line.startswith('CONTROL ')]
+    controls = {name: digest for _, name, digest in rows}
+    if (len(rows) != 2 or set(controls) != {'a', 'b'} or controls['a'] == controls['b']
+            or not all(re.fullmatch('[0-9a-f]{64}', digest) for digest in controls.values())):
+        raise RuntimeError('expected two distinct uninterrupted controls')
     bundle = base64.b64decode(''.join(payload.split()), validate=True)
-    if not 0 < len(bundle) < 65536 or len(nonce) != 32 or set(controls) != {'a', 'b'}:
-        raise RuntimeError('incomplete checkpoint or controls')
+    if not 0 < len(bundle) < 65536 or not re.fullmatch('[0-9a-f]{32}', nonce):
+        raise RuntimeError('incomplete checkpoint')
     # No host directory or disk is shared; VM #1 has already stopped.
     second, _ = phase(root, 'restore', kernel, bundle)
     rows = [line.split() for line in second if line.startswith('RESTORED ')]
@@ -49,8 +64,14 @@ def verify(root, kernel):
         if (boot == old or nonce != restored or digest != controls[name]
                 or count != {'a': '5', 'b': '4'}[name]):
             raise RuntimeError('boot identity, saved state or invoice mismatch')
-    if controls['a'] == controls['b']:
-        raise RuntimeError('controls must differ')
+    check_reports(second, 'restore', old, rows[0][2], 2)
+    faults = ('version', 'architecture', 'program', 'manifest', 'snapshot', 'state',
+              'empty', 'missing', 'corrupt', 'mode', 'bad_input')
+    rejected = [line for line in second if line.startswith('REJECTED ')]
+    if sorted(rejected) != sorted(f'REJECTED {fault} exit=125' for fault in faults):
+        raise RuntimeError('missing or unexpected refusal controls')
+    if 'checkpoint original preserved; failed output removed' not in second:
+        raise RuntimeError('missing preservation or cleanup check')
 
 
 if __name__ == '__main__':

@@ -4,43 +4,56 @@ cd /tmp
 [ ! -e /tmp/history ]
 mkdir saved
 tar xf /checkpoint.tar -C saved
-snapshot() { sha256sum saved/manifest.json saved/snapshot/progress saved/snapshot/state; }
-snapshot > before
+# Compare the whole input tree, including names and modes, even for broken copies.
+unchanged() {
+    tar cf after -C "$1" .
+    cmp "$2" after
+}
+tar cf original -C saved .
 printf 'apple\t2\t110\nplum\t7\t45\n' > a
 printf 'berry\t-2\t30\n' > b
 for name in a b; do
     /tera checkpoint restore saved "out-$name" -- /invoice "/tmp/$name"
+    unchanged saved original
     result=out-$name/restored
     cmp saved/snapshot/progress "$result/progress"
+    /invoice "/tmp/$name" > extra-only
+    if cmp -s extra-only "$result/invoice.tsv"; then exit 1; fi
     echo "RESTORED $name $(cat /proc/sys/kernel/random/boot_id) $(cut -f2 "$result/continued") $(cut -f1 "$result/continued") $(sha256sum "$result/invoice.tsv" | cut -d' ' -f1)"
     cat "$result/invoice.tsv"
 done
-# Invalid artifacts, incompatible program and an application error must not
-# produce a usable output or write back into the checkpoint.
-for fault in corrupt missing version program bad_input; do
+# Change one condition at a time. An application failure is not a compatibility refusal.
+for fault in version architecture program manifest snapshot state empty missing corrupt mode bad_input; do
     cp -a saved "$fault"
     app=/invoice
     next=/tmp/a
     case "$fault" in
-        corrupt) printf x >> "$fault/snapshot/state";;
-        missing) rm "$fault/snapshot/progress";;
-        version) sed -i 's/tera.cooperative.v1/tera.cooperative.v9/' "$fault/manifest.json";;
+        version) sed -i 's/tera\.cooperative\.v1/tera.cooperative.v9/' "$fault/manifest.json";;
+        architecture) sed -i 's/"aarch64"/"x86_64"/' "$fault/manifest.json";;
         program) app=/bin/busybox;;
-        bad_input) next=/tmp/missing;;
+        manifest) rm "$fault/manifest.json";;
+        snapshot) mv "$fault/snapshot" removed-snapshot;;
+        state) rm "$fault/snapshot/state";;
+        empty) : > "$fault/snapshot/state";;
+        missing) rm "$fault/snapshot/progress";;
+        corrupt) printf x >> "$fault/snapshot/state";;
+        mode) chmod 400 "$fault/snapshot/state";;
+        bad_input) next=/tmp/absent.tsv;;
     esac
+    tar cf before -C "$fault" .
     code=0
     /tera checkpoint restore "$fault" rejected -- "$app" "$next" 2> err || code=$?
-    [ "$code" != 0 ] && [ ! -e rejected ] || exit 1
+    [ "$code" = 125 ]
+    [ ! -e rejected ] && [ ! -L rejected ] || exit 1
     case "$fault" in
-        corrupt|missing) grep -q 'inventory mismatch' err;;
-        version|program) grep -q 'incompatible checkpoint' err;;
-        bad_input) grep -q 'checkpoint restore:' err;;
+        version|architecture|program) grep -q 'incompatible checkpoint or program' err;;
+        manifest|snapshot|state) grep -q '^tera: No such file or directory' err;;
+        empty) grep -q 'empty application state' err;;
+        missing|corrupt|mode) grep -q 'checkpoint inventory mismatch' err;;
+        bad_input) grep -q 'checkpoint restore: exit status: 1' err;;
     esac
+    unchanged "$fault" before
     echo "REJECTED $fault exit=$code"
 done
-snapshot > after
-cmp before after
-cmp saved/snapshot/state bad_input/snapshot/state
-cmp saved/snapshot/progress bad_input/snapshot/progress
-cmp saved/manifest.json bad_input/manifest.json
+unchanged saved original
 echo 'checkpoint original preserved; failed output removed'

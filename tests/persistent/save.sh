@@ -11,9 +11,17 @@ for name in a b; do
 done
 /tera checkpoint save /tmp/base /tmp/saved -- /invoice /tmp/history
 cd /tmp/saved
-[ "$(wc -l < snapshot/state)" = 3 ]
-[ "$(cut -f1 snapshot/progress)" = 3 ]
-echo "SAVED $(cat /proc/sys/kernel/random/boot_id) $(cut -f2 snapshot/progress)"
+# Only the two aggregate balances and progress, never the three input rows.
+nonce=$(cut -f2 snapshot/progress)
+printf '3\t%s\n' "$nonce" | cmp - snapshot/progress
+printf 'invoice.v1\t%s\napple\t1\t120\nberry\t2\t65\n' "$nonce" | cmp - snapshot/state
+find snapshot | sort > /tmp/files
+printf 'snapshot\nsnapshot/progress\nsnapshot/state\n' | cmp - /tmp/files
+grep -Fq '"format":"tera.cooperative.v1"' manifest.json
+grep -Fq '"architecture":"aarch64"' manifest.json
+hash=$(sha256sum /invoice | cut -d' ' -f1)
+grep -Fq "\"program_sha256\":\"$hash\"" manifest.json
+echo "SAVED $(cat /proc/sys/kernel/random/boot_id) $nonce"
 # The host treats the archive as opaque data; it never extracts guest paths.
 echo BEGIN-CHECKPOINT
 tar cf - manifest.json snapshot | base64
