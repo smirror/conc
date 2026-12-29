@@ -69,6 +69,9 @@ reject delete ../outside
 reject create --bundle "$bundle" --no-pivot probe
 for change in 's/"path":"rootfs"/"path":"rootfs","readonly":true/' \
     's/"user":/"capabilities":{},"user":/' 's/"user":/"terminal":true,"user":/' \
+    's/"gid":0/"gid":0,"umask":512/' 's/"gid":0/"gid":0,"umask":-1/' \
+    's/"gid":0/"gid":0,"umask":null/' 's/"gid":0/"gid":0,"umask":"027"/' \
+    's/"gid":0/"gid":0,"umask":1.5/' 's/"gid":0/"gid":0,"umask":0,"umask":1/' \
     's/"linux":{/"linux":{"seccomp":{},/' 's/"linux":{/"linux":{"resources":{},/' \
     's/"type":"ipc"/"type":"network"/' 's|"/work"|"/absent"|'; do
     sed "$change" "$work/good" >"$config"
@@ -132,6 +135,29 @@ oci delete -f probe
 [ ! -e "$root/work/ready" ]
 reject state probe
 echo 'OCI create, start, state, kill, delete and rejection checks: OK'
+
+# Keep create's inherited mask fixed; start must not replace it or the spec.
+cat >"$root/mask" <<'EOF'
+set -e
+: > file
+busybox mkdir dir
+EOF
+check_mask() {
+    sed -e 's|/probe|/mask|' -e "s/\"gid\":0/\"gid\":0$1/" "$work/good" >"$config"
+    (umask 027; oci create -b "$bundle" probe)
+    (umask 077; oci start probe)
+    wait_state stopped
+    oci delete probe
+    [ "$(stat -c %a "$root/work/file")" = "$2" ]
+    [ "$(stat -c %a "$root/work/dir")" = "$3" ]
+    rm "$root/work/file"
+    rmdir "$root/work/dir"
+}
+check_mask '' 640 750
+check_mask ',"umask":0' 666 777
+check_mask ',"umask":63' 600 700
+check_mask ',"umask":511' 0 0
+echo 'OCI inherited and explicit process.user.umask: OK'
 
 # Observe the kernel state after exec, not just the JSON accepted by create.
 cat >"$work/restricted" <<'EOF_CONFIG'
@@ -245,7 +271,7 @@ echo 'OCI post-exec capabilities, rlimits, PATH, network, mounts, device filter 
 cat >"$work/filter" <<'EOF_FILTER'
 {
   "ociVersion":"1.3.0", "root":{"path":"rootfs"},
-  "process":{"user":{"uid":0,"gid":0},"cwd":"/work","args":["busybox","mkdir","created"],
+  "process":{"user":{"uid":0,"gid":0,"umask":23},"cwd":"/work","args":["busybox","mkdir","created"],
     "env":["PATH=/bin"],"capabilities":{"bounding":[]}},
   "linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"ipc"},{"type":"uts"}],
     "seccomp":{"defaultAction":"SCMP_ACT_ERRNO","architectures":["SCMP_ARCH_AARCH64"],"syscalls":[
@@ -265,6 +291,7 @@ for mode in 511 0; do
     wait_state stopped
     oci delete probe
     if [ "$mode" = 511 ]; then
+        [ "$(stat -c %a "$root/work/created")" = 750 ]
         rmdir "$root/work/created"
     else
         [ ! -e "$root/work/created" ]
