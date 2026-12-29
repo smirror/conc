@@ -54,7 +54,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     }
     let read =
         |name: &str| -> io::Result<Value> { Ok(serde_json::from_reader(input(&dir.join(name))?)?) };
-    let case = read("case.json")?;
+    let mut case = read("case.json")?;
     let mut result = read("result.json")?;
     if !case["command"]
         .as_array()
@@ -104,6 +104,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     {
         return Err(invalid("missing or inconsistent recording"));
     }
+    crate::scenario::verify_result(dir, &mut case, &mut result)?;
     Ok(Entry {
         id: trial.id.clone(),
         case,

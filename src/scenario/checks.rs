@@ -2,7 +2,6 @@
 //! are identifiers, never host paths to open during or after a trial.
 use super::invalid;
 use serde::{Deserialize, Deserializer, Serialize};
-#[cfg(target_os = "linux")]
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, io};
 
@@ -59,7 +58,6 @@ pub(super) fn validate(changes: &[Change]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn compare(expected: &[Change], report: &Value) -> io::Result<Vec<Value>> {
     let mut actual = report["changes"]
         .as_object()

@@ -119,6 +119,65 @@ impl Case {
     }
 }
 
+/// Recheck the verdict from the artifacts, not just the two stored booleans.
+/// Normalize only unordered assertions, never argv or event lists.
+pub(crate) fn verify_result(
+    dir: &Path,
+    spec: &mut serde_json::Value,
+    result: &mut serde_json::Value,
+) -> io::Result<()> {
+    use crate::artifact::input;
+    use serde_json::Value;
+    let case: Case = serde_json::from_value(spec.clone())?;
+    case.validate()?;
+    let expect = &case.expect;
+    let mut matched = !case.audit || result["audit"]["outcome"] == "verified";
+    if let Some(n) = expect.fired_count {
+        let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
+        let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;
+        if trace != event["trace"]
+            || result["application_exit"] != trace["code"]
+            || result["files"] != trace["output"]
+            || result["fired_count"] != event["fired_count"]
+        {
+            return Err(invalid("inconsistent recording"));
+        }
+        let status = if case.fault.is_some() && n == 0 {
+            3
+        } else {
+            expect.exit
+        };
+        matched &= result["exit"] == status
+            && result["fired_count"] == n
+            && result["application_exit"] == expect.exit;
+    } else {
+        matched &= result["exit"] == expect.exit;
+        if let Some(want) = &expect.stdout {
+            matched &= fs::read(dir.join("stdout"))? == want.as_bytes();
+        }
+    }
+    if let Some(changes) = &expect.changes {
+        let mut failures = checks::compare(changes, result)?;
+        matched &= failures.is_empty();
+        let stored = result["change_mismatches"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("missing change_mismatches"))?;
+        stored.sort_by_key(Value::to_string);
+        failures.sort_by_key(Value::to_string);
+        if *stored != failures {
+            return Err(invalid("inconsistent change_mismatches"));
+        }
+        spec["expect"]["changes"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(Value::to_string);
+    }
+    if result["matched"] != matched {
+        return Err(invalid("verdict contradicts observed result"));
+    }
+    Ok(())
+}
+
 impl Suite {
     fn load(spec: &str) -> io::Result<Self> {
         let bytes = fs::read(spec)?;

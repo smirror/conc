@@ -176,6 +176,64 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
 }
 
 #[test]
+fn compare_recomputes_verdict_and_ignores_assertion_order() {
+    use serde_json::json;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("tera-verdict-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let tmp = Scratch(root);
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_tera"))
+            .current_dir(&tmp.0)
+            .args([
+                "scenario",
+                "compare",
+                "--regressions-only",
+                "before",
+                "after",
+            ])
+            .output()
+            .unwrap()
+    };
+    let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let mut case = json!({"command":["/app"],"config":{"timeout_ms":1000},"expect":{"exit":0,"changes":[{"path":"a","kind":"added"},{"path":"b","kind":"added"}]}});
+    let mut result = json!({"exit":0,"matched":true,"changes":{"a":"added","b":"added"},"contents":{"a":empty,"b":empty},"change_mismatches":[],"stdout_sha256":empty,"stderr_sha256":empty});
+    let summary = |matched: bool| {
+        json!({"format_version":2,"case_count":1,"matched":matched,"trials":[{"id":"0001","matched":matched}]}).to_string()
+    };
+    for name in ["before", "after"] {
+        let report = tmp.0.join(name);
+        let dir = report.join("0001");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(report.join("summary.json"), summary(true)).unwrap();
+        fs::write(dir.join("config.json"), case["config"].to_string()).unwrap();
+        fs::write(dir.join("case.json"), case.to_string()).unwrap();
+        fs::write(dir.join("result.json"), result.to_string()).unwrap();
+        for file in ["stdout", "stderr"] {
+            fs::write(dir.join(file), b"").unwrap();
+        }
+    }
+    let dir = tmp.0.join("after/0001");
+    result["exit"] = 1.into();
+    fs::write(dir.join("result.json"), result.to_string()).unwrap();
+    let inconsistent = run();
+    result["exit"] = 0.into();
+    fs::write(dir.join("result.json"), result.to_string()).unwrap();
+    case["expect"]["changes"].as_array_mut().unwrap().reverse();
+    fs::write(dir.join("case.json"), case.to_string()).unwrap();
+    let reordered = run();
+    result["exit"] = 1.into();
+    result["matched"] = false.into();
+    fs::write(dir.join("result.json"), result.to_string()).unwrap();
+    fs::write(tmp.0.join("after/summary.json"), summary(false)).unwrap();
+    let regression = run();
+    assert_eq!(
+        [inconsistent, reordered, regression].map(|r| r.status.code()),
+        [Some(2), Some(0), Some(1)]
+    );
+}
+
+#[test]
 fn never_falls_back_to_running_on_the_host() {
     let output = tera(&["run", "/", "--", "/bin/echo", "must not run"]);
     assert_eq!(output.status.code(), Some(125));
