@@ -42,7 +42,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
        tera checkpoint save BASE CHECKPOINT -- /absolute/program [ARG ...]
        tera checkpoint restore CHECKPOINT OUT -- /absolute/program [ARG ...]
-       tera stream record ROOTFS TRACE -- /bin/count [--offset N] INPUT ...
+       tera stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] INPUT ...
        tera stream replay ROOTFS TRACE
        tera [--root STATE_DIR] create|start|state|kill|delete ...";
 const RUNTIME_ERROR: u8 = 125;

@@ -52,6 +52,20 @@ check "${read_event}256," "$trace"
 check "${read_event}45," "$trace"
 cp "$trace" "$tmp/original"
 
+# Scatter into two regions. The short reads end in different regions.
+scatter=$tmp/scatter.json
+"$tera" run "$root" -- /bin/count --readv /data/a /data/b >"$tmp/scattered"
+cmp "$tmp/direct" "$tmp/scattered"
+expect 0 record "$root" "$scatter" -- /bin/count --readv /data/a /data/b
+check '"stdout":"1 3 5 /data/a\n1 1 301 /data/b\n"'
+check '"format":"tera.stream.v3"' "$scatter"
+check '"inputs":["--readv","/data/a","/data/b"]' "$scatter"
+check '"op":"readv"' "$scatter"
+check '"lengths":[32,224],"result":5,"bytes":[65,32,66,10,67]' "$scatter"
+check '"lengths":[32,224],"result":0,"bytes":[]' "$scatter"
+check '"lengths":[32,224],"result":256,' "$scatter"
+check '"lengths":[32,224],"result":45,' "$scatter"
+
 # Start at the same byte offset in each file, advancing by the actual result.
 positioned=$tmp/positioned.json
 printf '1 2 3 /data/a\n1 1 299 /data/b\n' >"$tmp/expected"
@@ -69,6 +83,8 @@ rm "$root/data/a"
 echo changed >"$root/data/b"
 expect 0 replay "$root" "$trace"
 match
+expect 0 replay "$root" "$scatter"
+match
 expect 0 replay "$root" "$positioned"
 check '"replay_match":true'
 check '"events":9'
@@ -76,6 +92,8 @@ check '"stdout":"1 2 3 /data/a\n1 1 299 /data/b\n"'
 [ ! -e "$root/data/a" ] && [ "$(cat "$root/data/b")" = changed ] || exit 1
 mv "$root/data" "$tmp/absent"
 expect 0 replay "$root" "$trace"
+match
+expect 0 replay "$root" "$scatter"
 match
 [ ! -e "$root/data" ]
 cmp "$trace" "$tmp/original"
@@ -104,6 +122,20 @@ for edit in 's/"offset":2,/"offset":-1,/' 's/66,10,67/66,67/' 's/tera.stream.v2/
     check 'unsupported stream trace'
 done
 echo 'pread: changed and missing files, offset mismatch, recomputation, extra event and invalid trace checks: OK'
+# Equal total length does not make a different scatter layout equivalent.
+changed 's/32,224/224,32/' 'event 2 request' "$scatter"
+changed 's/\({"op":"readv"[^}]*"result":0,"bytes":\[\]}\),\({"op":"close"[^}]*}\)/\2,\1/' 'event 3 request' "$scatter"
+changed 's/65,32,66/65,88,66/' 'stdout' "$scatter"
+changed 's/65,32,66/90,32,66/' 'events sha256' "$scatter"
+changed 's/,{"op":"close"[^}]*}],"code"/],"code"/' 'event 9 request' "$scatter"
+changed 's/],"code"/,{"op":"readv","fd":9,"lengths":[32,224],"result":0,"bytes":[]}],"code"/' 'event 10' "$scatter"
+for edit in 's/32,224/0,256/' 's/32,224/33,224/' 's/32,224/1,1/' 's/32,224/256/' \
+    's/32,224/18446744073709551615,1/' 's/65,32,66/65,66/' 's/tera.stream.v3/tera.stream.v1/' \
+    's/"--readv"/"--readv","--offset","2"/' 's/"events_sha256":"/"events_sha256":"x/'; do
+    sed "$edit" "$scatter" >"$tmp/bad"
+    expect 125 replay "$root" "$tmp/bad"
+done
+echo 'readv: direct equivalent, missing sources, layout, order, bytes, event count and malformed traces: OK'
 printf x >>"$root/bin/count"
 expect 4 replay "$root" "$trace"
 check 'first discrepancy: initial'
@@ -134,6 +166,10 @@ reject() {
 }
 reject 2 /bin/save /data/a
 check 'Usage: tera stream record'
+reject 2 /bin/count --readv
+reject 2 /bin/count --readv --offset 2 /data/a
+reject 2 /bin/count --offset 2 --readv /data/a
+reject 2 /bin/count --readv --readv /data/a
 reject 2 /bin/count --offset -1 /data/a
 reject 2 /bin/count --offset 4294967296 /data/a
 reject 2 /bin/count --offset 2
