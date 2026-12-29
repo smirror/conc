@@ -173,7 +173,8 @@ def verify_parallel_cleanup(kernel):
             with snap.restore() as machines:
                 console = machines[0][1]
                 console.send(b'5\n')
-                assert console.through(b'DONE') == [b'3 58', snap.before[0]]
+                restored = console.through(b'DONE')
+                assert restored == [b'3 58', snap.before[0]]
         assert not snap.directory.exists()
     print('parallel: PASS; second restore failure, early shutdown and TERM reaped; original restored')
 
@@ -206,7 +207,8 @@ def verify_cli(kernel, tera):
             assert [r['first_difference'] for r in rows] == changes
             assert all(r['lines'] == 2 and len(r['sha256']) == 64 for r in rows)
             assert [(r['sha256'] == rows[0]['sha256']) for r in rows] == [c is None for c in changes]
-        assert trial(['5\n', 'invalid\n'], 125) == {'status': 'incomplete'}
+        incomplete = trial(['5\n', 'invalid\n'], 125)
+        assert incomplete == {'status': 'incomplete'}
     print('tera vm-branch: PASS; same=0, different=1, invalid=2, incomplete=125, cleanup OK')
 
 

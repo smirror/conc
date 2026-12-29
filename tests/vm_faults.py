@@ -95,7 +95,8 @@ def verify(kernel, tera):
                     PROGRAM.replace('echo "case=$mode"', 'echo case=unknown'),
                     PROGRAM + '\necho 11111111-1111-4111-8111-111111111111; echo DONE; exec /bin/busybox poweroff -f',
                     PROGRAM + '\n[ "$mode" != readonly ] || exec /bin/busybox poweroff -f']:
-        assert trial(invalid, 125) == {'status': 'incomplete'}
+        incomplete = trial(invalid, 125)
+        assert incomplete == {'status': 'incomplete'}
     print('tera vm-faults: PASS; normal/ENOSPC/EROFS, wrong and incomplete evidence refused, cleanup OK')
 
 

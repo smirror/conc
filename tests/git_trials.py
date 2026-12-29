@@ -131,7 +131,8 @@ def controls(tmp, model, kernel, commit):
         assert 'units + price + shipping' in rejected
         clone = work.parents[1]
         assert clone != trials.REPO and (clone / '.git').is_dir()
-        assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=clone, env=env).decode().strip() == commit
+        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=clone, env=env, timeout=10)
+        assert head.decode().strip() == commit
         roots.add(clone)
         barrier.wait(timeout=10)
         expr = 'units - price + shipping' if seed < 200 else 'price - units + shipping'
@@ -139,7 +140,8 @@ def controls(tmp, model, kernel, commit):
 
     # Swap only the proposals; both failed rounds use actual builds and restores.
     with mock.patch.object(trials.agents, 'proposal', wrong):
-        assert trials.run(args, threading.Event()) == 1
+        status = trials.run(args, threading.Event())
+        assert status == 1
     assert len(roots) == 2 and not any(path.exists() for path in roots)
     failed = verify(args.out, commit)
     assert len(failed['attempts']) == 2 and failed['selected'] is None
@@ -161,8 +163,11 @@ def live_interrupt(tmp, model, kernel):
     command = [sys.executable, '-B', trials.__file__, '--model', model, '--kernel', kernel, out]
     with subprocess.Popen(command, stdout=subprocess.PIPE, env=dict(os.environ, TMPDIR=str(tmp))) as proc:
         try:
-            assert select.select([proc.stdout], [], [], 90)[0]
-            assert proc.stdout.readline() == b'Git checkpoint ready\n'
+            ready, _, _ = select.select([proc.stdout], [], [], 90)
+            if not ready:
+                raise TimeoutError('checkpoint readiness deadline')
+            marker = proc.stdout.readline()
+            assert marker == b'Git checkpoint ready\n'
         finally:
             proc.terminate()
             status = proc.wait(timeout=240)
