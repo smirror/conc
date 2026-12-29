@@ -1,0 +1,71 @@
+//! Save adapter wire format shared by offline report validation and Linux replay.
+use crate::fault::{string_enum, Scenario, Target};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub(crate) const FORMAT: &str = "conc.save.v2";
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Event {
+    Clock {
+        seconds: u32,
+    },
+    Rand {
+        byte: u8,
+    },
+    Write {
+        size: u64,
+        result: i64,
+        injected: bool,
+    },
+    Unexpected {
+        request: char,
+        size: u64,
+    },
+}
+
+pub(crate) type Hashes = BTreeMap<String, Option<String>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Trace {
+    pub format: String,
+    pub initial: Hashes,
+    #[serde(deserialize_with = "string_enum")]
+    pub target: Target,
+    pub scenario: Option<Scenario>,
+    pub events: Vec<Event>,
+    pub code: u8,
+    pub output: Hashes,
+}
+
+impl Trace {
+    pub fn supported(&self) -> bool {
+        self.format == FORMAT && self.target == self.scenario.map_or(Target::Temp, |s| s.target)
+    }
+
+    // Both inputs are mandatory. A matching first read must not hide a
+    // contradictory later event, even if stdout and trace.json agree.
+    pub fn matches_capture(
+        &self,
+        seconds: u32,
+        byte: u8,
+        fault: Option<Scenario>,
+        fired: u64,
+    ) -> bool {
+        if !self.supported() || self.scenario != fault {
+            return false;
+        }
+        let (mut clock, mut random, mut injections) = (false, false, 0);
+        for event in &self.events {
+            match *event {
+                Event::Clock { seconds: t } if t == seconds => clock = true,
+                Event::Rand { byte: b } if b == byte => random = true,
+                Event::Write { injected, .. } => injections += u64::from(injected),
+                _ => return false,
+            }
+        }
+        clock && random && injections == fired && (fault.is_some() || injections == 0)
+    }
+}

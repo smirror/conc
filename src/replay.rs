@@ -1,11 +1,10 @@
 //! Opt-in, single-process musl save fixture. No general process tracing.
 use crate::artifact::digest;
-use crate::fault::{string_enum, Fault, Scenario, Target};
+use crate::fault::{Fault, Scenario, Target};
+use crate::save_trace::{Event, Hashes, Trace, FORMAT};
 use crate::Run;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Write},
@@ -18,7 +17,6 @@ const USAGE: &str =
     "Usage: tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
        tera replay ROOTFS TRACE [--scenario FILE]";
-const FORMAT: &str = "conc.save.v2";
 const PROGRAM: &str = "/bin/save";
 const TEMP: &str = "/data/value.tmp";
 const FILES: [&str; 3] = ["/data/value", "/data/attempt", TEMP];
@@ -139,41 +137,6 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-enum Event {
-    Clock {
-        seconds: u32,
-    },
-    Rand {
-        byte: u8,
-    },
-    Write {
-        size: u64,
-        result: i64,
-        injected: bool,
-    },
-    Unexpected {
-        request: char,
-        size: u64,
-    },
-}
-
-type Hashes = BTreeMap<String, Option<String>>;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Trace {
-    format: String,
-    initial: Hashes,
-    #[serde(deserialize_with = "string_enum")]
-    target: Target,
-    scenario: Option<Scenario>,
-    events: Vec<Event>,
-    code: u8,
-    output: Hashes,
-}
-
 impl Trace {
     // Build the tape only from typed synthetic values, never raw environment strings.
     fn tape(&self) -> io::Result<OsString> {
@@ -277,7 +240,7 @@ pub(crate) fn replay(request: Run, path: &Path) -> io::Result<u8> {
 
 fn replay_checked(request: Run, path: &Path, expected: Option<Scenario>) -> io::Result<u8> {
     let trace: Trace = serde_json::from_reader(File::open(path)?)?;
-    if trace.format != FORMAT || trace.target != trace.scenario.map_or(Target::Temp, |s| s.target) {
+    if !trace.supported() {
         return Err(io::Error::other("unsupported replay format or target"));
     }
     if expected.is_some() && expected != trace.scenario {

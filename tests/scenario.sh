@@ -50,7 +50,7 @@ chmod 700 "$fixture/data"
 policy='"audit":true,"config":{"timeout_ms":3000,"access":{"read":["/input"],"write":["/data"],"execute":["/bin","/lib"]},"limits":{"parent":"/sys/fs/cgroup/record-audit","memory_bytes":67108864}}'
 cat > "$work/audited" <<JSON
 {"count":1,"parallel":2,"cases":[
- {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"expect":{"exit":0,"fired_count":0}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"expect":{"exit":0,"fired_count":0,"changes":[{"path":"data/attempt","kind":"added"},{"path":"data/value","kind":"modified"}]}},
  {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"ENOSPC","count":1},"expect":{"exit":28,"fired_count":1}}
 ]}
 JSON
@@ -61,9 +61,34 @@ for id in 0001 0002; do
     grep -q '"matched":true' "$work/verified-$id/result.json"
     grep -q '"replay_match":true' "$work/verified-$id/stdout"
 done
+# Only the case inputs change; the trace and every recorded digest are intact.
+invalid=0
+for field in seconds byte fault; do
+    id=0001
+    case "$field" in
+        seconds) edit='s/1700000000/1700000001/' ;;
+        byte) edit='s/"byte":42/"byte":43/' ;;
+        fault) id=0002; edit='s/ENOSPC/EIO/' ;;
+    esac
+    altered="$work/altered-$field"
+    cp -a "$work/capture" "$altered"
+    sed -i "$edit" "$altered/$id/case.json"
+    if cmp -s "$altered/$id/case.json" "$work/capture/$id/case.json"; then exit 1; fi
+    comparison=0; replay=0
+    run compare "$altered" "$altered" > /dev/null 2> "$work/cmp-err" || comparison=$?
+    run replay "$fixture" "$altered" "$id" "$work/replay-$field" > /dev/null 2> "$work/replay-err" || replay=$?
+    echo "record mismatch $field: compare=$comparison replay=$replay"
+    if [ "$comparison" != 2 ] || [ "$replay" != 2 ] || [ -e "$work/replay-$field" ] ||
+       ! grep -q 'inconsistent recording' "$work/cmp-err" || ! grep -q 'inconsistent recording' "$work/replay-err"; then
+        invalid=1
+    fi
+done
+# Reverse the two expectations on the blocked side only.
+sed 's/\("changes":\[\)\({[^}]*}\),\({[^}]*}\)/\1\3,\2/' "$work/audited" > "$work/reordered"
+if cmp -s "$work/audited" "$work/reordered"; then exit 1; fi
 for denial in different unknown; do
     if [ "$denial" = different ]; then echo 33554432 > "$parent/memory.max"; else echo max > "$parent/memory.max"; chmod 000 "$fixture/input/file"; fi
-    expect test "$fixture" "$work/audited" "$work/blocked-$denial"
+    expect test "$fixture" "$work/reordered" "$work/blocked-$denial"
     [ "$code" = 1 ]
     expect replay "$fixture" "$work/capture" 0002 "$work/refused-$denial"
     [ "$code" = 1 ]
@@ -74,7 +99,12 @@ for denial in different unknown; do
     done
     expect compare "$work/capture" "$work/blocked-$denial"
     [ "$code" = 1 ]
+    kind=environment_changed
+    if [ "$denial" = unknown ]; then kind=audit_unknown; fi
+    echo "reordered assertions $denial: exit=$code $(grep -o '"kind":"[a-z_]*"' "$work/result" | tr '\n' ' ')"
+    if [ "$(grep -o "\"kind\":\"$kind\"" "$work/result" | wc -l)" -ne 2 ]; then invalid=1; fi
 done
+[ "$invalid" = 0 ]
 chmod 644 "$fixture/input/file"
 printf x >> "$work/capture/0002/audit.json"
 expect replay "$fixture" "$work/capture" 0002 "$work/corrupt-audit"

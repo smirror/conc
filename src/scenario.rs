@@ -181,6 +181,13 @@ pub(crate) fn verify_result(
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
     let expect = &case.expect;
+    // The case identity is independent of whether the application ran.
+    if let Some(changes) = spec["expect"]
+        .get_mut("changes")
+        .and_then(Value::as_array_mut)
+    {
+        changes.sort_by_key(Value::to_string);
+    }
     if case.audit && result["audit"]["outcome"] != "verified" {
         if result["matched"] != false
             || !matches!(result["exit"].as_u64(), Some(124 | 125))
@@ -201,10 +208,15 @@ pub(crate) fn verify_result(
     } else if result.get("termination").is_some() {
         return Err(invalid("unexpected termination evidence"));
     }
-    if let Some(n) = expect.fired_count {
+    if let (Some(inputs), Some(n)) = (&case.record, expect.fired_count) {
         let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
         let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;
-        if trace != event["trace"]
+        let recorded: crate::save_trace::Trace = serde_json::from_value(trace.clone())?;
+        let fired = result["fired_count"]
+            .as_u64()
+            .ok_or_else(|| invalid("missing fired_count"))?;
+        if !recorded.matches_capture(inputs.seconds, inputs.byte, case.fault, fired)
+            || trace != event["trace"]
             || result["application_exit"] != trace["code"]
             || result["files"] != trace["output"]
             || result["fired_count"] != event["fired_count"]
@@ -236,10 +248,6 @@ pub(crate) fn verify_result(
         if *stored != failures {
             return Err(invalid("inconsistent change_mismatches"));
         }
-        spec["expect"]["changes"]
-            .as_array_mut()
-            .unwrap()
-            .sort_by_key(Value::to_string);
     }
     if result["matched"] != matched {
         return Err(invalid("verdict contradicts observed result"));

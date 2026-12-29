@@ -16,6 +16,7 @@ mod plan;
 mod provenance;
 #[cfg(target_os = "linux")]
 mod replay;
+mod save_trace;
 mod scenario;
 #[cfg(target_os = "linux")]
 mod stream;
