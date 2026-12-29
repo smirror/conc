@@ -81,7 +81,8 @@ echo 'write controls: retries, early EIO, unselected value, one-byte tail: compa
 run compare "$work/capture" "$work/capture" | grep -q '"equal":true'
 invalid=0
 for field in seconds byte fault rule missing_rule extra_rule both_rules injection preserved contents missing_hash change_kind origin timeout memory no_limit access \
-             errno unknown_errno wrong_eio early late over_budget skipped short_result retry_size no_retry too_large wrong_size order dirty missing_loader changed_sample no_match attempt_bytes; do
+             errno unknown_errno wrong_eio early late over_budget skipped short_result retry_size no_retry too_large wrong_size order dirty missing_loader changed_sample no_match attempt_bytes \
+             premature_temp wrong_prefix extra_path touched_value; do
     source=$work/capture
     id=0001
     files=case.json
@@ -90,6 +91,27 @@ for field in seconds byte fault rule missing_rule extra_rule both_rules injectio
         # Keep the trace in stdout and both digests consistent. For rule
         # changes, also update the case and the rule passed to the recorder.
         no_match) files=stdout; edit='s/"replay_match":null,//' ;;
+        premature_temp|wrong_prefix)
+            # Sync output, branch diff, stdout and both digests. Only the
+            # program point contradicts this otherwise consistent new file.
+            id=0002; files='result.json trace.json stdout'
+            if [ "$field" = premature_temp ]; then source=$work/events; fi
+            empty=$(printf '' | sha256sum | cut -d' ' -f1)
+            edit="
+                s|\(\"output\":{[^}]*\"/data/value\.tmp\":\)null|\1\"$empty\"|
+                s|\(\"files\":{[^}]*\"/data/value\.tmp\":\)null|\1\"$empty\"|
+                s|\"changes\":{|\"changes\":{\"data/value.tmp\":\"added\",|
+                s|\"contents\":{|\"contents\":{\"data/value.tmp\":\"$empty\",|
+            " ;;
+        extra_path|touched_value)
+            source=$work/events; id=0002; files=result.json
+            path=data/other; kind=added
+            if [ "$field" = touched_value ]; then path=data/value; kind=modified; fi
+            hash=$(sha256sum "$fixture/data/value" | cut -d' ' -f1)
+            edit="
+                s|\"changes\":{|\"changes\":{\"$path\":\"$kind\",|
+                s|\"contents\":{|\"contents\":{\"$path\":\"$hash\",|
+            " ;;
         attempt_bytes)
             # EIO on the first attempt cannot leave a nonempty file.
             source=$work/events; id=0002; files='result.json trace.json stdout'

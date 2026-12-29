@@ -45,6 +45,19 @@ pub(crate) struct Trace {
     pub output: Hashes,
 }
 
+// Progress on the selected inode only. The value itself is never written:
+// when selected, neither the attempt nor the temp writes are on the tape.
+enum Progress {
+    Unobserved,
+    NotOpened,
+    Stopped(usize), // bytes written before an error or ordinary short write
+    Complete,
+}
+
+fn hash(text: &str) -> String {
+    crate::artifact::hex(&Sha256::digest(text))
+}
+
 impl Trace {
     pub fn supported(&self) -> bool {
         self.format == FORMAT && self.target == self.scenario.map_or(Target::Temp, |s| s.target)
@@ -84,7 +97,16 @@ impl Trace {
     pub fn matches_diff(&self, result: &serde_json::Value) -> bool {
         let changes = &result["changes"];
         let contents = &result["contents"];
+        // save.c cannot change any other path or touch the old value on
+        // failure. The adapter's private event log is removed before diff.
         self.output.len() == FILES.len()
+            && changes.as_object().is_some_and(|diff| {
+                diff.keys().all(|path| match path.as_str() {
+                    "data/attempt" | "data/value.tmp" => true,
+                    "data/value" => self.code == 0,
+                    _ => false,
+                })
+            })
             && FILES.iter().all(|&file| {
                 let path = &file[1..];
                 let (Some(before), Some(after)) = (self.initial.get(file), self.output.get(file))
@@ -130,52 +152,81 @@ impl Trace {
             return false;
         }
         let sample = format!("{seconds} sample={byte:02x}\n");
-        // Success implies both complete writes and rename. Even on failure,
-        // reaching a temp write implies that the attempt was fully written.
-        let digest = |text: &str| Some(crate::artifact::hex(&Sha256::digest(text)));
-        if self.code == 0 {
-            if self.output.get(TEMP) != Some(&None)
-                || self.output.get("/data/value") != Some(&digest(&format!("saved {sample}")))
-            {
-                return false;
-            }
-        } else if !self.preserved() {
-            return false;
-        }
         let line = sample.len() as u64;
         let requests: &[u64] = match self.target {
             Target::Attempt => &[line],
             Target::Temp => &[6, line], // "saved " then the sample line
             Target::Value => &[],       // replaced by rename, not write
         };
-        if !self.matches_writes(writes, requests, fired) {
+        self.progress(writes, requests, fired)
+            .is_some_and(|progress| self.matches_files(&sample, progress))
+    }
+
+    fn matches_files(&self, sample: &str, progress: Progress) -> bool {
+        use Progress::*;
+        let (Some(attempt), Some(temp)) = (self.output.get("/data/attempt"), self.output.get(TEMP))
+        else {
+            return false;
+        };
+        let saved = format!("saved {sample}");
+        let full_attempt = *attempt == Some(hash(sample));
+        if self.code == 0 {
+            return matches!(progress, Complete | Unobserved)
+                && full_attempt
+                && temp.is_none()
+                && self.output.get("/data/value") == Some(&Some(hash(&saved)));
+        }
+        if !self.preserved() {
             return false;
         }
-        let attempt = self.output.get("/data/attempt");
-        match (self.target, writes.last()) {
-            // The validated final request tells us how much of this ASCII
-            // line made it to disk, including any preceding short writes.
-            (Target::Attempt, Some(Event::Write { size, result, .. })) => {
-                let written = line - size + (*result).max(0) as u64;
-                attempt == Some(&digest(&sample[..written as usize]))
+        // save.c returns before opening temp if attempt did not finish.
+        // Only the temp write error path can return 28.
+        let before_temp = self.code == 1 && temp.is_none();
+        match (self.target, progress) {
+            (Target::Attempt, NotOpened) => before_temp && attempt.is_none(),
+            (Target::Attempt, Stopped(n)) => before_temp && *attempt == Some(hash(&sample[..n])),
+            (Target::Temp, NotOpened) => before_temp && possible_prefix(attempt, sample),
+            // A write error triggers unlink. If unlink itself fails, only
+            // the exact prefix written so far can remain. A later close or
+            // rename error instead leaves the entire temp file in place.
+            (Target::Temp, Stopped(n)) => {
+                full_attempt && temp.as_ref().is_none_or(|h| *h == hash(&saved[..n]))
             }
-            (Target::Temp, Some(_)) => attempt == Some(&digest(&sample)),
-            _ => self.code == 1 || attempt == Some(&digest(&sample)),
+            (Target::Temp, Complete) => {
+                self.code == 1 && full_attempt && *temp == Some(hash(&saved))
+            }
+            (Target::Attempt, Complete) | (Target::Value, Unobserved) => {
+                if !full_attempt {
+                    return self.target == Target::Value
+                        && before_temp
+                        && possible_prefix(attempt, sample);
+                }
+                // No temp events: either of the two writes can fail with
+                // ENOSPC before transferring bytes, or ordinary I/O can
+                // leave a prefix. No short writes are injected here.
+                if self.code == 28 {
+                    temp.as_ref()
+                        .is_none_or(|h| *h == hash("") || *h == hash("saved "))
+                } else {
+                    possible_prefix(temp, &saved)
+                }
+            }
+            _ => false,
         }
     }
 
-    fn matches_writes(&self, writes: &[Event], requests: &[u64], fired: u64) -> bool {
-        // An open can fail before any selected write. A successful save
-        // cannot omit one.
+    fn progress(&self, writes: &[Event], requests: &[u64], fired: u64) -> Option<Progress> {
         if writes.is_empty() {
-            let open_failed = self.code == 1
-                && (self.target != Target::Attempt
-                    || self.output.get("/data/attempt") == Some(&None));
-            return fired == 0 && (requests.is_empty() || open_failed);
+            return (fired == 0).then_some(if requests.is_empty() {
+                Progress::Unobserved
+            } else {
+                Progress::NotOpened
+            });
         }
         let mut requests = requests.iter().copied();
         let mut left = requests.next();
         let mut injections = 0;
+        let mut written = 0;
         for (i, event) in writes.iter().enumerate() {
             let Event::Write {
                 size,
@@ -183,10 +234,10 @@ impl Trace {
                 injected,
             } = *event
             else {
-                return false;
+                return None;
             };
             if Some(size) != left {
-                return false;
+                return None;
             }
             // adapter.c counts attempts, including retries. A one-byte tail
             // advances the position but does not spend a short-write token.
@@ -196,18 +247,19 @@ impl Trace {
                     && (rule.fault != Fault::ShortWrite || size > 1)
             });
             if injected != fire.is_some() {
-                return false;
+                return None;
             }
             if let Some(rule) = fire {
                 injections += 1;
                 // Negative Linux errno values on the wire, not host errno.
                 match (rule.fault, result) {
                     (Fault::ShortWrite, 1) => {
+                        written += 1;
                         left = Some(size - 1);
                         continue;
                     }
                     (Fault::Enospc, -28) | (Fault::Eio, -5) => (),
-                    _ => return false,
+                    _ => return None,
                 }
             }
             // Ordinary partial writes and errors are not retried by save.c.
@@ -217,13 +269,25 @@ impl Trace {
                 } else {
                     1
                 };
-                return (-4095..size as i64).contains(&result)
+                return ((-4095..size as i64).contains(&result)
                     && self.code == code
                     && i + 1 == writes.len()
-                    && injections == fired;
+                    && injections == fired)
+                    .then(|| Progress::Stopped(written + result.max(0) as usize));
             }
+            written += size as usize;
             left = requests.next();
         }
-        left.is_none() && injections == fired && !(self.target == Target::Temp && self.code == 28)
+        (left.is_none() && injections == fired).then_some(Progress::Complete)
     }
 }
+
+// Unselected writes aren't on the tape. These fixed ASCII records are at
+// most 27 bytes long, so check all possible lengths of a partial write.
+fn possible_prefix(file: &Option<String>, text: &str) -> bool {
+    file.as_ref()
+        .is_none_or(|h| (0..=text.len()).any(|n| *h == hash(&text[..n])))
+}
+
+#[cfg(test)]
+mod tests;
