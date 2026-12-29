@@ -1,4 +1,4 @@
-# シナリオの実行と結果の比較（M8・M15〜M16・M18〜M20）
+# シナリオの実行と結果の比較（M8・M15〜M16・M18〜M24）
 
 初めての実行には [BusyBox で容量不足を比較する例](runtime.md#容量不足を比較する) を使う。以下は保存アプリの記録・再生も含む例。比較だけなら [実行前後のレポートを比較する](#m16--実行前後のレポートを比較する) へ。
 
@@ -74,7 +74,7 @@ tera scenario compare before after
 
 各ケースの `command` と同じ階層に `"name":"copy-small"` のような名前を指定すると、並べ替えても同じ名前・同じ反復番号どうしを比較できる。名前は完全一致。全件指定または全件省略とし、空文字列・前後の空白・制御文字・重複は禁止。名前をファイルパスに使わない。名前の変更は削除と追加になる。
 
-`summary.json` は `format_version: 2` と1反復の件数 `case_count` を保存する。4桁の連番を `case_count` 件ずつ区切り、反復を1から数える。反復間のケース定義が違えば拒否する。名前付きの差分には `name`、`repetition`、`before_id`、`after_id` が付く。`diff` と `replay` には引き続き4桁の ID を渡す。
+`summary.json` は `format_version: 3`（M19〜M20 は 2）と1反復の件数 `case_count` を保存する。4桁の連番を `case_count` 件ずつ区切り、反復を1から数える。反復間のケース定義が違えば拒否する。名前付きの差分には `name`、`repetition`、`before_id`、`after_id` が付く。`diff` と `replay` には引き続き4桁の ID を渡す。
 
 版なしの既存レポートは旧版として、新しい無名レポートと連番で比較できる。未知の版、重複や混在、名前付きと無名の比較は終了2。両側で名前を付け直してから基準レポートを取り直す。
 
@@ -84,9 +84,51 @@ tera scenario compare before after
 
 - `audit.json` にホスト PID、各項目の要求・観測値、判定、根拠となるパスやエラーを保存する。`summary.json` の `audit_sha256` で照合する。PID や参照先が違うだけで差分にならないよう、`result.json` には `audit.outcome` と項目別の `audit.checks` を記録する。起動拒否時の監督プロセスの標準エラーはダイジェストを検査するが、実行間比較には使わない。
 - 指定した上限だけを観測する。例えば `config.limits.memory_bytes` が 64 MiB でも、親 cgroup が 32 MiB なら `memory.max` は `different`。`compare` では前後の値を `checks` に示し、`environment_changed` として扱う。読み取り権限の確認に失敗するなど、どちらかの監査が確認不能で内容が異なる場合は `audit_unknown`。いずれもアプリの回帰数には含めない。
-- `record`・`replay` と監査の併用はできない。`service` の監査には `access` が必要で、遅延・DNS は未対応。これらの組み合わせは事前検査で拒否する。監査は実行中の状態を保証しない。
+- `record`・`replay` は [保存操作の監査](#記録再生時の監査m23) に対応する。`service` の監査には `access` が必要で、遅延・DNS は未対応。これらの組み合わせは事前検査で拒否する。監査は実行中の状態を保証しない。
 
 `python3 -B tests/vm.py audit` で、親の上限だけを変えた実験、権限不足、実際のアプリ失敗、期限超過と割り込み後の回収を検証する。
+
+### 判定の再検査と実行条件（M20.1・M21）
+
+比較時は概要と結果の `matched` が一致していても、終了値、標準出力の期待値、ファイル検査、記録時の発火回数とアプリ終了値を照合する。矛盾は終了2。`expect.changes` は順不同。コマンド引数やイベント順は変えない。
+
+形式3の各試行の `origin` は OS・カーネル・アーキテクチャ、`tera` の版と実行ファイルの SHA-256、アプリ本体と初期ツリーの SHA-256 を記録する。変更されない信頼済みベースを使う。開始前にファイルを読むため、大きなツリーは準備に時間がかかる。
+
+- `application`：絶対パスで指定した通常ファイル本体のバイト列。リンクはたどらず、対象を特定できない場合は `application_unknown`。シェルを指定した場合はシェル本体であり、スクリプトは入力側。
+- `inputs`：実行ファイル本体以外の相対パス、種別・モード、通常ファイルの内容、リンクの参照先表記。時刻、所有者、拡張属性、外部入力は含めない。全環境の同一性を保証しない。
+- `runtime` と `platform`：`tera` 自体と実行環境の違い。旧形式では `unknown` とし、由来の確認済み扱いにはしない。
+
+`compare` はこれらを `provenance` に項目名と試行IDで表示し、ファイルの中身は出さない。識別できた差は通常比較の終了1に含めるが、旧版の情報欠落だけでは従来の結果判定を変えない。`--regressions-only` は従来どおり期待値の合否で判定する。**入力が異なる結果を CI で採用したくない場合**は次のようにする。
+
+```sh
+tera scenario compare --regressions-only --same-inputs before after
+```
+
+この場合、アプリだけの変更は許容し、入力・環境・ランタイムの変更や識別情報の欠落は終了2とする。変更内容はオプションなしで調べる。
+
+### メモリ不足と強制終了（M22）
+
+[実行例](../examples/termination.json) は同じ `/load` を通常・メモリ不足・強制終了・期限超過の4条件で試す。`python3 -B tests/vm.py termination` で [負荷処理](../tests/termination.sh) を含めてオフライン VM 内で実行できる。ホストや共有 cgroup では実行しない。
+
+- `"termination":{"kind":"oom"}`：`config.limits.memory_bytes` が必須。負荷を発生させるのはアプリ側。専用 cgroup の `memory.events.local` の `oom_kill` 増加とシグナル9の両方を要求する。
+- `"termination":{"kind":"kill","after_ms":100}`：監督ループ開始後に、専用 pidfd を通じて当該試行の PID 1 にだけ SIGKILL を送る。指定値は正で `timeout_ms` 未満とする。期限は初期化・監査も含み、先に切れた場合は注入成功にしない。
+- どちらも `expect.exit: 137` の通常コマンド専用。自発的な終了137だけでは不合格。`observation.json` と `result.json` の `termination` に `signal`、`injected`、`timed_out`、`oom_kill` を残す。カウンター不明は `null` で、OOM を立証できないときは正常な試行として扱わない。
+
+### 記録・再生時の監査（M23）
+
+`/bin/save` のケースに `"audit":true` を付けると、記録と再生の両方で別々の `audit.json` を作る。`access` を使う場合は `/bin` と `/lib` の実行、`/data` の読み書きを許可する。`scenario replay` には完了した元レポート一式が必要。元の記録と監査を照合した後、復元先でも起動直前に制約を確認する。不一致・確認不能なら起動せず、成功した記録として扱わない。単独の `record` と `replay` では `--config FILE` の直後、トレースパスの前に `--audit NEW_FILE` を置く。
+
+### 実行中の測定（M24）
+
+通常コマンドに `"monitor":true` を付けると、監督ループで約20 ms ごとに最大512点を `samples.json` に保存する。`elapsed_us` は監督開始からの相対時刻。上限到達後に観測を打ち切ると `truncated` が真になる。短時間実行は0〜1点のこともある。起動前に監査が拒否された場合は測定しない。`record` との併用は非対応。
+
+| 項目 | 観測対象 |
+|---|---|
+| `cpu_usage_us` | 専用 cgroup の `cpu.stat` の `usage_usec`（累積 CPU 時間） |
+| `memory_bytes` | 専用 cgroup の `memory.current`（観測時点のメモリ使用量） |
+| `rchar_bytes` / `wchar_bytes` | PID 1 の `/proc/PID/io` の `rchar` / `wchar`（論理入出力。物理ディスク転送量ではない） |
+
+専用 cgroup がない場合や取得できない項目は `null`。CPU とメモリも見る場合は `limits.memory_bytes` を設定し、親に必要なコントローラーを用意する。測定差は機能の回帰に含めず、比較時は概要の `samples_sha256` を照合する。`python3 -B tests/vm.py monitor` で低負荷・CPU負荷・ファイルコピーを比較する。
 
 ### CI で新しい回帰だけを検出する
 

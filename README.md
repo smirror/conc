@@ -17,6 +17,7 @@ cargo build --locked
 ./target/debug/tera --help
 ./target/debug/tera explain ./rootfs -- /bin/busybox ps
 ./target/debug/tera scenario check examples/scratch.json
+./target/debug/tera scenario check examples/termination.json
 ```
 
 `explain` は、どの名前空間を分離し、どこをルートにするかを理由付きで表示します。`plan` に置き換えると JSON になります。どちらもアプリを起動しません。`scenario check` はシナリオの設定と期待値の組み合わせを検査します。`runtime_checked: false` は、実行環境の検査をまだ行っていないという意味です。
@@ -38,12 +39,16 @@ cargo build --locked
 
 `compare` は macOS でも利用できます。アプリを再実行せず、完成したレポートを読み取ります。名前付きのケースは並べ替えても同じ名前と反復番号で比較します。実効上限が変わったときは `environment_changed`、監査で確認できない項目が生じたときは `audit_unknown` とし、アプリの回帰と区別します。[判定・終了値と CI での使い方](docs/scenarios.md#m16--実行前後のレポートを比較する)
 
+アプリだけを差し替えて検査するときは `tera scenario compare --regressions-only --same-inputs BEFORE AFTER` を使います。初期入力・ランタイム・環境が変わった場合や旧版で確認できない場合は終了2になります。
+
 ## 目的別の入口
 
 | 目的 | ガイド |
 |---|---|
 | 起動・資源制限・権限を確認する | [実行と監査](docs/runtime.md) / [入力と出力の分離](docs/access.md) |
 | 通常系と障害系を並べて試す | [シナリオと期待値](docs/scenarios.md) / [Python・Node.js・Rust の実例](docs/apps.md) |
+| OOM と強制終了を区別して CPU・メモリ・I/O を測る | [障害設定](docs/scenarios.md#メモリ不足と強制終了m22) / [測定項目](docs/scenarios.md#実行中の測定m24) |
+| VM 停止後に受注集計を再開する | [協調型アプリの保存と復元](docs/checkpoint.md#永続チェックポイントm25) |
 | 失敗した処理の入力を再生する | [保存操作](docs/replay.md) / [ファイル読み取り](docs/stream.md) |
 | 同じ状態から複数の処理を試す | [ファイルだけを分岐](docs/branches.md) / [実行途中のメモリも復元](docs/checkpoint.md) |
 | コードの修正候補を比較する | [模擬試行](docs/trials.md) / [実モデルでの並列修正](docs/agents.md) |

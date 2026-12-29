@@ -1,0 +1,36 @@
+{
+  "count": 1,
+  "parallel": 2,
+  "cases": [
+    {
+      "name": "normal",
+      "monitor": true,
+      "command": ["/bin/busybox", "sh", "/load"],
+      "config": {"timeout_ms": 5000, "limits": {"memory_bytes": 134217728}},
+      "expect": {"exit": 0}
+    },
+    {
+      "name": "oom",
+      "monitor": true,
+      "termination": {"kind": "oom"},
+      "command": ["/bin/busybox", "sh", "/load"],
+      "config": {"timeout_ms": 5000, "limits": {"memory_bytes": 8388608}},
+      "expect": {"exit": 137}
+    },
+    {
+      "name": "kill",
+      "monitor": true,
+      "termination": {"kind": "kill", "after_ms": 100},
+      "command": ["/bin/busybox", "sh", "/load"],
+      "config": {"timeout_ms": 5000, "limits": {"memory_bytes": 134217728}},
+      "expect": {"exit": 137}
+    },
+    {
+      "name": "deadline",
+      "monitor": true,
+      "command": ["/bin/busybox", "sh", "/load"],
+      "config": {"timeout_ms": 100, "limits": {"memory_bytes": 134217728}},
+      "expect": {"exit": 124}
+    }
+  ]
+}

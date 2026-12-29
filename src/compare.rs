@@ -276,12 +276,14 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     }
     let mut differences = Vec::new();
     let mut provenance = Vec::new();
+    let mut origin_changed = false;
     for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (left.get(key), right.get(key));
         if let (Some(a), Some(b)) = (before, after) {
             let changes = match (&a.origin, &b.origin) {
                 (Some(x), Some(y)) => {
                     let mut changes = x.changes(y);
+                    origin_changed |= !changes.is_empty();
                     if x.application_sha256.is_none() || y.application_sha256.is_none() {
                         changes.push("application_unknown");
                     }
@@ -327,14 +329,7 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     {
         return Err(invalid("different trial sets or case definitions; compare without --regressions-only for details"));
     }
-    let equal = differences.is_empty()
-        && !provenance.iter().any(|p| {
-            p["fields"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|k| k != "unknown" && k != "application_unknown")
-        });
+    let equal = differences.is_empty() && !origin_changed;
     let regressions = differences
         .iter()
         .filter(|d| d["kind"] == "regression")

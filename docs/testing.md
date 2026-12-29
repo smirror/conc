@@ -43,18 +43,23 @@ cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D wa
 | 分岐と保存 | `branches replay trials` | 全コピーとの実測比較、10回の再生、成功差分だけの抽出 |
 | シナリオと比較 | `scenario` | 期待外れ、破損、回帰・改善、名前と反復の対応、旧版互換 |
 | 試行単位の監査 | `audit` | サンプル実行、親上限による拒否、権限不明、アプリの失敗、割り込み後の回収 |
+| 終了原因と資源測定 | `termination monitor` | OOM と指定時刻の強制終了、実行中の CPU・メモリ・論理 I/O、異常時の回収 |
 | 外部入力・途中からの復元 | `stream checkpoint` | 入力変更後の再生、履歴を再読せず受注集計を継続 |
 | OCI と実 shim | `oci containerd` | 操作、未対応設定の拒否、終了値・削除の一致 |
 
 ## 3. 全スイートを確認する
 
-既存の 12＋4 スイートと追加の `audit`を実行し、OCI の上流既定入力は別途確認する。通常の `containerd` 試験は BusyBox 用に生成入力を変更するので、[上流既定入力の結果](oci-tests.md) と混同しない。
+既存17スイートと `termination`・`monitor`、別起動での永続復元試験を実行し、OCI の上流既定入力は別途確認する。通常の `containerd` 試験は BusyBox 用に生成入力を変更するので、[上流既定入力の結果](oci-tests.md) と混同しない。
 
 ```sh
 python3 -B tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
 python3 -B tests/vm.py scenario apps stream checkpoint audit
+python3 -B tests/vm.py termination monitor
+python3 -B tests/persistent.py
 python3 -B tests/vm.py --upstream-defaults containerd
 ```
+
+`tests/persistent.py` は一時 VM を順番に2回起動する。実際の起動 ID とアプリの識別値、2通りの継続結果のハッシュ、失敗対照の終了値を確認する。テスト用保存物は終了時に破棄し、外部には送信しない。[保存・復元の契約](checkpoint.md#永続チェックポイントm25) も参照。
 
 ## 4. VM 隔離と実モデルの試験
 

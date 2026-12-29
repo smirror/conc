@@ -10,14 +10,8 @@ cp "$2" "$base/bin/busybox"
 echo original > "$base/data/value"
 echo +memory > /sys/fs/cgroup/cgroup.subtree_control
 run() { "$tera" scenario "$@"; }
-cat > "$work/load" <<'JSON'
-{"count":1,"parallel":2,"cases":[
- {"command":["/bin/busybox","sh","/load"],"config":{"timeout_ms":5000,"limits":{"memory_bytes":134217728}},"expect":{"exit":0}},
- {"command":["/bin/busybox","sh","/load"],"termination":{"kind":"oom"},"config":{"timeout_ms":5000,"limits":{"memory_bytes":8388608}},"expect":{"exit":137}},
- {"command":["/bin/busybox","sh","/load"],"termination":{"kind":"kill","after_ms":100},"config":{"timeout_ms":5000,"limits":{"memory_bytes":134217728}},"expect":{"exit":137}},
- {"command":["/bin/busybox","sh","/load"],"config":{"timeout_ms":100,"limits":{"memory_bytes":134217728}},"expect":{"exit":124}}
-]}
-JSON
+cp /tests/termination.json "$work/load"
+run check "$work/load"
 cat > "$base/load" <<'SH'
 echo started
 echo temporary > /data/value
