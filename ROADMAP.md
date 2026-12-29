@@ -2,6 +2,21 @@
 
 [初めて使う](README.md) · [目的別ガイド](docs/README.md) · [工程ごとの検証範囲](docs/milestones.md) · [テスト手順](docs/testing.md)
 
+## M26〜M34：当初の7テーマと追跡先
+
+[当初の7テーマ](https://github.com/smirror/terrarium/blob/c71b79c9814281777b5fb3459d0ceb382f2c5edf/README.md)のうち、Linux カーネル機能の活用・実行過程の説明・実行環境の検証は M26〜M28、決定性と再現性は M28〜M29、高速な複製と分岐は M30〜M31、明示的な権限は M32、AI Agent の試行環境は M34 で進める。OCI・containerd は独立した互換性の工程。以下は受け入れ条件の要約であり、実装済みの範囲や未実施の試験は各 Issue を参照する。
+
+| 工程 | 今回確認すること | 試験 |
+|---|---|---|
+| [M26・M27 #35](https://github.com/smirror/terrarium/issues/35) | 動作中の実効上限と起動前の HTTP 最小遅延を区別 | `monitor`・`audit` |
+| [M28 #36](https://github.com/smirror/terrarium/issues/36) | 隔離 DNS の応答・不一致・不明、HTTP 障害の発火 | VM 内蔵サービスの対照 |
+| [M29 #37](https://github.com/smirror/terrarium/issues/37) | `read`・`pread` 以外の入力経路と旧記録の再生 | `stream` |
+| [M30 #38](https://github.com/smirror/terrarium/issues/38) | `awk` 以外のアプリを改造せず途中保存・再開 | 連続実行との照合 |
+| [M31 #39](https://github.com/smirror/terrarium/issues/39) | CLI から VM を分岐し、一致・差異・未完了を判定 | QEMU で分岐と回収 |
+| [M32 #40](https://github.com/smirror/terrarium/issues/40) | 使い捨て VM での権限・資源制約を追加 | 許可・拒否・適用不能と再起動 |
+| [M33 #41](https://github.com/smirror/terrarium/issues/41) | OCI 対応範囲を広げ、未対応設定は拒否 | 単体・実 shim・上流既定入力 |
+| [M34 #42](https://github.com/smirror/terrarium/issues/42) | 制約付き並列試行で合格した修正だけを取り出す | 実ローカルモデル、全失敗・中断対照 |
+
 ## M26〜M27：起動時に確認した条件と実行中の制約を区別する
 
 | 工程 | 実装内容 | 確認方法 |
