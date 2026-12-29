@@ -1,6 +1,7 @@
 //! Offline comparison of completed `scenario test` reports. Never run a command
 //! from a report, or resolve any path described by the workload itself.
 use crate::artifact::{digest, input, present};
+use crate::provenance::ReportBase;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -51,7 +52,7 @@ fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
+fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err(invalid("expected a real trial directory"));
     }
@@ -112,7 +113,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     {
         return Err(invalid("missing or inconsistent recording"));
     }
-    crate::scenario::verify_result(dir, &mut case, &mut result, trial.origin.as_ref())?;
+    crate::scenario::verify_result(dir, &mut case, &mut result, trial.origin.as_ref(), base)?;
     Ok(Entry {
         origin: trial.origin.clone(),
         id: trial.id.clone(),
@@ -136,6 +137,7 @@ fn read_report(root: &Path) -> io::Result<Report> {
     // Trial directories always use the numeric id, never a user-provided name.
     summary.trials.sort_by(|a, b| a.id.cmp(&b.id));
     let mut entries = Report::new();
+    let mut base = ReportBase::default();
     let mut first = Vec::new();
     let mut named = None;
     for (i, trial) in summary.trials.into_iter().enumerate() {
@@ -148,8 +150,8 @@ fn read_report(root: &Path) -> io::Result<Report> {
         if *id != format!("{:04}", i + 1) {
             return Err(invalid("expected unique consecutive four-digit trial IDs"));
         }
-        let entry =
-            load(&root.join(id), &trial).map_err(|e| invalid(&format!("trial {id}: {e}")))?;
+        let entry = load(&root.join(id), &trial, &mut base)
+            .map_err(|e| invalid(&format!("trial {id}: {e}")))?;
         let name = entry.case.get("name");
         if named
             .replace(name.is_some())
@@ -172,6 +174,9 @@ fn read_report(root: &Path) -> io::Result<Report> {
         if entries.insert(key, entry).is_some() {
             return Err(invalid("duplicate case name and repetition"));
         }
+    }
+    if !base.consistent() {
+        return Err(invalid("inconsistent recording and application origin"));
     }
     Ok(entries)
 }

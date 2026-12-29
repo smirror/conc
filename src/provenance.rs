@@ -1,5 +1,10 @@
 //! Stable identifiers, independent of trial directories, clocks and host PIDs.
+use crate::save_trace::Hashes;
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub(crate) struct Origin {
@@ -23,15 +28,20 @@ impl Origin {
             && self.application_sha256.as_deref().is_none_or(valid_digest)
     }
 
+    fn same_platform(&self, next: &Self) -> bool {
+        self.os == next.os && self.kernel == next.kernel && self.architecture == next.architecture
+    }
+
+    fn same_runtime(&self, next: &Self) -> bool {
+        self.runtime == next.runtime && self.runtime_sha256 == next.runtime_sha256
+    }
+
     pub fn changes(&self, next: &Self) -> Vec<&'static str> {
         let mut changes = Vec::new();
-        if self.os != next.os
-            || self.kernel != next.kernel
-            || self.architecture != next.architecture
-        {
+        if !self.same_platform(next) {
             changes.push("platform");
         }
-        if self.runtime != next.runtime || self.runtime_sha256 != next.runtime_sha256 {
+        if !self.same_runtime(next) {
             changes.push("runtime");
         }
         if self.application_sha256 != next.application_sha256 {
@@ -41,6 +51,51 @@ impl Origin {
             changes.push("inputs");
         }
         changes
+    }
+}
+
+// One scenario test invocation uses one immutable base. The input hash
+// excludes the executable, so only compare entire origins for the same path.
+#[derive(Default)]
+pub(crate) struct ReportBase {
+    commands: BTreeMap<PathBuf, Origin>,
+    initial: Option<Hashes>,
+}
+
+impl ReportBase {
+    pub fn observe(&mut self, program: &str, origin: &Origin) -> bool {
+        let path = Path::new(program);
+        if let Some(previous) = self.commands.get(path) {
+            return previous == origin;
+        }
+        if let Some(first) = self.commands.values().next() {
+            if !first.same_platform(origin) || !first.same_runtime(origin) {
+                return false;
+            }
+        }
+        self.commands.insert(path.to_owned(), origin.clone());
+        true
+    }
+
+    // Even old reports without origins have the same initial hashes in
+    // every save trace, regardless of repetition, fault or assertion.
+    pub fn recording(&mut self, initial: Hashes) -> bool {
+        if let Some(first) = &self.initial {
+            return *first == initial;
+        }
+        self.initial = Some(initial);
+        true
+    }
+
+    // Check after all trials: a command may precede the first recording.
+    pub fn consistent(&self) -> bool {
+        self.initial.as_ref().is_none_or(|initial| {
+            initial.iter().all(|(path, hash)| {
+                self.commands
+                    .get(Path::new(path))
+                    .is_none_or(|origin| origin.application_sha256 == *hash)
+            })
+        })
     }
 }
 

@@ -37,6 +37,85 @@ run replay "$base" "$out" 0002 "$work/replayed" > "$work/result"
 grep -q '"exit":28' "$work/result"
 grep -q '"replay_match":true' "$work/replayed/stdout"
 grep -Fq '"change_mismatches":[]' "$work/replayed/result.json"
+# One immutable BASE across two repetitions, two save cases and busybox.
+# Different commands exclude different files from the input digest.
+run compare --regressions-only --same-inputs "$out" "$out" | grep -q '"equal":true'
+old=$work/old-recording
+cp -a "$out" "$old"
+sed -i 's/"format_version":3/"format_version":2/;s/"origin":{[^}]*},//g' "$old/summary.json"
+run compare "$old" "$old" | grep -Fq '"fields":["unknown"]'
+expect compare --regressions-only --same-inputs "$old" "$old"
+[ "$code" = 2 ]
+run replay "$base" "$old" 0004 "$work/old-replayed" >/dev/null
+grep -q '"replay_match":true' "$work/old-replayed/stdout"
+echo 'base controls: mixed commands and repeated cases OK; legacy unknown, strict=2, replay OK'
+invalid=0
+for field in adapter loader value old_adapter inputs_sha256 application_sha256 record_app unknown_app missing_origin runtime runtime_sha256 kernel architecture os other_case common_file; do
+    source=$out; id=0004
+    if [ "$field" = old_adapter ]; then source=$old; fi
+    altered=$work/base-$field
+    cp -a "$source" "$altered"
+    hash=$(printf different | sha256sum | cut -d' ' -f1)
+    case "$field" in
+        common_file)
+            # The two application hashes now agree with each other, but
+            # contradict the same path in every save trace.
+            for n in 0003 0006; do
+                sed -i 's|/bin/busybox|/lib/conc-test.so|' "$altered/$n/case.json"
+            done ;;
+        adapter|old_adapter|loader|value)
+            path=/lib/conc-test.so
+            if [ "$field" = loader ]; then path=/lib/ld-musl-aarch64.so.1; id=0002; fi
+            if [ "$field" = value ]; then path=/data/value; fi
+            for file in trace.json stdout; do
+                sed -i "s|\(\"initial\":{[^}]*\"$path\":\"\)[a-f0-9]*|\1$hash|" "$altered/$id/$file"
+                if cmp -s "$source/$id/$file" "$altered/$id/$file"; then exit 1; fi
+                digest=$(sha256sum "$altered/$id/$file" | cut -d' ' -f1)
+                sed -i "s/\"${file%.json}_sha256\":\"[a-f0-9]*\"/\"${file%.json}_sha256\":\"$digest\"/" "$altered/$id/result.json"
+            done ;;
+        *)
+            key=$field; replacement=\"$hash\"
+            case "$field" in
+                application_sha256) id=0006 ;;
+                record_app) key=application_sha256 ;;
+                unknown_app) id=0006; key=application_sha256; replacement=null ;;
+                other_case) id=0002; key=inputs_sha256 ;;
+                runtime|runtime_sha256|kernel|architecture|os) id='000[36]' ;;
+            esac
+            if [ "$field" = missing_origin ]; then
+                edit="s/\(\"id\":\"$id\",\"matched\":true,\)\"origin\":{[^}]*},/\1/"
+            else
+                edit="s/\(\"id\":\"$id\"[^}]*\"$key\":\)\"[^\"]*\"/\1$replacement/g"
+            fi
+            sed -i "$edit" "$altered/summary.json"
+            if cmp -s "$source/summary.json" "$altered/summary.json"; then exit 1; fi ;;
+    esac
+    comparison=0; strict=0; replay=0; created=no
+    run compare "$altered" "$altered" >/dev/null 2>"$work/err" || comparison=$?
+    run compare --regressions-only --same-inputs "$altered" "$altered" >/dev/null 2>"$work/err" || strict=$?
+    # Reject the altered trial and even an intact sibling before execution.
+    if [ "$field" = adapter ]; then
+        expect replay "$base" "$altered" "$id" "$work/direct-$field"
+        direct=no
+        if [ -e "$work/direct-$field" ]; then direct=yes; fi
+        echo "altered trial replay=$code output=$direct"
+        if [ "$code/$direct" != 2/no ]; then invalid=1; fi
+    fi
+    run replay "$base" "$altered" 0001 "$work/from-$field" >/dev/null 2>"$work/err" || replay=$?
+    if [ -e "$work/from-$field" ]; then created=yes; fi
+    echo "base mismatch $field: compare=$comparison strict=$strict replay=$replay output=$created"
+    case "$field" in
+        adapter|old_adapter|loader|value) reason='inconsistent recording' ;;
+        common_file) reason='inconsistent recording and application origin' ;;
+        missing_origin) reason='missing or invalid origin' ;;
+        *) reason='inconsistent origin within report' ;;
+    esac
+    if [ "$comparison/$strict/$replay/$created" != 2/2/2/no ] || ! grep -q "$reason" "$work/err"; then
+        cat "$work/err"
+        invalid=1
+    fi
+done
+[ "$invalid" = 0 ] || exit 1
 # Require the same pre-exec checks at capture and at replay.
 parent=/sys/fs/cgroup/record-audit
 mkdir "$parent"
@@ -150,7 +229,8 @@ for field in seconds byte fault rule missing_rule extra_rule both_rules injectio
         contents) files=result.json; edit='s|"data/value":"[a-f0-9]\{64\}"|"data/value":"0000000000000000000000000000000000000000000000000000000000000000"|' ;;
         missing_hash) files=result.json; edit='s|,"data/value":"[a-f0-9]\{64\}"||' ;;
         change_kind) files=result.json; edit='s|"data/value":"modified"|"data/value":"added"|' ;;
-        origin) files=../summary.json; edit='s/"application_sha256":"[a-f0-9]\{64\}"/"application_sha256":"0000000000000000000000000000000000000000000000000000000000000000"/' ;;
+        # Change both cases together to isolate the trace/origin check.
+        origin) files=../summary.json; edit='s/"application_sha256":"[a-f0-9]\{64\}"/"application_sha256":"0000000000000000000000000000000000000000000000000000000000000000"/g' ;;
         *)
             # Keep case.config == config.json to isolate the receipt check.
             files='case.json config.json'

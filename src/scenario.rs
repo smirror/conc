@@ -194,11 +194,15 @@ pub(crate) fn verify_result(
     spec: &mut serde_json::Value,
     result: &mut serde_json::Value,
     origin: Option<&crate::provenance::Origin>,
+    base: &mut crate::provenance::ReportBase,
 ) -> io::Result<()> {
     use crate::artifact::{input, present};
     use serde_json::Value;
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
+    if origin.is_some_and(|origin| !base.observe(&case.command[0], origin)) {
+        return Err(invalid("inconsistent origin within report"));
+    }
     checks::verify_diff(result)?;
     // The recorder writes its rule before the audit can block execution.
     let rule = dir.join("rule.json");
@@ -264,10 +268,6 @@ pub(crate) fn verify_result(
         let status = if not_fired { 3 } else { recorded.code };
         if !recorded.matches_capture(inputs.seconds, inputs.byte, case.fault, fired)
             || !recorded.matches_diff(result)
-            || origin.is_some_and(|o| {
-                o.application_sha256.is_none()
-                    || o.application_sha256.as_deref() != trace["initial"]["/bin/save"].as_str()
-            })
             || result["exit"] != status
             || trace != event["trace"]
             || trace != serde_json::to_value(&recorded)?
@@ -277,6 +277,7 @@ pub(crate) fn verify_result(
             || result["application_exit"] != trace["code"]
             || result["files"] != trace["output"]
             || result["fired_count"] != event["fired_count"]
+            || !base.recording(recorded.initial)
         {
             return Err(invalid("inconsistent recording"));
         }
