@@ -63,9 +63,15 @@ fn cgroup(proc: &Path) -> io::Result<PathBuf> {
 pub(super) fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)> {
     let mut best = None;
     let mut source = group.join(key);
-    for dir in group.ancestors().take_while(|p| *p != root) {
+    for dir in group.ancestors().take_while(|p| p.starts_with(root)) {
         let file = dir.join(key);
-        let raw = read(&file)?;
+        // Only the real hierarchy root normally lacks control files. A
+        // delegated subtree presented as the mount root can itself be capped.
+        let raw = match fs::read_to_string(&file) {
+            Err(e) if dir == root && e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io::Error::other(format!("{}: {e}", file.display()))),
+            Ok(raw) => raw,
+        };
         let mut words = raw.split_whitespace();
         let invalid = || io::Error::other(format!("invalid limit: {}", file.display()));
         let first = words.next().ok_or_else(invalid)?;
@@ -181,7 +187,7 @@ pub(super) fn audit(
     path: &Path,
     receipt: Option<&super::access::Receipt>,
     timeout: Option<std::time::Duration>,
-) -> io::Result<()> {
+) -> io::Result<fs::File> {
     let rows = observe(request, pid, receipt, timeout);
     let verified = rows.iter().all(|r| r.status == "match");
     let mut report = serde_json::json!({"verified":verified,"host_pid":pid,"checks":rows});
@@ -194,13 +200,14 @@ pub(super) fn audit(
     if let Some(bytes) = request.config.scratch_bytes {
         report["scratch_request"] = bytes.into();
     }
-    serde_json::to_writer(fs::File::create_new(path)?, &report)?;
+    let file = fs::File::create_new(path)?;
+    serde_json::to_writer(&file, &report)?;
     if !verified {
         return Err(io::Error::other(format!(
             "trial verification failed: {report}"
         )));
     }
-    Ok(())
+    Ok(file)
 }
 
 pub(crate) fn verify(request: &Run, pid: u32, json: bool) -> io::Result<u8> {

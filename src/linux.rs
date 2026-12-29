@@ -127,18 +127,14 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
                 &mut parent,
                 deadline.unwrap_or(started + Duration::from_secs(5)),
             )?;
-            verify::audit(
+            let evidence = verify::audit(
                 &request,
                 pid as u32,
                 request.audit.as_ref().unwrap(),
                 receipt.as_ref(),
                 budget,
             )?;
-            // Even a valid report cannot authorize a launch after its deadline.
-            if expired(deadline) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            parent.write_all(b"+")
+            authorize(&mut parent, &evidence, deadline)
         })();
         if let Err(err) = result {
             let timed_out = expired(deadline);
@@ -184,6 +180,39 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
     }
     Ok(code)
+}
+
+// A verified receipt without a release must not be mistaken for an app
+// timeout. Invalidate only the newly created file, never reopen its path.
+fn authorize(
+    parent: &mut UnixStream,
+    evidence: &fs::File,
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let release = if expired(deadline) {
+        Err(io::ErrorKind::TimedOut.into())
+    } else {
+        parent.write_all(b"+")
+    };
+    if release.is_err() {
+        evidence.set_len(0)?;
+    }
+    release
+}
+
+#[test]
+fn expired_after_audit_cannot_leave_a_passing_receipt() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("tera-receipt-{}", std::process::id()));
+    let file = fs::File::create_new(&path)?;
+    fs::remove_file(&path)?;
+    serde_json::to_writer(&file, &serde_json::json!({"verified":true}))?;
+    let (mut parent, mut child) = UnixStream::pair()?;
+    let error = authorize(&mut parent, &file, Some(Instant::now())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    drop(parent);
+    assert_eq!(child.read(&mut [0])?, 0);
+    assert_eq!(file.metadata()?.len(), 0);
+    Ok(())
 }
 
 fn expired(deadline: Option<Instant>) -> bool {
