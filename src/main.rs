@@ -37,6 +37,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
        tera scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER
+       tera scenario limits REPORT
        tera scenario replay BASE REPORT ID NEW_REPORT
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
        tera checkpoint save BASE CHECKPOINT -- /absolute/program [ARG ...]
@@ -89,6 +90,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             return match (verb, args.as_slice()) {
                 ("scenario", [op, spec]) if op == "check" => scenario::check(spec),
                 ("scenario", [op, rest @ ..]) if op == "compare" => compare::cli(rest),
+                ("scenario", [op, path]) if op == "limits" => compare::limits::cli(path),
                 #[cfg(target_os = "linux")]
                 ("scenario", _) => scenario::cli(&args),
                 #[cfg(target_os = "linux")]

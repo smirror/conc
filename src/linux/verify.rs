@@ -60,7 +60,7 @@ fn cgroup(proc: &Path) -> io::Result<PathBuf> {
 
 // Express CPU quotas in microseconds per 100ms so limits with different
 // periods are comparable. These are ceilings, not reserved resources.
-fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)> {
+pub(super) fn ceiling(group: &Path, root: &Path, key: &str) -> io::Result<(String, PathBuf)> {
     let mut best = None;
     let mut source = group.join(key);
     for dir in group.ancestors().take_while(|p| *p != root) {

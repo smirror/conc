@@ -165,7 +165,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     let mut samples = request
         .samples
         .as_ref()
-        .map(|_| sampling::Sampler::new(group.as_ref()));
+        .map(|_| sampling::Sampler::new(group.as_ref(), &request.config.limits));
     let code = supervise(
         pid as libc::pid_t,
         &pidfd,
