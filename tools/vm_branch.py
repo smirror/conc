@@ -13,6 +13,10 @@ import tempfile
 import time
 
 
+class ChannelClosed(RuntimeError):
+    """EOF before a complete line."""
+
+
 class Channel:
     """Bound both total wait and total bytes, even for an unterminated line."""
     def __init__(self, sock, deadline):
@@ -38,7 +42,7 @@ class Channel:
                 raise RuntimeError('VM channel exceeded output limit')
             data = self.sock.recv(min(8192, self.remaining))
             if not data:
-                raise RuntimeError('VM channel closed before expected response')
+                raise ChannelClosed('VM channel closed before expected response')
             self.remaining -= len(data)
             self.buffer.extend(data)
         end = self.buffer.index(b'\n') + 1
@@ -100,7 +104,12 @@ def _machine(base, directory, deadline, restore):
                     qmp.command('migrate-incoming', uri='file:state')
                     qmp.command('cont')
                 yield qmp, Channel(serial, deadline)
-                qmp.command('quit')
+                # Only after the final marker (or completed migration) may the
+                # guest power off before QMP acknowledges the quit command.
+                try:
+                    qmp.command('quit')
+                except (BrokenPipeError, ConnectionResetError, ChannelClosed):
+                    pass
                 if process.wait(timeout=5):
                     raise RuntimeError('VM did not exit cleanly')
             finally:

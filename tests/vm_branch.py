@@ -33,7 +33,7 @@ NR == 3 { exit }
 ' || exec /bin/busybox poweroff -f
 /bin/busybox cat /proc/sys/kernel/random/boot_id
 echo DONE
-exec /bin/busybox sleep 60
+exec /bin/busybox poweroff -f
 '''
 
 
@@ -56,6 +56,7 @@ def make_image(root):
 def verify(kernel):
     with tempfile.TemporaryDirectory(prefix='tera-awk-') as tmp:
         image = make_image(Path(tmp))
+
         def split(tails):
             return branch(kernel, image, b'41\n12\n', tails,
                           ready=b'READY', split=b'2 53', done=b'DONE')
