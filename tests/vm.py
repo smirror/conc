@@ -23,6 +23,27 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def stage_executables(root, messages):
+    # Cargo may report tests before binaries, in unrelated directories.
+    artifacts = {}
+    for line in messages:
+        item = json.loads(line)
+        if item.get('reason') == 'compiler-artifact' and item.get('executable'):
+            key = (item['target']['name'], item['profile']['test'])
+            artifacts[key] = Path(item['executable'])
+    targets = {'tera': ('tera', False), 'unit': ('tera', True), 'cli': ('cli', True)}
+    for name, key in targets.items():
+        path = artifacts.get(key)
+        if not path or not path.is_absolute() or '..' in path.parts or not path.is_file():
+            raise RuntimeError(f'missing or invalid Cargo executable: {name}')
+    for name, key in targets.items():
+        shutil.copy(artifacts[key], root / name)
+    # The integration test embeds the absolute CARGO_BIN_EXE_tera path.
+    link = root / artifacts[targets['tera']].relative_to('/')
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to('/tera')
+
+
 def stage(root, suites, upstream):
     for directory in ['bin', 'proc', 'tmp', 'run', 'var', 'sys', 'dev', 'etc', 'tests', 'root']:
         (root / directory).mkdir(parents=True)
@@ -38,23 +59,7 @@ def stage(root, suites, upstream):
     result = run('cargo', 'test', '--locked', '--target', TARGET, '--no-run', '--message-format=json',
                  cwd=REPO, env=dict(os.environ, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld'),
                  stdout=subprocess.PIPE)
-    # Cargo may report the integration test before the binary, and their
-    # output directories need not be related. Use the reported paths only.
-    executables = {}
-    for line in result.stdout.splitlines():
-        item = json.loads(line)
-        if item.get('reason') == 'compiler-artifact' and item.get('executable'):
-            key = (item['target']['name'], item['profile']['test'])
-            executables[key] = Path(item['executable'])
-    targets = {'tera': ('tera', False), 'unit': ('tera', True), 'cli': ('cli', True)}
-    for name, key in targets.items():
-        if key not in executables:
-            raise RuntimeError(f'Cargo did not report the {name} executable')
-        shutil.copy(executables[key], root / name)
-    # The integration test embeds the absolute CARGO_BIN_EXE_tera path.
-    link = root / executables[targets['tera']].relative_to('/')
-    link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to('/tera')
+    stage_executables(root, result.stdout.splitlines())
     for suite in suites:
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
     if 'termination' in suites:
