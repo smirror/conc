@@ -97,7 +97,8 @@ changed "s/$close_event]/$close_event,$close_event]/" 'event 10'
 changed 's/"offset":258/"offset":257/' 'event 7 request' "$positioned"
 changed 's/66,10,67/66,32,67/' 'stdout' "$positioned"
 changed 's/],"code"/,{"op":"pread","fd":9,"size":256,"offset":301,"result":0,"bytes":[]}],"code"/' 'event 10' "$positioned"
-for edit in 's/"offset":2,/"offset":-1,/' 's/66,10,67/66,67/' 's/tera.stream.v2/tera.stream.v1/'; do
+for edit in 's/"offset":2,/"offset":-1,/' 's/66,10,67/66,67/' 's/tera.stream.v2/tera.stream.v1/' \
+    's/"--offset","2"/"--offset","4294967296"/' 's/"--offset","2"/"--offset","-1"/'; do
     sed "$edit" "$positioned" >"$tmp/bad"
     expect 125 replay "$root" "$tmp/bad"
     check 'unsupported stream trace'

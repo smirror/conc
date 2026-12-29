@@ -216,6 +216,14 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         }
         _ => return Err(usage()),
     };
+    // Bad recorded argv is a malformed trace, not a caller usage error.
+    let invalid_inputs = || {
+        if expected.is_some() {
+            io::Error::other("unsupported stream trace")
+        } else {
+            usage()
+        }
+    };
     // Preserve the complete argv in the trace, but only paths belong in TERA_INPUTS.
     let (format, paths) = match inputs.as_slice() {
         [flag, offset, paths @ ..] if flag == "--offset" => {
@@ -223,14 +231,14 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
                 || !offset.bytes().all(|b| b.is_ascii_digit())
                 || offset.parse::<u32>().is_err()
             {
-                return Err(usage());
+                return Err(invalid_inputs());
             }
             (POSITIONED_FORMAT, paths)
         }
         paths => (FORMAT, paths),
     };
     if !(1..=4).contains(&paths.len()) || !paths.iter().all(|name| valid_input(name)) {
-        return Err(usage());
+        return Err(invalid_inputs());
     }
     if let Some(trace) = &expected {
         if trace.format != format
