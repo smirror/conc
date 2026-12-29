@@ -35,12 +35,12 @@ def build(directory, env):
                  GOTOOLCHAIN='local', GOPROXY='off', GOWORK='off')
     subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-o', 'init',
                     Path(__file__).with_name('isolate-init.go').resolve()],
-                   cwd=directory, check=True, env=guest)
+                   cwd=directory, check=True, env=guest, timeout=90)
     (directory / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
     subprocess.run(['swiftc', REPO / 'tests/vm.swift', '-module-cache-path', 'modules', '-o', 'vm'],
-                   cwd=directory, env=env, check=True)
+                   cwd=directory, env=env, check=True, timeout=90)
     subprocess.run(['codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm'],
-                   cwd=directory, env=env, check=True)
+                   cwd=directory, env=env, check=True, timeout=30)
 
 
 def stage(directory, env, app, args, key, *, timeout_ms=None, out_bytes=OUT_BYTES):
@@ -71,7 +71,7 @@ def stage(directory, env, app, args, key, *, timeout_ms=None, out_bytes=OUT_BYTE
         profile['timeout_ms'] = timeout_ms
     (root / 'profile').write_text(json.dumps(profile))
     subprocess.run(['tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.'],
-                   env=env, cwd=directory, check=True)
+                   env=env, cwd=directory, check=True, timeout=30)
 
 
 def authenticate(console, key):
@@ -147,8 +147,8 @@ def main():
     options = parser.parse_args()
     try:
         report = isolate(options)
-    except subprocess.TimeoutExpired:
-        print('isolate: VM deadline exceeded; launcher killed and reaped', file=sys.stderr)
+    except subprocess.TimeoutExpired as error:
+        print(f'isolate: {error.cmd[0]} deadline exceeded', file=sys.stderr)
         return 124
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f'isolate: {error}', file=sys.stderr)

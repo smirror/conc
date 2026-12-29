@@ -1,6 +1,7 @@
 """Two local test-driven coding agents; only a passing diff may leave the workspaces."""
 import argparse
 import concurrent.futures
+import ctypes
 import difflib
 import hashlib
 import json
@@ -62,16 +63,23 @@ def proposal(model, env, root, code, feedback, seed):
     return code[:code.index('\treturn ')] + '\treturn ' + expr + '\n}\n'
 
 
-def evaluate(work, env, vm, code, kernel):
+def check_cancel(cancel):
+    if cancel.is_set():
+        raise InterruptedError('agent trials cancelled')
+
+
+def evaluate(work, env, vm, code, kernel, cancel):
     # Only trusted scaffolding and the validated expression reach the compiler.
     # No dependency resolution or build scripts. Execute the resulting binary in
     # the guest only. Reuse the signed launcher, never the guest or its disk.
+    check_cancel(cancel)
     (work / 'price.go').write_text(code)
     app = work / 'candidate'
     subprocess.run(['go', 'build', '-trimpath', '-buildvcs=false', '-o', app, 'price.go', 'check.go'],
                    cwd=work, env=dict(env, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0',
                                       GOPROXY='off', GOWORK='off', GOTOOLCHAIN='local'),
                    check=True, timeout=BUILD_SECONDS)
+    check_cancel(cancel)
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         directory = Path(tmp)
         key = secrets.token_bytes(32)
@@ -80,6 +88,7 @@ def evaluate(work, env, vm, code, kernel):
         profile = json.loads((directory / 'iso/profile').read_bytes())
         if profile != POLICY:
             raise ValueError('unexpected staged policy')
+        check_cancel(cancel)
         with subprocess.Popen([vm / 'vm', kernel], cwd=directory, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as guest:
             try:
@@ -123,16 +132,14 @@ def agent(index, root, model, kernel, baseline, initial, barrier, cancel, limit)
     if barrier:
         barrier.wait(timeout=10)
     for step in range(limit):
-        if cancel.is_set():
-            raise InterruptedError('cancelled before edit')
+        check_cancel(cancel)
         current = (work / 'price.go').read_text()
         begin = time.monotonic_ns()
         seed = 73 + index * 100 + step
         updated = proposal(model, env, work, current, feedback, seed)
         end = time.monotonic_ns()
-        if cancel.is_set():
-            raise InterruptedError('cancelled before testing')
-        report = evaluate(work, env, root, updated, kernel)
+        check_cancel(cancel)
+        report = evaluate(work, env, root, updated, kernel, cancel)
         validate(report)
         patch = ''.join(difflib.unified_diff(baseline.splitlines(True), updated.splitlines(True),
                                             fromfile='a/price.go', tofile='b/price.go'))
@@ -166,20 +173,27 @@ def compare(initial, runs, jobs):
 
 
 def publish(out, result, selected, cancel):
-    if cancel.is_set():
-        raise InterruptedError('cancelled before publication')
-    out.mkdir(mode=0o700)
-    try:
-        (out / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
-        if selected is not None and not cancel.is_set():
-            (out / 'selected.go').write_text(selected)
-        if not cancel.is_set():
-            print('overlap_ns', result['overlap_ns'], 'selected', result['selected'], flush=True)
-        if cancel.is_set():
-            raise InterruptedError('cancelled during publication')
-    except BaseException:
-        shutil.rmtree(out)
-        raise
+    check_cancel(cancel)
+    with tempfile.TemporaryDirectory(prefix='.tera-report-', dir=out.parent) as tmp:
+        staged = Path(tmp)
+        (staged / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
+        if selected is not None:
+            check_cancel(cancel)
+            (staged / 'selected.go').write_text(selected)
+        check_cancel(cancel)
+        # A plain rename could silently replace an existing empty directory.
+        rename = getattr(ctypes.CDLL(None, use_errno=True), 'renamex_np', None)
+        if sys.platform != 'darwin' or rename is None:
+            raise OSError('atomic exclusive publication requires macOS renamex_np')
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        RENAME_EXCL = 0x00000004
+        src, dst = os.fsencode(staged), os.fsencode(out)
+        check_cancel(cancel)
+        if rename(src, dst, RENAME_EXCL) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), out)
+    print('overlap_ns', result['overlap_ns'], 'selected', result['selected'], flush=True)
 
 
 def environment(tmp):
@@ -202,9 +216,12 @@ def run(args, cancel):
         root = Path(tmp)
         env = environment(root)
         model = model_file(args.model)
+        check_cancel(cancel)
         isolate.build(root, env)
+        check_cancel(cancel)
         (root / 'check.go').write_bytes(original['check.go'])
-        initial = evaluate(root, env, root, baseline, args.kernel)
+        initial = evaluate(root, env, root, baseline, args.kernel, cancel)
+        check_cancel(cancel)
         validate(initial)
         if initial['status'] != 1:
             raise ValueError('expected failing baseline')
@@ -216,8 +233,7 @@ def run(args, cancel):
             workers = [pool.submit(agent, i, root, model, args.kernel, baseline, initial['output'],
                                    barrier, cancel, args.attempts) for i in (1, 2)]
             runs, sources = zip(*(job.result() for job in workers))
-        if cancel.is_set():
-            raise InterruptedError('cancelled before selection')
+        check_cancel(cancel)
         overlap, pick = compare(initial, runs, args.jobs)
         selected = sources[pick['id'] - 1] if pick else None
         if pick and (selected == baseline or digest(selected) != pick['attempts'][-1]['candidate_sha256']):

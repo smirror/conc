@@ -16,6 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 import agent_trials as agents
 
 
+def child_environment(tmp):
+    env = agents.environment(tmp)
+    if 'CARGO_TARGET_DIR' in os.environ:
+        env['CARGO_TARGET_DIR'] = str(Path(os.environ['CARGO_TARGET_DIR']).resolve())
+    return env
+
+
 def originals():
     return {name: (agents.FIXTURE / name).read_bytes() for name in ('price.go', 'check.go')}
 
@@ -103,12 +110,31 @@ def controls(tmp, model, original, report):
         run['attempts'][-1]['diff'] = ''
     assert agents.compare(report['baseline'], runs, 2)[1] is None
 
+    # TERM during launcher preparation must not start even the baseline evaluation.
+    cancel = threading.Event()
+    args.out = tmp / 'build-cancelled'
+    with (mock.patch.object(agents, 'model_file', return_value=model),
+          mock.patch.object(agents.isolate, 'build', side_effect=lambda *_: cancel.set()),
+          mock.patch.object(agents, 'evaluate') as evaluate, raises(InterruptedError)):
+        agents.run(args, cancel)
+    evaluate.assert_not_called()
+    assert not args.out.exists()
+
+    # Exercise the exclusive rename itself, bypassing run's early existence check.
+    empty = tmp / 'empty'
+    empty.mkdir()
+    inode = empty.stat().st_ino
+    with raises(FileExistsError):
+        agents.publish(empty, report, 'candidate', threading.Event())
+    assert empty.stat().st_ino == inode and not list(empty.iterdir())
+
     # Late interruption, after writing the candidate but before publication completes.
     cancel = threading.Event()
     write = Path.write_text
 
     def interrupt(path, text):
         written = write(path, text)
+        assert path.parent.parent == tmp and not late.exists()
         if path.name == 'selected.go':
             cancel.set()
         return written
@@ -116,7 +142,7 @@ def controls(tmp, model, original, report):
     late = tmp / 'late'
     with mock.patch.object(Path, 'write_text', interrupt), raises(InterruptedError):
         agents.publish(late, report, 'candidate', cancel)
-    assert not late.exists() and originals() == original
+    assert not late.exists() and not list(tmp.glob('.tera-report-*')) and originals() == original
     print('all-fail, rejected evidence, unchanged candidates and late cancellation: PASS')
 
 
@@ -124,9 +150,16 @@ def run(out, tmp, model):
     original = originals()
     baseline = original['price.go']
     command = [sys.executable, '-B', agents.__file__, '--model', model]
-    env = agents.environment(tmp)
+    env = child_environment(tmp)
     invalid = tmp / 'invalid'
     invalid.write_bytes(b'not a model')
+    # A custom empty target must not silently use the repository's built tera.
+    with mock.patch.dict(os.environ, CARGO_TARGET_DIR=str(tmp / 'missing-target')):
+        custom = child_environment(tmp)
+        assert Path(custom['CARGO_TARGET_DIR']) == (tmp / 'missing-target').resolve()
+        result = subprocess.run([*command[:-1], invalid, tmp / 'rejected'],
+                                env=custom, capture_output=True, timeout=10)
+        assert result.returncode == 125 and b'build Linux/arm64 tera' in result.stderr
     for option, value in [('--jobs', 0), ('--jobs', 3), ('--attempts', 0), ('--attempts', 4)]:
         result = subprocess.run([*command, option, str(value), tmp / 'rejected'], env=env, capture_output=True)
         assert result.returncode == 2
