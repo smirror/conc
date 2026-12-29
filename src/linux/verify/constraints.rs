@@ -191,3 +191,51 @@ pub(super) fn append(
         ));
     }
 }
+
+#[test]
+fn missing_dns_answer_is_unknown_even_with_matching_http_evidence() {
+    let config = Config {
+        access: Some(Default::default()),
+        service: Some(crate::plan::Service {
+            port: 9000,
+            disconnect: true,
+            delay_ms: 25,
+            dns: true,
+            dns_expect: Some(std::net::Ipv4Addr::LOCALHOST),
+        }),
+        ..Config::default()
+    };
+    let receipt = Receipt {
+        tcp: Some(9000),
+        http_response: Some(false),
+        http_delay: Some(crate::audit::HttpDelay {
+            sleep_ms: 25,
+            worker_us: 25_000,
+            client_us: 26_000,
+        }),
+        dns_answer: None,
+        ..Receipt::default()
+    };
+    let mut rows = Vec::new();
+    // No live procfs target: only the receipt-backed observations are under test.
+    append(
+        &mut rows,
+        &config,
+        Path::new("/dev/null"),
+        Some(&receipt),
+        None,
+    );
+    let check = |key: &str| rows.iter().find(|row| row.property == key).unwrap();
+    let dns = check("service.dns");
+    assert_eq!(dns.requested, "127.0.0.1");
+    assert_eq!(dns.observed, None);
+    assert_eq!(dns.status, "unknown");
+    for (key, expected) in [
+        ("service.behavior", "disconnect"),
+        ("service.delay_ms", "25"),
+    ] {
+        let http = check(key);
+        assert_eq!(http.observed.as_deref(), Some(expected));
+        assert_eq!(http.status, "match");
+    }
+}
