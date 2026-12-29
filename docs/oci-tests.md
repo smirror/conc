@@ -23,7 +23,9 @@ sh /tests/containerd.sh /tera
 
 [ビルドスクリプト](../tests/oci-assets.py) は [containerd v2.2.10](https://github.com/containerd/containerd/tree/v2.2.10) と [opencontainers/runtime-tools bd3b0bd00f44](https://github.com/opencontainers/runtime-tools/tree/bd3b0bd00f44/validation) の Go モジュールの版と `h1:` チェックサムを固定する。依存関係には各モジュールの `go.mod` と `go.sum` を使う。初回はホストからダウンロードし、以後は通常の Go キャッシュを再利用する。キャッシュだけでの再ビルドは `GOPROXY=off` を付けて確認できる。`CGO_ENABLED=0` の Linux/arm64 向けで、CRI、devmapper、ZFS、トレーシングをビルドから外す。Go 1.27.5 で追加分は約 74 MiB。
 
-ゲストには `/tera`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は `head`、`hostname`、`readlink`、`rmdir`、`sed`、`wc` も必要。
+ゲストには `/tera`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sed`、`stat`（`-c %a`）、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は `head`、`hostname`、`readlink`、`rmdir`、`wc` も必要。
+
+`oci` の `process.user.umask` 試験では、`create` のマスクを `0027`、`start` を `0077` に固定する。実行後に新規ファイルとディレクトリのモードを `stat` で照合する。省略時は `0640/0750`、十進数の `0`、`63`、`511` では順に `0666/0777`、`0600/0700`、`0000/0000` を期待する。さらに `umask` システムコールを許可しない seccomp 設定でも、`23` を指定して `mkdirat` が許可されたときに `0750` になることを検査する。`512`、負数、`null`、文字列、小数、重複指定は PID ファイルも状態ディレクトリも残さず拒否することを確認する。
 
 `oci` の `process.rlimits` 試験では、継承元の `RLIMIT_FSIZE` は soft 32768・hard 65536 バイト以上、`RLIMIT_MEMLOCK` は soft 4096・hard 8192 バイト以上が必要。実行後に `ulimit` と `/proc/1/limits` で 4 種の上限を照合し、BusyBox 自身のコピーが 32768 バイトで止まることを検査する。重複や不正値のほか、サブシェルで下げた `RLIMIT_CORE` を引き上げる指定も拒否対象とする。
 
@@ -48,7 +50,7 @@ sh /tests/containerd.sh /tera
 | `kill` | 5 | ID なし、存在しない ID、created・stopped・running への KILL |
 | `kill_no_effect` | 1 | `start` 後に停止したプロセスへの KILL で状態が変化しないこと、`delete` |
 
-上流の Linux 既定値は Network Namespace、追加マウント、Capabilities、rlimit、デバイス制限、seccomp なども要求する。既定の **BusyBox subset** では一時展開した `generate/generate.go` の入力生成だけを変更する。`New("linux")` には `NewFromFile` で後述の shim と同じ OCI 設定を読み込ませ、`SetProcessArgs` では相対コマンドを `/bin/` からの絶対パスにする。`validation` のコード・判定・ランタイム呼び出しは変更しない。未対応の要求をランタイムに無視させる試験ではない。
+上流の Linux 既定値は Network Namespace、追加マウント、Capabilities、rlimit、デバイス制限、seccomp なども要求する。既定の **BusyBox subset** では一時展開した `generate/generate.go` の入力生成だけを変更する。`New("linux")` には `NewFromFile` で後述の shim 試験の基になる OCI 設定を読み込ませ、`SetProcessArgs` では相対コマンドを `/bin/` からの絶対パスにする。`validation` のコード・判定・ランタイム呼び出しは変更しない。未対応の要求をランタイムに無視させる試験ではない。
 
 **上流の既定設定とは別の結果として扱う。** 無変更の上流版を試すには、新しい ISO ルートに `python3 tests/oci-assets.py --upstream-defaults PATH_TO_FRESH_ISO_ROOT` で準備し、同じゲストコマンドを使う。プロファイル名をゲストに表示し、未対応設定による失敗もそのまま報告する。全適合性試験、独立した `validation/start`・`validation/delete`、権限やリソース制限の適合はこの 13 件からは判断できない。
 
@@ -57,6 +59,8 @@ TAP は終了コードだけでなく、予定件数、連番、全件の `ok` �
 ### containerd：単体実行との比較
 
 専用のソケットと状態ディレクトリで containerd を起動する。`ctr run --rm --config ... --runtime io.containerd.runc.v2 --runc-binary=/tera` で実際の `containerd-shim-runc-v2` に渡す。OCI 1.0.2 の入力は書き込み可能な絶対パスの rootfs、uid/gid 0、非端末、`cwd=/`、PID・Mount・UTS・IPC Namespace と `/proc`。スナップショットや `ctr run --rootfs` の既定設定は検証しない。
+
+上流 4 スイートの終了後にだけ、shim 用の入力を別ファイルに生成する。`process.user.umask` が `512` の場合は `ctr` の失敗だけでなく、`tera` の範囲エラー、PID ファイル・準備完了ファイル・ランタイム状態が残らないことを要求する。同じ ID で `23`（`0027`）に変更し、`/ready` のモードが単体の `0644`（マスク `0022`）に対して `0640` になることを検査する。`ctr` での JSON 再符号化を経るため、型や重複の拒否は単体で検査する。これらの追加検査は上記の実測件数には含めない。
 
 単体の `/tera run` と同じ `/bin/sh /probe` を使う。ゲスト側の PID と rootfs を照合し、shim 側では `ctr tasks list`、PID ファイル、`tera state` の実行中 PID も照合する。準備完了後に単体では監督プロセスに、shim 側では `ctr tasks kill` で TERM を送る。標準出力は `pid=1` と `stopped` の 2 行、終了コードは 37。両方で子 PID とマウントが残らず、`--rm` 後はタスク・コンテナ一覧が空で、ランタイムの ID が消え、`state` が不存在を返すことを確認する。
 

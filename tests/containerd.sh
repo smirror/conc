@@ -112,9 +112,11 @@ check_exit() {
     [ ! -e "$root/proc/1" ]
     if grep -F " $root" /proc/self/mountinfo; then exit 1; fi
 }
+umask 022
 "$tera" run "$root" -- /bin/sh /probe </dev/null >direct &
 runner=$!
 wait_ready direct
+[ "$(stat -c %a "$root/ready")" = 644 ]
 set -- $(cat "/proc/$runner/task/$runner/children")
 [ "$#" = 1 ]
 pid=$1
@@ -139,11 +141,28 @@ until [ -S "$CONTAINERD_ADDRESS" ]; do
     sleep 0.05
 done
 ctr --timeout 5s version
-ctr --timeout 35s run --rm --config "$work/config.json" --runtime io.containerd.runc.v2 \
+# Leave both runtime-tools profiles untouched. Require tera's own diagnostic,
+# not just a nonzero ctr exit (which could be a transport or parsing error).
+sed 's/"gid":0/"gid":0,"umask":512/' config.json >invalid.json
+if ctr --timeout 35s run --rm --config "$work/invalid.json" --runtime io.containerd.runc.v2 \
+    --runc-binary="$tera" --runc-root="$work/runtime" --pid-file "$work/pid" probe \
+    </dev/null >invalid.out 2>invalid.err; then
+    echo 'shim accepted invalid umask' >&2
+    exit 1
+fi
+grep -Fq 'process.user.umask must be in 0..=511' invalid.err || { cat invalid.err >&2; exit 1; }
+[ ! -e pid ]
+[ ! -e "$root/ready" ]
+[ ! -e "$runtime_root/probe" ]
+
+# Reuse the same ID with decimal 23 (octal 027).
+sed 's/"gid":0/"gid":0,"umask":23/' config.json >valid.json
+ctr --timeout 35s run --rm --config "$work/valid.json" --runtime io.containerd.runc.v2 \
     --runc-binary="$tera" --runc-root="$work/runtime" --pid-file "$work/pid" probe \
     </dev/null >shim &
 runner=$!
 wait_ready shim
+[ "$(stat -c %a "$root/ready")" = 640 ]
 pid=$(cat pid)
 [ "$pid" -gt 1 ] && [ "$root" -ef "/proc/$pid/root" ] || exit 1
 ctr --timeout 5s tasks list >tasks
@@ -164,5 +183,5 @@ if "$tera" --root "$runtime_root" state probe >after 2>&1; then
     exit 1
 fi
 grep -Fq 'does not exist' after
-echo 'standalone vs containerd/shim-runc-v2: output, TERM, exit 37 and cleanup OK'
+echo 'standalone vs containerd/shim-runc-v2: umask, rejection, output, TERM, exit 37 and cleanup OK'
 exit "$failed"

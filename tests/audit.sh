@@ -113,7 +113,38 @@ expect 125 test "$base" "$work/short" "$work/expired"
 [ ! -s "$work/expired/0001/stdout" ] && [ ! -e "$work/expired/summary.json" ] || exit 1
 grep -q 'deadline exceeded during audit' "$work/expired/0001/stderr"
 echo 'HTTP delay: worker and client minimum, disconnect, repeat equality, changed request and deadline: OK'
+# A successful receipt also requires EPERM for UDP under the workload filter.
+sed 's/"config":{/"config":{"service":{"port":9000,"dns":true,"dns_expect":"127.0.0.1","disconnect":true,"delay_ms":25},/' "$work/suite" > "$work/dns"
+expect 0 test "$base" "$work/dns" "$work/dns-ok"
+clean "$work/dns-ok"
+grep -qx started "$work/dns-ok/0001/stdout"
+code=0
+"$tera" run "$base" --config "$work/dns-ok/0001/config.json" -- /bin/busybox echo started > "$work/no-audit" 2> "$work/err" || code=$?
+[ "$code" = 2 ] && [ ! -s "$work/no-audit" ] || exit 1
+grep -Fq 'dns_expect requires audit' "$work/err"
+result=$work/dns-ok/0001/result.json
+grep -Fq '"service.dns":{"observed":"127.0.0.1","requested":"127.0.0.1","status":"match"}' "$result"
+grep -Fq '"service.behavior":{"observed":"disconnect"' "$result"
+grep -Fq '"service.delay_ms":{"observed":"25"' "$result"
+sed 's/127\.0\.0\.1/192.0.2.1/' "$work/dns" > "$work/wrong-answer"
+expect 1 test "$base" "$work/wrong-answer" "$work/dns-different"
+clean "$work/dns-different"
+[ ! -s "$work/dns-different/0001/stdout" ]
+grep -Fq '"exit":125' "$work/dns-different/0001/result.json"
+grep -Fq '"service.dns":{"observed":"127.0.0.1","requested":"192.0.2.1","status":"different"}' "$work/dns-different/0001/result.json"
+run compare "$work/dns-ok" "$work/dns-ok" | grep -q '"equal":true'
+for file in case.json config.json; do
+    sed -i 's/"dns_expect":"127\.0\.0\.1"/"dns_expect":"192.0.2.1"/' "$work/dns-ok/0001/$file"
+done
+expect 2 compare "$work/dns-ok" "$work/dns-ok"
+grep -q 'inconsistent audit request' "$work/err"
 chmod 000 "$base/input/file"
+expect 1 test "$base" "$work/dns" "$work/dns-unknown"
+clean "$work/dns-unknown"
+[ ! -s "$work/dns-unknown/0001/stdout" ]
+grep -Fq '"observed":null,"property":"service.dns"' "$work/dns-unknown/0001/audit.json"
+expect 2 compare --regressions-only "$work/dns-unknown" "$work/dns-unknown"
+echo 'DNS fixture: match, mismatch, unknown, HTTP disconnect + delay and restricted UDP denial: OK'
 # An earlier failed probe leaves the delayed response unknown, not verified.
 expect 1 test "$base" "$work/delayed" "$work/unmeasured"
 clean "$work/unmeasured"

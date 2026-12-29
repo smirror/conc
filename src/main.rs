@@ -30,6 +30,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
        tera replay ROOTFS [--config FILE] [--audit NEW_FILE] TRACE [--scenario FILE]
+       tera vm-branch KERNEL ISO PLAN
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
@@ -42,7 +43,7 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
        tera checkpoint save BASE CHECKPOINT -- /absolute/program [ARG ...]
        tera checkpoint restore CHECKPOINT OUT -- /absolute/program [ARG ...]
-       tera stream record ROOTFS TRACE -- /bin/count [--offset N] INPUT ...
+       tera stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] INPUT ...
        tera stream replay ROOTFS TRACE
        tera [--root STATE_DIR] create|start|state|kill|delete ...";
 const RUNTIME_ERROR: u8 = 125;
@@ -80,6 +81,20 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         #[cfg(target_os = "linux")]
         "record" | "replay" | "inject" => {
             return replay::cli(std::iter::once(verb.into()).chain(args).collect())
+        }
+        #[cfg(unix)]
+        "vm-branch" => {
+            use std::os::unix::process::CommandExt;
+            let paths: Vec<_> = args.collect();
+            if paths.len() != 3 {
+                return Err(usage());
+            }
+            // Replace the CLI so the VM supervisor owns cancellation and cleanup.
+            // Embed the reviewed driver; never load code from the trial directory.
+            return Err(std::process::Command::new("python3")
+                .args(["-I", "-B", "-c", include_str!("../tools/vm_branch.py")])
+                .args(paths)
+                .exec());
         }
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),

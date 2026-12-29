@@ -84,7 +84,7 @@ tera scenario compare before after
 
 - `audit.json` にホスト PID、各項目の要求・観測値、判定、根拠となるパスやエラーを保存する。`summary.json` の `audit_sha256` で照合する。PID や参照先が違うだけで差分にならないよう、`result.json` には `audit.outcome` と項目別の `audit.checks` を記録する。起動拒否時の監督プロセスの標準エラーはダイジェストを検査するが、実行間比較には使わない。
 - 指定した上限だけを観測する。例えば `config.limits.memory_bytes` が 64 MiB でも、親 cgroup が 32 MiB なら `memory.max` は `different`。`compare` では前後の値を `checks` に示し、`environment_changed` として扱う。読み取り権限の確認に失敗するなど、どちらかの監査が確認不能で内容が異なる場合は `audit_unknown`。いずれもアプリの回帰数には含めない。
-- `record`・`replay` は [保存操作の監査](#記録再生時の監査m23) に対応する。`service` の監査には `access` が必要。HTTP の応答・切断と[指定した最小遅延](#http-の最小遅延を監査するm27)を検査できる。DNS との組み合わせは事前検査で拒否する。監査は実行中の状態を保証しない。
+- `record`・`replay` は [保存操作の監査](#記録再生時の監査m23) に対応する。`service` の監査には `access` が必要。HTTP の応答・切断と[指定した最小遅延](#http-の最小遅延を監査するm27)を検査できる。`service.dns:true` と `service.dns_expect`（期待する IPv4 アドレス）を併記すると、[内蔵 DNS の応答](runtime.md#内蔵-dns-の応答を監査するm28)も HTTP とは別に検査する。`access` 付きで `dns:true` だけを指定した場合は事前検査で拒否する。監査は実行中の状態を保証しない。
 
 `python3 -B tests/vm.py audit` で、親の上限だけを変えた実験、権限不足、実際のアプリ失敗、期限超過と割り込み後の回収を検証する。
 

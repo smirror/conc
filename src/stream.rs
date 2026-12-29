@@ -1,8 +1,9 @@
 //! Bounded input replay for the offline musl count utility, separate from save.
-use crate::artifact::digest;
+use crate::artifact::{digest, hex, valid_digest};
 use crate::Run;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -12,10 +13,11 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: tera stream record ROOTFS TRACE -- /bin/count [--offset N] /data/NAME ...
+    "Usage: tera stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] /data/NAME ...
        tera stream replay ROOTFS TRACE";
 const FORMAT: &str = "tera.stream.v1";
 const POSITIONED_FORMAT: &str = "tera.stream.v2";
+const SCATTER_FORMAT: &str = "tera.stream.v3";
 const PROGRAM: &str = "/bin/count";
 const ADAPTER: &str = "/lib/tera-stream.so";
 const MAX_EVENTS: usize = 64;
@@ -43,6 +45,12 @@ enum Event {
         fd: i32,
         size: usize,
         offset: i64,
+        result: i32,
+        bytes: Vec<u8>,
+    },
+    Readv {
+        fd: i32,
+        lengths: [usize; 2],
         result: i32,
         bytes: Vec<u8>,
     },
@@ -77,6 +85,16 @@ impl Event {
                     && (0..=MAX_OFFSET).contains(offset)
                     && valid_read(*fd, *size, *result, bytes)
             }
+            Self::Readv {
+                fd,
+                lengths,
+                result,
+                bytes,
+            } => {
+                format == SCATTER_FORMAT
+                    && lengths.iter().all(|n| (1..=CHUNK).contains(n))
+                    && valid_read(*fd, lengths.iter().sum(), *result, bytes)
+            }
             Self::Close { fd, result } => *fd >= 0 && (-4095..=0).contains(result),
         }
     }
@@ -99,6 +117,8 @@ struct Trace {
     events: Vec<Event>,
     code: u8,
     stdout: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events_sha256: Option<String>,
 }
 
 fn valid_input(path: &str) -> bool {
@@ -235,6 +255,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
             }
             (POSITIONED_FORMAT, paths)
         }
+        [flag, paths @ ..] if flag == "--readv" => (SCATTER_FORMAT, paths),
         paths => (FORMAT, paths),
     };
     if !(1..=4).contains(&paths.len()) || !paths.iter().all(|name| valid_input(name)) {
@@ -242,6 +263,10 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     }
     if let Some(trace) = &expected {
         if trace.format != format
+            || match &trace.events_sha256 {
+                Some(hash) => format != SCATTER_FORMAT || !valid_digest(hash),
+                None => format == SCATTER_FORMAT,
+            }
             || trace.events.len() > MAX_EVENTS
             || !trace.events.iter().all(|event| event.valid(format))
         {
@@ -284,6 +309,13 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     {
         return Err(io::Error::other("invalid stream result"));
     }
+    // Counts alone cannot distinguish e.g. two different letters. Check the
+    // canonical v3 events after the more specific request/output diagnostics.
+    let events_sha256 = if format == SCATTER_FORMAT {
+        Some(hex(&Sha256::digest(serde_json::to_vec(&events)?)))
+    } else {
+        None
+    };
     if let Some(trace) = &expected {
         for i in 0..events.len().max(trace.events.len()) {
             if events.get(i) != trace.events.get(i) {
@@ -295,6 +327,9 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         }
         if trace.stdout != stdout {
             return mismatch("stdout");
+        }
+        if trace.events_sha256 != events_sha256 {
+            return mismatch("events sha256");
         }
     }
     let report = json!({
@@ -313,6 +348,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
                 events,
                 code,
                 stdout,
+                events_sha256,
             },
         )?;
     }

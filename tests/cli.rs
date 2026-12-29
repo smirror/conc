@@ -120,6 +120,34 @@ fn check_only_validates_spec() {
     let dns = run();
     assert_eq!(dns.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&dns.stderr).contains("not UDP DNS"));
+    suite["cases"][0]["config"]["service"]["dns_expect"] = json!("127.0.0.1");
+    fs::write(&file, suite.to_string()).unwrap();
+    assert!(run().status.success());
+    for (path, value) in [
+        ("/audit", json!(false)),
+        ("/config/access", Value::Null),
+        ("/config/service/dns", json!(false)),
+        ("/config/service/dns_expect", json!("conc.test")),
+        ("/config/service/dns_expect", json!("::1")),
+        ("/config/service/dns_expect", json!("127.0.0.1:53")),
+        ("/config/service/dns_expect", Value::Null),
+    ] {
+        let mut bad = suite.clone();
+        *bad["cases"][0].pointer_mut(path).unwrap() = value;
+        fs::write(&file, bad.to_string()).unwrap();
+        let result = run();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("dns_expect"));
+    }
+    let case = &mut suite["cases"][0];
+    case["audit"] = false.into();
+    case["config"].as_object_mut().unwrap().remove("access");
+    case["config"]["service"]
+        .as_object_mut()
+        .unwrap()
+        .remove("dns_expect");
+    fs::write(&file, suite.to_string()).unwrap();
+    assert!(run().status.success());
     assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
 }
 

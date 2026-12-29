@@ -22,6 +22,7 @@ TARGET = Path(os.environ.get('CARGO_TARGET_DIR', REPO / 'target')).resolve()
 TERA = TARGET / 'aarch64-unknown-linux-musl/debug/tera'
 # Includes boot messages and the signed JSON (up to six bytes per escaped byte).
 MAX_CONSOLE_BYTES = 64 * 1024
+OUT_BYTES = 1024 * 1024
 PROFILE = {
     'access': {'execute': ['/bin'], 'write': ['/out']},
     'limits': {'cpu_quota_us': 100000, 'memory_bytes': 268435456, 'pids': 64},
@@ -34,15 +35,15 @@ def build(directory, env):
                  GOTOOLCHAIN='local', GOPROXY='off', GOWORK='off')
     subprocess.run(['go', 'build', '-buildvcs=false', '-trimpath', '-o', 'init',
                     Path(__file__).with_name('isolate-init.go').resolve()],
-                   cwd=directory, check=True, env=guest)
+                   cwd=directory, check=True, env=guest, timeout=90)
     (directory / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
     subprocess.run(['swiftc', REPO / 'tests/vm.swift', '-module-cache-path', 'modules', '-o', 'vm'],
-                   cwd=directory, env=env, check=True)
+                   cwd=directory, env=env, check=True, timeout=90)
     subprocess.run(['codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm'],
-                   cwd=directory, env=env, check=True)
+                   cwd=directory, env=env, check=True, timeout=30)
 
 
-def stage(directory, env, app, args, key, *, timeout_ms=None):
+def stage(directory, env, app, args, key, *, timeout_ms=None, out_bytes=OUT_BYTES):
     root = directory / 'iso'
     for name in ('bin', 'dev', 'run', 'sys', 'proc'):
         (root / name).mkdir(parents=True)
@@ -64,12 +65,13 @@ def stage(directory, env, app, args, key, *, timeout_ms=None):
         (root / dest).chmod(0o755)
     (root / 'key').write_bytes(key)
     (root / 'args').write_text(json.dumps(args))
+    (root / 'outbytes').write_text(json.dumps(out_bytes))
     profile = dict(PROFILE)
     if timeout_ms is not None:
         profile['timeout_ms'] = timeout_ms
     (root / 'profile').write_text(json.dumps(profile))
     subprocess.run(['tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.'],
-                   env=env, cwd=directory, check=True)
+                   env=env, cwd=directory, check=True, timeout=30)
 
 
 def authenticate(console, key):
@@ -122,7 +124,8 @@ def isolate(options):
         env = {'HOME': tmp, 'TMPDIR': tmp, 'PATH': os.environ['PATH'], 'COPYFILE_DISABLE': '1'}
         build(directory, env)
         key = secrets.token_bytes(32)
-        stage(directory, env, options.app, options.args, key)
+        stage(directory, env, options.app, options.args, key,
+              out_bytes=getattr(options, 'out_bytes', OUT_BYTES))
         with subprocess.Popen(['./vm', kernel], cwd=directory, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE) as vm:
             try:
@@ -137,13 +140,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernel', type=Path, default=KERNEL)
     parser.add_argument('--timeout', type=int, default=30, help='VM wall time in seconds (default: 30)')
+    parser.add_argument('--out-bytes', type=int, default=OUT_BYTES,
+                        help='guest page-aligned output capacity in bytes (default/max: 1048576)')
     parser.add_argument('app', type=Path)
     parser.add_argument('args', nargs=argparse.REMAINDER)
     options = parser.parse_args()
     try:
         report = isolate(options)
-    except subprocess.TimeoutExpired:
-        print('isolate: VM deadline exceeded; launcher killed and reaped', file=sys.stderr)
+    except subprocess.TimeoutExpired as error:
+        print(f'isolate: {error.cmd[0]} deadline exceeded', file=sys.stderr)
         return 124
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f'isolate: {error}', file=sys.stderr)

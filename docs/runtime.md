@@ -111,7 +111,22 @@ sudo ./target/debug/tera run ./rootfs --config policy.json --audit ./new-report.
 |---|---|---|
 | tmpfs 容量 | マウント情報と `/proc/PID/root/scratch` の `statvfs` | 同左 |
 | TCP 待受 | `/proc/PID/net/tcp` | 同左 |
-| 実際のサービス応答 | 接続せず、既定応答も `unknown` | `access` 付きで通常応答・切断と[最小遅延](scenarios.md#http-の最小遅延を監査するm27)を検査。DNS は対象外 |
+| 実際のサービス応答 | 接続せず、既定応答も `unknown` | `access` 付きで通常応答・切断と[最小遅延](scenarios.md#http-の最小遅延を監査するm27)を検査 |
+| `service.dns` | 問い合わせず `unknown` | `dns_expect` 指定時に限り、制限前の起動処理で固定の A 応答を照合 |
 | Landlock の許可先・監督側の期限 | `/proc` からは復元できず `unknown` | 受理された規則・子の検査結果と監督側の期限を照合 |
 
 `policy.json` の例と読み取り専用の境界は [アクセス制御](access.md) を参照。`--audit` は `execve` 直前の検査で、実行成功やその後の状態までは保証しない。
+
+### 内蔵 DNS の応答を監査する（M28）
+
+`run --audit` またはシナリオの `audit:true` で、次のように指定する。
+
+```json
+{"timeout_ms":2000,"access":{"execute":["/bin"]},"service":{"port":9000,"disconnect":true,"delay_ms":25,"dns":true,"dns_expect":"127.0.0.1"}}
+```
+
+`dns_expect` は期待する IPv4 アドレスで、問い合わせ先や内蔵サービスの設定は変えない。`dns:true`、`access`、起動前監査がすべて必要。`access` 付きで `dns:true` だけを指定すると従来どおり拒否する。`access` なしの従来の DNS 利用には指定しない。
+
+起動処理は新しいネットワーク名前空間で内蔵サービスを開始し、`127.0.0.1:53` に `conc.test` の A レコードだけを問い合わせる。上限は 1 秒と起動期限の残りの短い方。応答の識別子・質問・回答形式を確認し、ソケットを閉じてからアプリ用の制限を適用する。アプリには UDP を許可しない。HTTP の応答・切断と最小遅延は制限後に別々に検査する。
+
+`audit.json` の `service.dns` は期待値 `requested` と実測値 `observed` を記録する。例えば期待値を `192.0.2.1` に変えると、実測値は `127.0.0.1` のまま `different` になる。HTTP の応答と最小遅延がともに `match` でも、有効な DNS 応答やその検査記録がなければ `service.dns` は `unknown`（`observed:null`）になる。どちらもアプリを起動しない。実行全体の期限が監査中に切れた場合は監査未完了となる。オフライン比較では再問い合わせしない。

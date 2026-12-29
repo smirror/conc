@@ -21,20 +21,36 @@ import isolate
 # and exercise the actual post-exec socket filter independently of the VM check.
 PROBE = r'''
 package main
-import ("fmt"; "os"; "strings"; "syscall"; "time")
+import ("errors"; "fmt"; "os"; "strings"; "syscall"; "time")
 func main() {
     if os.Getpid() != 1 || len(os.Environ()) != 1 || os.Getenv("PATH") == "" { panic("PID/env") }
-    for _, path := range []string{os.Args[1], "/key", "/dev/hvc0", "/out/state"} {
+    for _, path := range []string{os.Args[1], "/key", "/dev/hvc0", "/out/state", "/out/extra"} {
         if _, err := os.Stat(path); !os.IsNotExist(err) { panic(path) }
     }
     if _, err := os.ReadFile(os.Args[1]); err == nil { panic("host sentinel readable") }
     if _, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0); err != syscall.EPERM {
         panic("socket not denied")
     }
+    if err := os.WriteFile("/bin/state", []byte("created"), 0600); err == nil { panic("bin writable") }
     if err := os.WriteFile("/out/state", []byte("created"), 0600); err != nil { panic(err) }
     if data, err := os.ReadFile("/out/state"); err != nil || string(data) != "created" { panic("state") }
     n, _ := fmt.Println("PID=1 env=PATH sentinel/key/console=ENOENT socket=EPERM state=absent->created")
     switch os.Args[2] {
+    case "budget":
+        if err := os.WriteFile("/out/extra", nil, 0600); err != nil { panic(err) }
+        if err := os.WriteFile("/out/state", make([]byte, 65536), 0600); err != nil { panic(err) }
+        if err := os.WriteFile("/out/extra", []byte("x"), 0600); !errors.Is(err, syscall.ENOSPC) {
+            panic("expected block ENOSPC")
+        }
+        // Free the data pages before testing inodes; keep extra for the next VM check.
+        if err := os.Remove("/out/state"); err != nil { panic(err) }
+        for i := 1; i < 64; i++ {
+            if err := os.WriteFile(fmt.Sprintf("/out/%d", i), nil, 0600); err != nil { panic(err) }
+        }
+        if err := os.WriteFile("/out/last", nil, 0600); !errors.Is(err, syscall.ENOSPC) {
+            panic("expected inode ENOSPC")
+        }
+        fmt.Println("65536 bytes and 64 inodes: ENOSPC")
     case "again":
         fmt.Print(strings.Repeat("\x00", 4096-n)) // six bytes each in JSON
     case "forge":
@@ -139,12 +155,16 @@ def run(tmp):
         assert sentinel.read_text() == marker
         assert not list(tmp.glob('tera-isolate-*'))
 
-    def cli(mode, status):
-        result = subprocess.run([sys.executable, '-B', isolate.__file__, app, sentinel, mode],
+    def cli(mode, status, *flags):
+        result = subprocess.run([sys.executable, '-B', isolate.__file__, *flags, app, sentinel, mode],
                                 env=env, capture_output=True, text=True)
         clean()
         assert result.returncode == status, (result.returncode, result.stderr, result.stdout[:512])
         assert marker not in result.stdout + result.stderr
+        if status == 125:
+            assert not result.stdout and 'invalid /out budget' in result.stderr
+            assert 'state=absent' not in result.stderr
+            return None
         report = json.loads(result.stdout)
         assert report['verified'] and report['status'] == status
         assert report['network'] == 'no NIC or active non-loopback; ENETUNREACH'
@@ -182,8 +202,12 @@ def run(tmp):
                 raise AssertionError('unsupported grant accepted')
         clean()
         print('unsupported architecture (simulated) and unsupported /proc grant (live) refused')
+    cli('budget', 125, '--out-bytes', '1')  # Cannot enforce a fraction of a guest page.
+    limited = cli('budget', 0, '--out-bytes', '65536')
+    assert limited['output'].splitlines()[1] == '65536 bytes and 64 inodes: ENOSPC'
+    print('unaligned budget refused; block and inode limits enforced')
     second = cli('again', 0)
-    assert first['boot_id'] != second['boot_id'] and not second['truncated']
+    assert len({first['boot_id'], limited['boot_id'], second['boot_id']}) == 3 and not second['truncated']
     assert len(second['output']) == 4096 and second['output'].endswith('\x00' * 4000)
     print('fresh boot and empty /out after normal and abnormal teardown; host sentinel unchanged')
 

@@ -122,6 +122,13 @@ impl Init<'_> {
         }
         std::env::set_current_dir(&self.config.process.cwd)?;
         rlimits::apply(&self.config.process.rlimits, &self.listener)?;
+        if let Some(mask) = self.config.process.umask() {
+            // SAFETY: clone3 does not share CLONE_FS. Change only init's mask,
+            // after mount setup and before the workload's syscall filter.
+            if unsafe { libc::umask(mask) } > 0o777 {
+                return Err(io::Error::other("failed to apply process.user.umask"));
+            }
+        }
         if let Some(policy) = &self.config.linux.seccomp {
             policy.install()?;
         }

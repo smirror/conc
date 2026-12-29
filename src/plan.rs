@@ -26,9 +26,9 @@ pub(crate) struct Access {
 
 impl Access {
     pub fn validate(&self, service: Option<&Service>) -> io::Result<()> {
-        if service.is_some_and(|s| s.dns) {
+        if service.is_some_and(|s| s.dns && s.dns_expect.is_none()) {
             return Err(io::Error::other(
-                "access mode supports only the private TCP service, not UDP DNS",
+                "access mode supports only the private TCP service, not UDP DNS; use dns_expect for a fixture audit",
             ));
         }
         for path in self.read.iter().chain(&self.write).chain(&self.execute) {
@@ -60,6 +60,18 @@ pub(crate) struct Service {
     pub disconnect: bool,
     #[serde(default)]
     pub dns: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dns_expect"
+    )]
+    pub dns_expect: Option<std::net::Ipv4Addr>,
+}
+
+fn dns_expect<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<std::net::Ipv4Addr>, D::Error> {
+    std::net::Ipv4Addr::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -90,6 +102,21 @@ impl Limits {
 }
 
 impl Config {
+    pub(crate) fn validate_audit(&self, audit: bool) -> io::Result<()> {
+        if !audit
+            && self
+                .service
+                .as_ref()
+                .is_some_and(|s| s.dns_expect.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "service.dns_expect requires audit",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn load(file: &Path) -> io::Result<Self> {
         let config: Self = serde_json::from_slice(&fs::read(file)?)?;
         config.validated()
@@ -104,6 +131,16 @@ impl Config {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "scratch size, timeout and port must be positive",
+            ));
+        }
+        if config
+            .service
+            .as_ref()
+            .is_some_and(|s| s.dns_expect.is_some() && (!s.dns || config.access.is_none()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "service.dns_expect requires dns:true and access",
             ));
         }
         if let Some(access) = &config.access {

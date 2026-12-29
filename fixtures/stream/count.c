@@ -5,9 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
-static int count(const char *path, off_t offset) {
+static int count(const char *path, off_t offset, int scatter) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         perror(path);
@@ -16,15 +17,21 @@ static int count(const char *path, off_t offset) {
     unsigned long lines = 0, words = 0, bytes = 0;
     int in_word = 0;
     unsigned char buf[256];
+    // Reverse memory order so a flat copy cannot masquerade as scatter I/O.
+    enum { HEAD = 32, TAIL = sizeof buf - HEAD };
+    struct iovec parts[] = {{buf + TAIL, HEAD}, {buf, TAIL}};
     ssize_t n;
     for (;;) {
-        n = offset < 0 ? read(fd, buf, sizeof buf) : pread(fd, buf, sizeof buf, offset);
+        if (scatter) n = readv(fd, parts, 2);
+        else if (offset >= 0) n = pread(fd, buf, sizeof buf, offset);
+        else n = read(fd, buf, sizeof buf);
         if (n <= 0) break;
         if (offset >= 0) offset += n;
         bytes += n;
         for (ssize_t i = 0; i < n; ++i) {
-            lines += buf[i] == '\n';
-            if (isspace(buf[i])) in_word = 0;
+            unsigned char c = scatter ? buf[i < HEAD ? TAIL + i : i - HEAD] : buf[i];
+            lines += c == '\n';
+            if (isspace(c)) in_word = 0;
             else if (!in_word) {
                 ++words;
                 in_word = 1;
@@ -41,7 +48,7 @@ static int count(const char *path, off_t offset) {
 }
 
 int main(int argc, char **argv) {
-    int first = 1;
+    int first = 1, scatter = 0;
     off_t offset = -1;
     if (argc >= 2 && !strcmp(argv[1], "--offset")) {
         if (argc < 4) return 1;
@@ -51,12 +58,15 @@ int main(int argc, char **argv) {
         if (start > UINT32_MAX) return 1;
         offset = start;
         first = 3;
+    } else if (argc >= 2 && !strcmp(argv[1], "--readv")) {
+        scatter = 1;
+        first = 2;
     }
     if (argc <= first) {
-        fprintf(stderr, "usage: count [--offset N] FILE ...\n");
+        fprintf(stderr, "usage: count [--offset N | --readv] FILE ...\n");
         return 1;
     }
     int failed = 0;
-    for (int i = first; i < argc; ++i) failed |= count(argv[i], offset);
+    for (int i = first; i < argc; ++i) failed |= count(argv[i], offset, scatter);
     return failed || fflush(stdout) != 0;
 }

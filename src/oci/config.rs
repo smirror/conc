@@ -51,6 +51,12 @@ pub(super) struct Process {
     pub rlimits: Vec<Limit>,
 }
 
+impl Process {
+    pub fn umask(&self) -> Option<libc::mode_t> {
+        self.user.umask
+    }
+}
+
 // Omission is distinct from an explicitly malformed (null) security policy.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -63,6 +69,8 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 struct User {
     uid: u32,
     gid: u32,
+    #[serde(default, deserialize_with = "present")]
+    umask: Option<libc::mode_t>,
     #[serde(default)]
     additional_gids: Vec<u32>,
 }
@@ -120,6 +128,9 @@ impl Config {
             return Err(io::Error::other(
                 "only non-terminal uid:gid 0:0 without additional groups is supported",
             ));
+        }
+        if p.umask().is_some_and(|mask| mask > 0o777) {
+            return Err(io::Error::other("process.user.umask must be in 0..=511"));
         }
         if !p.cwd.is_absolute()
             || !p.args.first().is_some_and(|s| {
