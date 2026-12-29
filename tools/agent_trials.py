@@ -189,11 +189,12 @@ def publish(out, result, selected, cancel):
         rename.restype = ctypes.c_int
         RENAME_EXCL = 0x00000004
         src, dst = os.fsencode(staged), os.fsencode(out)
+        # Logging may fail (e.g. a closed pipe). Do it before committing output.
+        print('overlap_ns', result['overlap_ns'], 'proposed', result['selected'], flush=True)
         check_cancel(cancel)
         if rename(src, dst, RENAME_EXCL) != 0:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error), out)
-    print('overlap_ns', result['overlap_ns'], 'selected', result['selected'], flush=True)
 
 
 def environment(tmp):

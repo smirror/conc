@@ -128,6 +128,11 @@ def controls(tmp, model, original, report):
         agents.publish(empty, report, 'candidate', threading.Event())
     assert empty.stat().st_ino == inode and not list(empty.iterdir())
 
+    broken = tmp / 'broken'
+    with mock.patch('builtins.print', side_effect=BrokenPipeError), raises(BrokenPipeError):
+        agents.publish(broken, report, 'candidate', threading.Event())
+    assert not broken.exists() and not list(tmp.glob('.tera-report-*'))
+
     # Late interruption, after writing the candidate but before publication completes.
     cancel = threading.Event()
     write = Path.write_text
