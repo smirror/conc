@@ -8,6 +8,7 @@ on:
       - 'src/**'
       - 'tests/**'
       - 'tools/check_docs.py'
+      - 'tools/verify.py'
       - '**/*.md'
       - 'examples/**'
       - '.github/workflows/rust.yml'
@@ -33,6 +34,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test host-side verification helpers
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
       - name: Check documentation and examples
         run: python3 -B tools/check_docs.py
       - name: Format and lint

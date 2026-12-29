@@ -17,6 +17,7 @@
 ## 1. ローカルの確認
 
 ```sh
+python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 python3 -B tools/check_docs.py
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -25,11 +26,29 @@ cargo test --locked
 
 [Rust ワークフロー](../.github/workflows/rust.yml) は `main` 向け PR、`main` と検証用 `ci-check/**` への push のうち、依存定義・ソース・テスト・ガイドや例・検査自身の変更で起動する。Linux と macOS の双方で相対リンク・見出し・JSON と CLI を検査し、Linux で整形・Clippy も確認する。チェックアウトへの書き戻しや特権実行は行わない。Actions の実績は対象コミットのチェックで確認する。
 
+[比較のホスト試験](../tests/cli/compare.rs)は `cargo test --locked --test cli compare_input_evidence` でも単独実行できる。合成レポート9組を双方向・3モードで実際の CLI に渡し、同一・アプリのみ変更・入力変更・旧版の由来不明・入力の矛盾を区別する。実際の記録と再生は引き続き `scenario` スイートで確認する。
+
+[VM 準備のスモークテスト](../tests/test_vm.py)は Cargo の旧・新出力配置と全順序、通常バイナリ・単体テスト・統合テストの欠落を合成データで検査する。`unittest` は VM、ダウンロード、特権を必要としない。
+
 Linux ターゲット導入済みなら、macOS で通常のビルド対象にならないコードも確認する。
 
 ```sh
 cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings
 ```
+
+### macOS ジョブがキャンセルされたとき
+
+`cancelled` だけでは原因を断定できない。PR の現在の HEAD と Actions の対象 SHA を照合し、ジョブの実行ステップと注釈を確認する。以下の `RUN` は対象の Rust ワークフロー実行 ID、`JOB` は一覧の macOS ジョブ ID に置き換える。
+
+```sh
+gh api repos/{owner}/{repo}/actions/runs/RUN/jobs --jq '.jobs[] | [.id,.name,.head_sha,.run_attempt,.status,.conclusion,.runner_name,(.steps|length)]'
+gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
+```
+
+- 実行ステップがありテストが失敗した場合は、該当ステップのログで原因を調べて修正する。新しい push で置き換えられた旧 SHA や、手動で停止された実行は勝手に再開しない。
+- ランナー未割当・実行ステップなしで、注釈にも `not acquired` や `capacity constraints` がある場合は、テスト未実施として扱う。[実例の初回](https://github.com/smirror/terrarium/actions/runs/52454855306/job/162269463032)はこの状態だった。
+- 対象 SHA が変わらず、権限・利用枠がある場合に限り、担当者が `gh api --method POST repos/{owner}/{repo}/actions/jobs/JOB/rerun` で当該ジョブを指定する。依存ジョブも再実行され得る。完了後に上の一覧を再取得し、同じ SHA、増えた `run_attempt`、新しいジョブ ID と `success` を確認する。[実例の再実行](https://github.com/smirror/terrarium/actions/runs/52454855306/job/162279475122)は同じ `c4563cf` の試行2で成功した。
+- 解消しなければ GitHub Status と利用枠を確認し、SHA・実行 URL・注釈・未実施項目を PR に残す。担当者に再開を引き継ぎ、容量回復後の成功まで保留する。自動再試行ループや保護設定の緩和で代替しない。
 
 ## 2. 必要な Linux 試験だけを選ぶ
 
@@ -82,6 +101,19 @@ python3 -B tests/agent_trials.py NEW_AGENT_REPORT
 `comparison.json` で各試行の成否と候補選択を確認する。推論結果にはばらつきがあり、`selected.go` は合格した候補がある場合だけ生成される。
 
 ## 結果を記録するとき
+
+[検証の集約](../tools/verify.py)は **コミット済みの HEAD** を一時領域に展開して実行する。未コミットの差分は含まない。検査項目や判定がすり替わらないように、実行中の `tools/verify.py` が展開した版と異なる場合は検査を開始せず終了する。信頼できる版で、既存ファイルを上書きしない出力先を使う。
+
+```sh
+# Apple Silicon Mac。上記 1〜3 と設定例2件を実行（4 の隔離・実モデル試験は対象外）
+python3 -B tools/verify.py --full --logs target/private-full
+# ホストのみ。Linux ターゲットと VM は未実施として記録する（正常に検査できても終了2）
+python3 -B tools/verify.py --host-only --logs target/private-host
+```
+
+標準出力の JSON に対象 SHA、ツール版、検査名・コマンド、`status`、終了値 `exit`、未実施なら `reason` を記録する。全件合格は `passed`（終了0）、失敗があれば `failed`（終了1）、失敗なしでも未実施や版の取得不能があれば `incomplete`（終了2）。起動できなかった検査は失敗とし、未実施と同様 `exit` は `null`。起動準備の失敗や中断で JSON が完成しなければ合格ではない。
+
+`--logs` は**新規の非公開ディレクトリ**。各 `<検査名>.log` にコマンドの生出力を残す。外部に共有できるのは内容を確認した集約 JSON のみ。ログ・ツールの標準エラー・入力・保存物は添付しない。公開用 JSON はログの文字列を伏せ字にするのではなく、決められた項目と数値の版だけから作る。[集約の対照試験](../tests/test_verify.py)は通常のホスト検査に含まれる。
 
 検証したコミット ID、OS・カーネル・アーキテクチャ、コマンド、終了値、ログの場所を残す。速度比較は [同じ入力・並列度](branches.md#並列実行と全コピーの再測定) で行う。未実施や未対応を合格に含めない。レポートや記録は機密データを含み得るため、そのまま公開しない。
 
