@@ -1,7 +1,7 @@
 //! Offline comparison of completed `scenario test` reports. Never run a command
 //! from a report, or resolve any path described by the workload itself.
 use crate::artifact::{digest, input, present};
-use crate::provenance::ReportBase;
+use crate::provenance::{InputEvidence, ReportBase};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -122,7 +122,7 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
     })
 }
 
-fn read_report(root: &Path) -> io::Result<Report> {
+fn read_report(root: &Path) -> io::Result<(Report, InputEvidence)> {
     let mut summary: Summary = serde_json::from_reader(input(&root.join("summary.json"))?)?;
     let count = summary.trials.len();
     if !(1..=256).contains(&count) || summary.matched != summary.trials.iter().all(|t| t.matched) {
@@ -175,15 +175,13 @@ fn read_report(root: &Path) -> io::Result<Report> {
             return Err(invalid("duplicate case name and repetition"));
         }
     }
-    if !base.consistent() {
-        return Err(invalid("inconsistent recording and application origin"));
-    }
-    Ok(entries)
+    Ok((entries, base.finish().map_err(invalid)?))
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_recording(root: &Path, id: &str) -> io::Result<()> {
-    let entries = read_report(root).map_err(|e| invalid(&format!("invalid replay source: {e}")))?;
+    let (entries, _) =
+        read_report(root).map_err(|e| invalid(&format!("invalid replay source: {e}")))?;
     if !entries
         .values()
         .any(|entry| entry.id == id && entry.result["trace_sha256"].is_string())
@@ -261,8 +259,11 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     };
     let read =
         |root: &Path| read_report(root).map_err(|e| invalid(&format!("{}: {e}", root.display())));
-    let left = read(Path::new(before))?;
-    let right = read(Path::new(after))?;
+    let (left, left_base) = read(Path::new(before))?;
+    let (right, right_base) = read(Path::new(after))?;
+    if !left_base.compatible(&right_base) {
+        return Err(invalid("inconsistent file evidence for identical inputs"));
+    }
     let named = |r: &Report| matches!(r.keys().next(), Some(Key::Named(..)));
     if named(&left) != named(&right) {
         return Err(invalid("cannot match named and unnamed reports"));

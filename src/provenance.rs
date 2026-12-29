@@ -87,15 +87,65 @@ impl ReportBase {
         true
     }
 
-    // Check after all trials: a command may precede the first recording.
-    pub fn consistent(&self) -> bool {
-        self.initial.as_ref().is_none_or(|initial| {
-            initial.iter().all(|(path, hash)| {
-                self.commands
-                    .get(Path::new(path))
-                    .is_none_or(|origin| origin.application_sha256 == *hash)
-            })
-        })
+    // Collect the evidence once, independent of trial order and case names.
+    pub fn finish(self) -> Result<InputEvidence, &'static str> {
+        let mut files = BTreeMap::new();
+        let mut exclusions = BTreeMap::new();
+        let mut full_tree = None;
+        for (path, origin) in self.commands {
+            // Capture omits just the regular executable. All commands
+            // without one hash the same complete tree instead.
+            let excluded = origin.application_sha256.as_ref().map(|_| path.clone());
+            let id = origin.inputs_sha256;
+            if excluded.is_none() && full_tree.get_or_insert_with(|| id.clone()) != &id {
+                return Err("inconsistent input identities");
+            }
+            if exclusions.entry(id).or_insert_with(|| excluded.clone()) != &excluded {
+                return Err("inconsistent input identities");
+            }
+            files.insert(path, origin.application_sha256);
+        }
+        for (path, hash) in self.initial.unwrap_or_default() {
+            if files
+                .entry(PathBuf::from(path))
+                .or_insert_with(|| hash.clone())
+                != &hash
+            {
+                return Err("inconsistent recording and application origin");
+            }
+        }
+        Ok(InputEvidence { files, exclusions })
+    }
+}
+
+pub(crate) struct InputEvidence {
+    // A missing key is unknown; a present None means no regular file.
+    files: BTreeMap<PathBuf, Option<String>>,
+    exclusions: BTreeMap<String, Option<PathBuf>>,
+}
+
+impl InputEvidence {
+    // Equal input IDs commit to equal included bytes, even if the cases
+    // were renamed, reordered or removed. This is an integrity check, not
+    // the optional --same-inputs policy. Legacy reports make no such claim.
+    pub fn compatible(&self, other: &Self) -> bool {
+        for (id, excluded) in &self.exclusions {
+            let Some(peer) = other.exclusions.get(id) else {
+                continue;
+            };
+            for (path, before) in &self.files {
+                let Some(after) = other.files.get(path) else {
+                    continue;
+                };
+                // A program is itself an input to every other command.
+                let a = before.as_ref().filter(|_| excluded.as_ref() != Some(path));
+                let b = after.as_ref().filter(|_| peer.as_ref() != Some(path));
+                if a != b {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 

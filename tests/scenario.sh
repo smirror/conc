@@ -49,14 +49,26 @@ expect compare --regressions-only --same-inputs "$old" "$old"
 run replay "$base" "$old" 0004 "$work/old-replayed" >/dev/null
 grep -q '"replay_match":true' "$work/old-replayed/stdout"
 echo 'base controls: mixed commands and repeated cases OK; legacy unknown, strict=2, replay OK'
+hash=$(printf different | sha256sum | cut -d' ' -f1)
+change_initial() (
+    # Keep the embedded trace and both artifact digests in sync.
+    for file in trace.json stdout; do
+        sed -i "s|\(\"initial\":{[^}]*\"$3\":\"\)[a-f0-9]*|\1$hash|" "$2/$file"
+        if cmp -s "$1/$file" "$2/$file"; then exit 1; fi
+        digest=$(sha256sum "$2/$file" | cut -d' ' -f1)
+        sed -i "s/\"${file%.json}_sha256\":\"[a-f0-9]*\"/\"${file%.json}_sha256\":\"$digest\"/" "$2/result.json"
+    done
+)
 invalid=0
-for field in adapter loader value old_adapter inputs_sha256 application_sha256 record_app unknown_app missing_origin runtime runtime_sha256 kernel architecture os other_case common_file; do
+for field in adapter loader value old_adapter inputs_sha256 application_sha256 record_app unknown_app missing_origin runtime runtime_sha256 kernel architecture os other_case common_file duplicate_inputs; do
     source=$out; id=0004
     if [ "$field" = old_adapter ]; then source=$old; fi
     altered=$work/base-$field
     cp -a "$source" "$altered"
-    hash=$(printf different | sha256sum | cut -d' ' -f1)
     case "$field" in
+        duplicate_inputs)
+            # Distinct regular commands cannot exclude the same base entry.
+            sed -i "s/\"inputs_sha256\":\"[a-f0-9]*\"/\"inputs_sha256\":\"$hash\"/g" "$altered/summary.json" ;;
         common_file)
             # The two application hashes now agree with each other, but
             # contradict the same path in every save trace.
@@ -67,12 +79,7 @@ for field in adapter loader value old_adapter inputs_sha256 application_sha256 r
             path=/lib/conc-test.so
             if [ "$field" = loader ]; then path=/lib/ld-musl-aarch64.so.1; id=0002; fi
             if [ "$field" = value ]; then path=/data/value; fi
-            for file in trace.json stdout; do
-                sed -i "s|\(\"initial\":{[^}]*\"$path\":\"\)[a-f0-9]*|\1$hash|" "$altered/$id/$file"
-                if cmp -s "$source/$id/$file" "$altered/$id/$file"; then exit 1; fi
-                digest=$(sha256sum "$altered/$id/$file" | cut -d' ' -f1)
-                sed -i "s/\"${file%.json}_sha256\":\"[a-f0-9]*\"/\"${file%.json}_sha256\":\"$digest\"/" "$altered/$id/result.json"
-            done ;;
+            change_initial "$source/$id" "$altered/$id" "$path" ;;
         *)
             key=$field; replacement=\"$hash\"
             case "$field" in
@@ -107,6 +114,7 @@ for field in adapter loader value old_adapter inputs_sha256 application_sha256 r
     case "$field" in
         adapter|old_adapter|loader|value) reason='inconsistent recording' ;;
         common_file) reason='inconsistent recording and application origin' ;;
+        duplicate_inputs) reason='inconsistent input identities' ;;
         missing_origin) reason='missing or invalid origin' ;;
         *) reason='inconsistent origin within report' ;;
     esac
@@ -114,6 +122,64 @@ for field in adapter loader value old_adapter inputs_sha256 application_sha256 r
         cat "$work/err"
         invalid=1
     fi
+done
+[ "$invalid" = 0 ] || exit 1
+# Across reports, an unchanged input digest commits to all known files
+# except that command's own executable. Exercise all three compare modes.
+cat > "$work/single" <<'JSON'
+{"count":1,"parallel":1,"cases":[{"command":["/bin/save"],"config":{"timeout_ms":3000},"record":{"seconds":7,"byte":1},"expect":{"exit":0,"fired_count":0}}]}
+JSON
+single=$work/one
+run test "$base" "$work/single" "$single" >/dev/null
+invalid=0
+for field in same adapter loader value application input legacy sibling; do
+    left=$single; right=$work/pair-$field; want=2/2/2; label=''
+    case "$field" in
+        same) right=$left; want=0/0/0 ;;
+        application|input|legacy)
+            tree=$work/tree-$field
+            cp -a "$base" "$tree"
+            if [ "$field" = application ]; then
+                # A real new executable digest with unchanged behavior.
+                chmod u+w "$tree/bin/save"
+                printf x >> "$tree/bin/save"
+                want=1/0/0; label=application
+            else
+                printf x > "$tree/data/value"
+                want=1/0/2; label=inputs
+            fi
+            run test "$tree" "$work/single" "$right" >/dev/null
+            if [ "$field" = legacy ]; then
+                sed -i 's/"format_version":3/"format_version":2/;s/"origin":{[^}]*},//' "$right/summary.json"
+                label=unknown
+            fi ;;
+        sibling)
+            # A single executable can change, but it is still an input
+            # for every other command (including /bin/save) in this BASE.
+            left=$out; cp -a "$left" "$right"
+            sed -i "s/\(\"id\":\"000[36]\"[^}]*\"application_sha256\":\"\)[a-f0-9]*/\1$hash/g" "$right/summary.json" ;;
+        adapter|loader|value)
+            cp -a "$left" "$right"
+            case "$field" in
+                adapter) path=/lib/conc-test.so ;;
+                loader) path=/lib/ld-musl-aarch64.so.1 ;;
+                value) path=/data/value ;;
+            esac
+            change_initial "$left/0001" "$right/0001" "$path" ;;
+    esac
+    # Each side is internally consistent; only the pair has both claims.
+    run compare "$right" "$right" | grep -q '"equal":true'
+    for direction in forward reverse; do
+        normal=0; gate=0; strict=0
+        run compare "$left" "$right" >"$work/result" 2>"$work/err" || normal=$?
+        run compare --regressions-only "$left" "$right" >/dev/null 2>&1 || gate=$?
+        run compare --regressions-only --same-inputs "$left" "$right" >/dev/null 2>&1 || strict=$?
+        echo "input pair $field $direction: $normal/$gate/$strict"
+        if [ "$normal/$gate/$strict" != "$want" ]; then invalid=1; fi
+        if [ "$want" = 2/2/2 ]; then grep -q 'inconsistent file evidence for identical inputs' "$work/err" || invalid=1; fi
+        if [ -n "$label" ]; then grep -Fq "\"fields\":[\"$label\"]" "$work/result" || invalid=1; fi
+        swap=$left; left=$right; right=$swap
+    done
 done
 [ "$invalid" = 0 ] || exit 1
 # Require the same pre-exec checks at capture and at replay.
