@@ -51,10 +51,28 @@ check "${read_event}5,\"bytes\":[65,32,66,10,67]},${read_event}0,\"bytes\":[]},$
 check "${read_event}256," "$trace"
 check "${read_event}45," "$trace"
 cp "$trace" "$tmp/original"
+
+# Start at the same byte offset in each file, advancing by the actual result.
+positioned=$tmp/positioned.json
+printf '1 2 3 /data/a\n1 1 299 /data/b\n' >"$tmp/expected"
+"$tera" run "$root" -- /bin/count --offset 2 /data/a /data/b >"$tmp/direct"
+cmp "$tmp/expected" "$tmp/direct"
+expect 0 record "$root" "$positioned" -- /bin/count --offset 2 /data/a /data/b
+check '"format":"tera.stream.v2"' "$positioned"
+check '"inputs":["--offset","2","/data/a","/data/b"]' "$positioned"
+check '"op":"pread"' "$positioned"
+check '"size":256,"offset":2,"result":3,"bytes":[66,10,67]' "$positioned"
+check '"offset":5,"result":0,"bytes":[]' "$positioned"
+check '"offset":258,"result":43,' "$positioned"
+check '"offset":301,"result":0,"bytes":[]' "$positioned"
 rm "$root/data/a"
 echo changed >"$root/data/b"
 expect 0 replay "$root" "$trace"
 match
+expect 0 replay "$root" "$positioned"
+check '"replay_match":true'
+check '"events":9'
+check '"stdout":"1 2 3 /data/a\n1 1 299 /data/b\n"'
 [ ! -e "$root/data/a" ] && [ "$(cat "$root/data/b")" = changed ] || exit 1
 mv "$root/data" "$tmp/absent"
 expect 0 replay "$root" "$trace"
@@ -66,7 +84,7 @@ echo 'count: direct output matches; 9 openat/read/close events, 2 matching repla
 # Mismatched requests must stop before supplying the result. A valid change
 # to a returned byte must actually reach count and change its computed output.
 changed() {
-    sed "$1" "$trace" >"$tmp/changed"
+    sed "$1" "${3:-$trace}" >"$tmp/changed"
     expect 4 replay "$root" "$tmp/changed"
     check "first discrepancy: $2"
 }
@@ -76,6 +94,15 @@ changed 's/65,32,66/65,88,66/' 'stdout'
 changed 's/"code":0/"code":1/' 'exit'
 changed "s/,$close_event]/]/" 'event 9 request'
 changed "s/$close_event]/$close_event,$close_event]/" 'event 10'
+changed 's/"offset":258/"offset":257/' 'event 7 request' "$positioned"
+changed 's/66,10,67/66,32,67/' 'stdout' "$positioned"
+changed 's/],"code"/,{"op":"pread","fd":9,"size":256,"offset":301,"result":0,"bytes":[]}],"code"/' 'event 10' "$positioned"
+for edit in 's/"offset":2,/"offset":-1,/' 's/66,10,67/66,67/' 's/tera.stream.v2/tera.stream.v1/'; do
+    sed "$edit" "$positioned" >"$tmp/bad"
+    expect 125 replay "$root" "$tmp/bad"
+    check 'unsupported stream trace'
+done
+echo 'pread: changed and missing files, offset mismatch, recomputation, extra event and invalid trace checks: OK'
 printf x >>"$root/bin/count"
 expect 4 replay "$root" "$trace"
 check 'first discrepancy: initial'
@@ -106,6 +133,9 @@ reject() {
 }
 reject 2 /bin/save /data/a
 check 'Usage: tera stream record'
+reject 2 /bin/count --offset -1 /data/a
+reject 2 /bin/count --offset 4294967296 /data/a
+reject 2 /bin/count --offset 2
 reject 2 /bin/count /data/../bin/count
 reject 2 /bin/count /data/a /data/a /data/a /data/a /data/a
 ln -s a "$root/data/link"

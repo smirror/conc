@@ -11,13 +11,16 @@ use std::{
     path::Path,
 };
 
-const USAGE: &str = "Usage: tera stream record ROOTFS TRACE -- /bin/count /data/NAME ...
+const USAGE: &str =
+    "Usage: tera stream record ROOTFS TRACE -- /bin/count [--offset N] /data/NAME ...
        tera stream replay ROOTFS TRACE";
 const FORMAT: &str = "tera.stream.v1";
+const POSITIONED_FORMAT: &str = "tera.stream.v2";
 const PROGRAM: &str = "/bin/count";
 const ADAPTER: &str = "/lib/tera-stream.so";
 const MAX_EVENTS: usize = 64;
 const CHUNK: usize = 256;
+const MAX_OFFSET: i64 = u32::MAX as i64 + (MAX_EVENTS * CHUNK) as i64;
 const MAX_TRACE: u64 = 128 * 1024;
 
 // Field order is also the private JSON-lines protocol with the adapter. Never
@@ -36,6 +39,13 @@ enum Event {
         result: i32,
         bytes: Vec<u8>,
     },
+    Pread {
+        fd: i32,
+        size: usize,
+        offset: i64,
+        result: i32,
+        bytes: Vec<u8>,
+    },
     Close {
         fd: i32,
         result: i32,
@@ -43,7 +53,7 @@ enum Event {
 }
 
 impl Event {
-    fn valid(&self) -> bool {
+    fn valid(&self, format: &str) -> bool {
         match self {
             Self::Openat {
                 path,
@@ -55,16 +65,29 @@ impl Event {
                 size,
                 result,
                 bytes,
+            } => format == FORMAT && valid_read(*fd, *size, *result, bytes),
+            Self::Pread {
+                fd,
+                size,
+                offset,
+                result,
+                bytes,
             } => {
-                *fd >= 0
-                    && (1..=CHUNK).contains(size)
-                    && *result >= -4095
-                    && bytes.len() == (*result).max(0) as usize
-                    && bytes.len() <= *size
+                format == POSITIONED_FORMAT
+                    && (0..=MAX_OFFSET).contains(offset)
+                    && valid_read(*fd, *size, *result, bytes)
             }
             Self::Close { fd, result } => *fd >= 0 && (-4095..=0).contains(result),
         }
     }
+}
+
+fn valid_read(fd: i32, size: usize, result: i32, bytes: &[u8]) -> bool {
+    fd >= 0
+        && (1..=CHUNK).contains(&size)
+        && result >= -4095
+        && bytes.len() == result.max(0) as usize
+        && bytes.len() <= size
 }
 
 #[derive(Serialize, Deserialize)]
@@ -131,14 +154,7 @@ fn check_sources(root: &Path, inputs: &[String]) -> io::Result<()> {
 
 fn load(path: &Path) -> io::Result<Trace> {
     regular(path, MAX_TRACE)?;
-    let trace: Trace = serde_json::from_slice(&fs::read(path)?)?;
-    if trace.format != FORMAT
-        || trace.events.len() > MAX_EVENTS
-        || !trace.events.iter().all(Event::valid)
-    {
-        return Err(io::Error::other("unsupported stream trace"));
-    }
-    Ok(trace)
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
 fn save(path: &Path, trace: &Trace) -> io::Result<()> {
@@ -200,8 +216,29 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         }
         _ => return Err(usage()),
     };
-    if !(1..=4).contains(&inputs.len()) || !inputs.iter().all(|name| valid_input(name)) {
+    // Preserve the complete argv in the trace, but only paths belong in TERA_INPUTS.
+    let (format, paths) = match inputs.as_slice() {
+        [flag, offset, paths @ ..] if flag == "--offset" => {
+            if offset.len() > 10
+                || !offset.bytes().all(|b| b.is_ascii_digit())
+                || offset.parse::<u32>().is_err()
+            {
+                return Err(usage());
+            }
+            (POSITIONED_FORMAT, paths)
+        }
+        paths => (FORMAT, paths),
+    };
+    if !(1..=4).contains(&paths.len()) || !paths.iter().all(|name| valid_input(name)) {
         return Err(usage());
+    }
+    if let Some(trace) = &expected {
+        if trace.format != format
+            || trace.events.len() > MAX_EVENTS
+            || !trace.events.iter().all(|event| event.valid(format))
+        {
+            return Err(io::Error::other("unsupported stream trace"));
+        }
     }
     let initial = identity(&root)?;
     if let Some(trace) = &expected {
@@ -209,12 +246,12 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
             return mismatch("initial executable, loader or adapter");
         }
     } else {
-        check_sources(&root, &inputs)?;
+        check_sources(&root, paths)?;
     }
     let dir = root.join(".tera-stream");
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     // Only remove scratch after exclusive creation, including on launch failure.
-    let result = execute(&root, &dir, &inputs, expected.as_ref());
+    let result = execute(&root, &dir, &inputs, paths, expected.as_ref());
     fs::remove_dir_all(dir)?;
     let (code, log, stdout) = result?;
     if log.ends_with("limit\n") {
@@ -235,7 +272,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     if code > 1
         || events.is_empty()
         || events.len() > MAX_EVENTS
-        || !events.iter().all(Event::valid)
+        || !events.iter().all(|event| event.valid(format))
     {
         return Err(io::Error::other("invalid stream result"));
     }
@@ -262,7 +299,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         save(
             &path,
             &Trace {
-                format: FORMAT.into(),
+                format: format.into(),
                 initial,
                 inputs,
                 events,
@@ -279,6 +316,7 @@ fn execute(
     root: &Path,
     dir: &Path,
     inputs: &[String],
+    paths: &[String],
     expected: Option<&Trace>,
 ) -> io::Result<(u8, String, String)> {
     let mut request = Run {
@@ -287,7 +325,7 @@ fn execute(
         args: inputs.iter().map(Into::into).collect(),
         env: vec![
             format!("LD_PRELOAD={ADAPTER}").into(),
-            format!("TERA_INPUTS={}:", inputs.join(":")).into(),
+            format!("TERA_INPUTS={}:", paths.join(":")).into(),
         ],
         ..Run::default()
     };
