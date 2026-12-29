@@ -78,13 +78,14 @@ def verify(kernel, tera, guest):
     trial(change_line('observed=503', 'line=observed=200'), 1, failed(observed='200'))
     trial(change_line('result=retained', 'line=result=updated'), 1,
           [EXPECTED[0], *(dict(row, result='updated', verdict='fail') for row in EXPECTED[1:])])
-    trial(change_line('status=7', 'line=status=0'), 1, failed(status=0))
+    trial(change_line('status=7', 'line=status=9'), 1, failed(status=9))
 
     for invalid in [change_line('pending=*', 'line=pending=bad'),
                     change_line('connection=*', 'line=connection=' + '0' * 64),
                     change_line('observed=503', 'line=observed=bad'),
                     change_line('result=retained', 'continue'),
                     change_line('status=8', 'line=status=bad'),
+                    change_line('status=8', 'line=status=256'),
                     PROGRAM + '\necho 11111111-1111-4111-8111-111111111111; echo DONE; exec /bin/busybox poweroff -f',
                     PROGRAM + '\n[ "$code" != 8 ] || exec /bin/busybox poweroff -f']:
         trial(invalid, 125)

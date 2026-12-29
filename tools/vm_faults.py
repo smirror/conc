@@ -20,6 +20,15 @@ def _fault_errno(line):
     raise ValueError('unknown write diagnostic')
 
 
+def _exit_status(line):
+    if not re.fullmatch('status=(0|[1-9][0-9]{0,2})', line):
+        raise ValueError('invalid shell status')
+    code = int(line.removeprefix('status='))
+    if code > 255:
+        raise ValueError('invalid shell status')
+    return code
+
+
 def _fault_report(before, results):
     boot, initial = (line.decode('ascii') for line in before)
     if not re.fullmatch('[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', boot):
@@ -33,7 +42,7 @@ def _fault_report(before, results):
                 not re.fullmatch('before=(original|updated)', prior) or
                 not re.fullmatch('after=(original|updated)', final) or
                 not re.fullmatch('stdout=(saved|original)', output) or
-                not re.fullmatch('status=[0-9]{1,3}', status) or not error.startswith('stderr=')):
+                not error.startswith('stderr=')):
             raise ValueError('invalid save record')
         check = re.fullmatch(r'probe=([01]):(.*)', probe)
         if not check:
@@ -42,9 +51,7 @@ def _fault_report(before, results):
         observed = _fault_errno(check[2])
         app_errno = _fault_errno(error.removeprefix('stderr='))
         stdout = output.removeprefix('stdout=')
-        code = int(status.removeprefix('status='))
-        if code > 255 or status != f'status={code}':
-            raise ValueError('invalid shell status')
+        code = _exit_status(status)
         after = final.removeprefix('after=')
         passed = (prior == 'before=original' and observed == app_errno == expected and
                   probe_status == int(expected is not None) and
@@ -75,10 +82,9 @@ def _http_report(before, results):
         if identity != 'connection=' + token or end != boot:
             raise ValueError('different boot or TCP connection')
         if (response not in ('observed=200', 'observed=503', 'observed=eof')
-                or outcome not in ('result=updated', 'result=retained')
-                or not re.fullmatch('status=[078]', status)):
+                or outcome not in ('result=updated', 'result=retained')):
             raise ValueError('invalid client evidence')
-        actual = (response[9:], outcome[7:], int(status[-1]))
+        actual = (response.removeprefix('observed='), outcome.removeprefix('result='), _exit_status(status))
         rows.append(dict(case=case, observed=actual[0], result=actual[1], status=actual[2],
                          verdict='pass' if actual == expected else 'fail'))
     return dict(status='pass' if all(row['verdict'] == 'pass' for row in rows) else 'fail',

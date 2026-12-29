@@ -145,7 +145,13 @@ def _machine(base, directory, deadline, restore, *, cow=False):
             except (BrokenPipeError, ConnectionResetError, ChannelClosed) as error:
                 # Poweroff after DONE can beat the reply.
                 quit_error = error
-            if process.wait(timeout=5):
+            # A QMP acknowledgement does not imply that flushing a file-backed
+            # RAM mapping has finished. Use the remaining trial budget rather
+            # than timing out an otherwise healthy save after a fixed 5 s.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('VM shutdown deadline exceeded')
+            if process.wait(timeout=remaining):
                 raise RuntimeError('VM did not exit cleanly') from quit_error
 
 
