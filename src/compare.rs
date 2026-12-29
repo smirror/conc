@@ -79,9 +79,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     }
     match case.get("audit") {
         Some(Value::Bool(true)) => {
-            if trial.audit_sha256.as_ref() != Some(&digest(&dir.join("audit.json"))?)
-                || result["audit"] != crate::audit::snapshot(dir)?
-            {
+            if trial.audit_sha256.as_ref() != Some(&digest(&dir.join("audit.json"))?) {
                 return Err(invalid("missing or inconsistent audit"));
             }
             if result["audit"]["outcome"] != "verified" {
@@ -93,7 +91,9 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
                 result.as_object_mut().unwrap().remove("stderr_sha256");
             }
         }
-        None if trial.audit_sha256.is_none() && result.get("audit").is_none() => (),
+        None if trial.audit_sha256.is_none()
+            && result.get("audit").is_none()
+            && !dir.join("audit.json").try_exists()? => {}
         _ => return Err(invalid("inconsistent audit request")),
     }
     let blocked = case["audit"] == true && result["audit"]["outcome"] != "verified";
@@ -114,7 +114,7 @@ fn load(dir: &Path, trial: &Trial) -> io::Result<Entry> {
     {
         return Err(invalid("missing or inconsistent recording"));
     }
-    crate::scenario::verify_result(dir, &mut case, &mut result)?;
+    crate::scenario::verify_result(dir, &mut case, &mut result, trial.origin.as_ref())?;
     Ok(Entry {
         origin: trial.origin.clone(),
         id: trial.id.clone(),

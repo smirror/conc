@@ -61,25 +61,46 @@ for id in 0001 0002; do
     grep -q '"matched":true' "$work/verified-$id/result.json"
     grep -q '"replay_match":true' "$work/verified-$id/stdout"
 done
-# Only the case inputs change; the trace and every recorded digest are intact.
+# The original report is valid for both consumers. In each copy below the
+# audit observations, stdout and trace stay byte-for-byte intact.
+run compare "$work/capture" "$work/capture" | grep -q '"equal":true'
 invalid=0
-for field in seconds byte fault; do
+for field in seconds byte fault contents missing_hash change_kind origin timeout memory no_limit access; do
     id=0001
+    files=case.json
+    error='inconsistent recording'
     case "$field" in
         seconds) edit='s/1700000000/1700000001/' ;;
         byte) edit='s/"byte":42/"byte":43/' ;;
         fault) id=0002; edit='s/ENOSPC/EIO/' ;;
+        contents) files=result.json; edit='s|"data/value":"[a-f0-9]\{64\}"|"data/value":"0000000000000000000000000000000000000000000000000000000000000000"|' ;;
+        missing_hash) files=result.json; edit='s|,"data/value":"[a-f0-9]\{64\}"||' ;;
+        change_kind) files=result.json; edit='s|"data/value":"modified"|"data/value":"added"|' ;;
+        origin) files=../summary.json; edit='s/"application_sha256":"[a-f0-9]\{64\}"/"application_sha256":"0000000000000000000000000000000000000000000000000000000000000000"/' ;;
+        *)
+            # Keep case.config == config.json to isolate the receipt check.
+            files='case.json config.json'
+            error='inconsistent audit request'
+            case "$field" in
+                timeout) edit='s/"timeout_ms":3000/"timeout_ms":4000/' ;;
+                memory) edit='s/67108864/33554432/' ;;
+                no_limit) edit='s/"memory_bytes":67108864/"memory_bytes":null/' ;;
+                access) edit='s|"/input"|"/other"|' ;;
+            esac ;;
     esac
     altered="$work/altered-$field"
     cp -a "$work/capture" "$altered"
-    sed -i "$edit" "$altered/$id/case.json"
-    if cmp -s "$altered/$id/case.json" "$work/capture/$id/case.json"; then exit 1; fi
+    for file in $files; do
+        sed -i "$edit" "$altered/$id/$file"
+        if cmp -s "$altered/$id/$file" "$work/capture/$id/$file"; then exit 1; fi
+    done
     comparison=0; replay=0
     run compare "$altered" "$altered" > /dev/null 2> "$work/cmp-err" || comparison=$?
     run replay "$fixture" "$altered" "$id" "$work/replay-$field" > /dev/null 2> "$work/replay-err" || replay=$?
     echo "record mismatch $field: compare=$comparison replay=$replay"
     if [ "$comparison" != 2 ] || [ "$replay" != 2 ] || [ -e "$work/replay-$field" ] ||
-       ! grep -q 'inconsistent recording' "$work/cmp-err" || ! grep -q 'inconsistent recording' "$work/replay-err"; then
+       ! grep -q "$error" "$work/cmp-err" || ! grep -q "$error" "$work/replay-err"; then
+        cat "$work/cmp-err" "$work/replay-err"
         invalid=1
     fi
 done
@@ -103,6 +124,11 @@ for denial in different unknown; do
     if [ "$denial" = unknown ]; then kind=audit_unknown; fi
     echo "reordered assertions $denial: exit=$code $(grep -o '"kind":"[a-z_]*"' "$work/result" | tr '\n' ' ')"
     if [ "$(grep -o "\"kind\":\"$kind\"" "$work/result" | wc -l)" -ne 2 ]; then invalid=1; fi
+    # A refusal still needs a receipt for the requested configuration.
+    sed -i 's/"timeout_ms":3000/"timeout_ms":4000/' "$work/blocked-$denial/0001/case.json" "$work/blocked-$denial/0001/config.json"
+    expect compare "$work/capture" "$work/blocked-$denial"
+    [ "$code" = 2 ] && grep -q 'inconsistent audit request' "$work/err" || exit 1
+    echo "blocked $denial changed request: compare=$code"
 done
 [ "$invalid" = 0 ]
 chmod 644 "$fixture/input/file"

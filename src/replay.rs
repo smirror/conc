@@ -1,7 +1,7 @@
 //! Opt-in, single-process musl save fixture. No general process tracing.
 use crate::artifact::digest;
 use crate::fault::{Fault, Scenario, Target};
-use crate::save_trace::{Event, Hashes, Trace, FORMAT};
+use crate::save_trace::{Event, Hashes, Trace, FILES, FORMAT, TEMP};
 use crate::Run;
 use serde_json::json;
 use std::{
@@ -18,8 +18,6 @@ const USAGE: &str =
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
        tera replay ROOTFS TRACE [--scenario FILE]";
 const PROGRAM: &str = "/bin/save";
-const TEMP: &str = "/data/value.tmp";
-const FILES: [&str; 3] = ["/data/value", "/data/attempt", TEMP];
 
 impl Target {
     fn path(self) -> &'static str {

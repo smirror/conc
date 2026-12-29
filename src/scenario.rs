@@ -175,6 +175,7 @@ pub(crate) fn verify_result(
     dir: &Path,
     spec: &mut serde_json::Value,
     result: &mut serde_json::Value,
+    origin: Option<&crate::provenance::Origin>,
 ) -> io::Result<()> {
     use crate::artifact::input;
     use serde_json::Value;
@@ -188,11 +189,26 @@ pub(crate) fn verify_result(
     {
         changes.sort_by_key(Value::to_string);
     }
+    if case.audit && result["audit"] != crate::audit::snapshot(dir, &case.config)? {
+        return Err(invalid("inconsistent audit result"));
+    }
     if case.audit && result["audit"]["outcome"] != "verified" {
         if result["matched"] != false
             || !matches!(result["exit"].as_u64(), Some(124 | 125))
-            || result.get("trace_sha256").is_some()
-            || result.get("application_exit").is_some()
+            || [
+                "trace_sha256",
+                "application_exit",
+                "files",
+                "fired_count",
+                "termination",
+                "change_mismatches",
+            ]
+            .iter()
+            .any(|key| result.get(key).is_some())
+            || result["changes"] != serde_json::json!({})
+            || result["contents"] != serde_json::json!({})
+            || input(&dir.join("stdout"))?.metadata()?.len() != 0
+            || dir.join("trace.json").try_exists()?
         {
             return Err(invalid("inconsistent blocked execution"));
         }
@@ -215,7 +231,15 @@ pub(crate) fn verify_result(
         let fired = result["fired_count"]
             .as_u64()
             .ok_or_else(|| invalid("missing fired_count"))?;
+        let not_fired = case.fault.is_some() && fired == 0;
+        let status = if not_fired { 3 } else { recorded.code };
         if !recorded.matches_capture(inputs.seconds, inputs.byte, case.fault, fired)
+            || !recorded.matches_diff(result)
+            || origin.is_some_and(|o| {
+                o.application_sha256.is_none()
+                    || o.application_sha256.as_deref() != trace["initial"]["/bin/save"].as_str()
+            })
+            || result["exit"] != status
             || trace != event["trace"]
             || result["application_exit"] != trace["code"]
             || result["files"] != trace["output"]
@@ -223,15 +247,15 @@ pub(crate) fn verify_result(
         {
             return Err(invalid("inconsistent recording"));
         }
-        let status = if case.fault.is_some() && n == 0 {
-            3
-        } else {
-            expect.exit
-        };
-        matched &= result["exit"] == status
-            && result["fired_count"] == n
-            && result["application_exit"] == expect.exit;
+        matched &= result["fired_count"] == n && result["application_exit"] == expect.exit;
     } else {
+        if ["files", "application_exit", "fired_count", "trace_sha256"]
+            .iter()
+            .any(|key| result.get(key).is_some())
+            || dir.join("trace.json").try_exists()?
+        {
+            return Err(invalid("unexpected recording"));
+        }
         matched &= result["exit"] == expect.exit;
         if let Some(want) = &expect.stdout {
             matched &= fs::read(dir.join("stdout"))? == want.as_bytes();
@@ -248,6 +272,8 @@ pub(crate) fn verify_result(
         if *stored != failures {
             return Err(invalid("inconsistent change_mismatches"));
         }
+    } else if result.get("change_mismatches").is_some() {
+        return Err(invalid("unexpected change_mismatches"));
     }
     if result["matched"] != matched {
         return Err(invalid("verdict contradicts observed result"));

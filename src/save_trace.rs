@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(crate) const FORMAT: &str = "conc.save.v2";
+pub(crate) const TEMP: &str = "/data/value.tmp";
+pub(crate) const FILES: [&str; 3] = ["/data/value", "/data/attempt", TEMP];
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
@@ -43,6 +45,37 @@ pub(crate) struct Trace {
 impl Trace {
     pub fn supported(&self) -> bool {
         self.format == FORMAT && self.target == self.scenario.map_or(Target::Temp, |s| s.target)
+    }
+
+    // Trace paths are absolute fixture names, branch paths are relative.
+    // Never resolve a report path on the host. Equal bytes can still have a
+    // metadata-only change; a changed regular file always has a content hash.
+    pub fn matches_diff(&self, result: &serde_json::Value) -> bool {
+        let changes = &result["changes"];
+        let contents = &result["contents"];
+        self.output.len() == FILES.len()
+            && FILES.iter().all(|&file| {
+                let path = &file[1..];
+                let (Some(before), Some(after)) = (self.initial.get(file), self.output.get(file))
+                else {
+                    return false;
+                };
+                let Some(kind) = changes.get(path) else {
+                    return before == after && contents.get(path).is_none();
+                };
+                match (before, after) {
+                    (None, None) => false,
+                    (Some(_), None) => kind == "deleted" && contents.get(path).is_none(),
+                    (_, Some(hash)) => {
+                        let expected = if before.is_some() {
+                            "modified"
+                        } else {
+                            "added"
+                        };
+                        kind == expected && contents[path] == *hash
+                    }
+                }
+            })
     }
 
     // Both inputs are mandatory. A matching first read must not hide a

@@ -132,7 +132,7 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     let mut report = json!({"exit":code,"changes":changes,"contents":files,"stdout_sha256":digest(&stdout)?,"stderr_sha256":digest(&stderr)?});
     if case.audit {
         // A missing receipt is an incomplete run, never a passing timeout.
-        let snapshot = crate::audit::snapshot(dir)?;
+        let snapshot = crate::audit::snapshot(dir, &case.config)?;
         let denied = snapshot["outcome"] != "verified";
         report["audit"] = snapshot;
         if denied {
