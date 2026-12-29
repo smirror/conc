@@ -23,7 +23,9 @@ sh /tests/containerd.sh /tera
 
 [ビルドスクリプト](../tests/oci-assets.py) は [containerd v2.2.10](https://github.com/containerd/containerd/tree/v2.2.10) と [opencontainers/runtime-tools bd3b0bd00f44](https://github.com/opencontainers/runtime-tools/tree/bd3b0bd00f44/validation) の Go モジュールの版と `h1:` チェックサムを固定する。依存関係には各モジュールの `go.mod` と `go.sum` を使う。初回はホストからダウンロードし、以後は通常の Go キャッシュを再利用する。キャッシュだけでの再ビルドは `GOPROXY=off` を付けて確認できる。`CGO_ENABLED=0` の Linux/arm64 向けで、CRI、devmapper、ZFS、トレーシングをビルドから外す。Go 1.27.5 で追加分は約 74 MiB。
 
-ゲストには `/tera`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は `head`、`hostname`、`readlink`、`rmdir`、`sed` も必要。
+ゲストには `/tera`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は `head`、`hostname`、`readlink`、`rmdir`、`sed`、`wc` も必要。
+
+`oci` の `process.rlimits` 試験では、継承元の `RLIMIT_FSIZE` は soft 32768・hard 65536 バイト以上、`RLIMIT_MEMLOCK` は soft 4096・hard 8192 バイト以上が必要。実行後に `ulimit` と `/proc/1/limits` で 4 種の上限を照合し、BusyBox 自身のコピーが 32768 バイトで止まることを検査する。重複や不正値のほか、サブシェルで下げた `RLIMIT_CORE` を引き上げる指定も拒否対象とする。
 
 ## 実測結果（Linux 7.0.14-linuxkit / arm64）
 

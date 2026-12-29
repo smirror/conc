@@ -138,7 +138,11 @@ cat >"$work/restricted" <<'EOF_CONFIG'
 {
   "ociVersion":"1.3.0", "root":{"path":"rootfs"},
   "process":{"user":{"uid":0,"gid":0},"cwd":"/work","args":["sh","/inspect"],
-    "env":["PATH=/absent:/bin"],"rlimits":[{"type":"RLIMIT_NOFILE","soft":123,"hard":456}],
+    "env":["PATH=/absent:/bin"],"rlimits":[
+      {"type":"RLIMIT_FSIZE","soft":32768,"hard":65536},
+      {"type":"RLIMIT_CORE","soft":0,"hard":0},
+      {"type":"RLIMIT_MEMLOCK","soft":4096,"hard":8192},
+      {"type":"RLIMIT_NOFILE","soft":123,"hard":456}],
     "capabilities":{"bounding":["CAP_CHOWN","CAP_KILL"],"effective":["CAP_KILL","CAP_CHOWN"],
       "permitted":["CAP_CHOWN","CAP_KILL"],"inheritable":["CAP_KILL"],"ambient":["CAP_KILL"]}},
   "mounts":[
@@ -155,12 +159,17 @@ EOF_CONFIG
 cat >"$root/inspect" <<'EOF_PROBE'
 set -eu
 [ "$(ulimit -Sn)" = 123 ] && [ "$(ulimit -Hn)" = 456 ] || exit 1
+busybox grep -Eq '^Max file size[[:space:]]+32768[[:space:]]+65536[[:space:]]+bytes' /proc/1/limits
+busybox grep -Eq '^Max core file size[[:space:]]+0[[:space:]]+0[[:space:]]+bytes' /proc/1/limits
+busybox grep -Eq '^Max locked memory[[:space:]]+4096[[:space:]]+8192[[:space:]]+bytes' /proc/1/limits
 [ -c /dev/null ] && [ -c /dev/ptmx ] || exit 1
 busybox grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb):' /proc/1/status
 busybox grep -E ' /sys sysfs ro,' /proc/mounts
 busybox grep -E ' /dev/shm tmpfs ' /proc/mounts
 busybox grep -E ' /dev/mqueue mqueue ' /proc/mounts
 if busybox cat /dev/null; then echo 'device allowed'; else echo 'device denied'; fi
+# The kernel must stop the copy at the soft file-size limit.
+exec busybox cat /bin/busybox >capped
 EOF_PROBE
 no_group() {
     for group in /sys/fs/cgroup/conc-oci-*; do [ ! -e "$group" ] || exit 1; done
@@ -180,10 +189,22 @@ for change in 's/CAP_CHOWN/CAP_UNKNOWN/g' 's/CAP_KILL/CAP_SYS_ADMIN/g' \
     's/"ambient":\["CAP_KILL"\]/"ambient":["CAP_CHOWN"]/' \
     's/"effective":\["CAP_KILL","CAP_CHOWN"\]/"effective":[]/' \
     's/"allow":false/"allow":true/' 's/"hard":456/"hard":12/' 's/"soft":123/"soft":3/' \
+    's/RLIMIT_MEMLOCK/RLIMIT_FSIZE/' 's/RLIMIT_MEMLOCK/RLIMIT_UNKNOWN/' \
+    's/"hard":65536/"hard":16384/' 's/"soft":32768/"soft":-1/' \
+    's/"RLIMIT_CORE"/{"RLIMIT_CORE":null}/' \
     's/"nodev","ro"/"nodev","rw"/' 's/"network"/"network","path":"\/proc\/1\/ns\/net"/'; do
     sed "$change" "$work/restricted" >"$config"
     refuse_policy "$change"
 done
+# Even a privileged init may not raise inherited byte limits.
+(
+    ulimit -Sc 0
+    sed '/RLIMIT_CORE/s/"soft":0,"hard":0/"soft":1,"hard":1/' "$work/restricted" >"$config"
+    refuse_policy 'raise soft core limit'
+    ulimit -c 0
+    sed '/RLIMIT_CORE/s/"hard":0/"hard":1/' "$work/restricted" >"$config"
+    refuse_policy 'raise hard core limit'
+)
 cp "$work/restricted" "$config"
 reject create -b "$bundle" --pid-file "$work/missing/pid" probe
 [ ! -e "$work/state/probe" ]
@@ -201,6 +222,8 @@ for access in allowed denied; do
     oci delete probe
     rm "$work/new-pid"
     no_group
+    [ "$("$busybox" wc -c <"$root/work/capped")" -eq 32768 ]
+    rm "$root/work/capped"
     cat "$work/inspect"
     for cap in Prm Eff Bnd; do grep -Eq "^Cap$cap:[[:space:]]*0+21$" "$work/inspect"; done
     for cap in Inh Amb; do grep -Eq "^Cap$cap:[[:space:]]*0+20$" "$work/inspect"; done
@@ -215,7 +238,7 @@ grep 'execve:' "$work/error"
 wait_state stopped
 oci delete probe
 no_group
-echo 'OCI post-exec capabilities, NOFILE, PATH, network, mounts, device filter and rollback: OK'
+echo 'OCI post-exec capabilities, rlimits, PATH, network, mounts, device filter and rollback: OK'
 
 # Same executable and writable directory. Vary only the masked comparison for
 # mkdirat(dirfd, path, mode); BusyBox requests 0777 before umask.

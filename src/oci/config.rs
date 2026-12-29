@@ -1,5 +1,11 @@
 //! Only deserialize fields for which the Linux backend can enforce the request.
-use super::{capabilities::Capabilities, devices::Resources, mounts::Mount, seccomp::Seccomp};
+use super::{
+    capabilities::Capabilities,
+    devices::Resources,
+    mounts::Mount,
+    rlimits::{self, Limit},
+    seccomp::Seccomp,
+};
 use crate::Run;
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, io, path::PathBuf};
@@ -50,15 +56,6 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Limit {
-    #[serde(rename = "type")]
-    kind: String,
-    pub soft: u64,
-    pub hard: u64,
 }
 
 #[derive(Deserialize)]
@@ -154,15 +151,7 @@ impl Config {
                 "expected new ipc, mount, pid, uts and optional network namespaces",
             ));
         }
-        if p.rlimits.len() > 1
-            || p.rlimits
-                .iter()
-                .any(|r| r.kind != "RLIMIT_NOFILE" || r.soft > r.hard)
-        {
-            return Err(io::Error::other(
-                "only one valid RLIMIT_NOFILE is supported",
-            ));
-        }
+        rlimits::validate(&p.rlimits)?;
         if let Some(resources) = &self.linux.resources {
             resources.validate()?;
         }
