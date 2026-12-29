@@ -136,17 +136,7 @@ def branch(kernel, image, prefix, tails, *, ready, split, done, timeout=60):
     if any(not isinstance(line, bytes) or not line or b'\n' in line or b'\r' in line
            for line in markers) or len(set(markers)) != 3:
         raise ValueError('expected three distinct nonempty marker lines')
-    qemu = shutil.which('qemu-system-aarch64')
-    if not qemu:
-        raise FileNotFoundError('qemu-system-aarch64 is required')
-    disk = {'driver': 'raw', 'node-name': 'root', 'read-only': True,
-            'file': {'driver': 'file', 'filename': str(Path(image).resolve(strict=True))}}
-    base = [str(Path(qemu).resolve(strict=True)), '-no-user-config', '-nodefaults', '-display', 'none',
-            '-nic', 'none', '-no-reboot', '-machine', 'virt', '-accel', 'tcg',
-            '-cpu', 'cortex-a72', '-smp', '1', '-m', '256M',
-            '-kernel', str(Path(kernel).resolve(strict=True)),
-            '-blockdev', json.dumps(disk), '-device', 'virtio-blk-device,drive=root',
-            '-append', 'console=ttyAMA0 root=/dev/vda rootfstype=iso9660 ro init=/init quiet panic=1']
+    base = _command(kernel, image)
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryDirectory(prefix='tera-branch-') as directory:
         with _machine(base, directory, deadline, False) as (qmp, console):
@@ -162,3 +152,17 @@ def branch(kernel, image, prefix, tails, *, ready, split, done, timeout=60):
                 console.send(tail)
                 results.append(console.through(done))
     return before, results
+
+
+def _command(kernel, image):
+    qemu = shutil.which('qemu-system-aarch64')
+    if not qemu:
+        raise FileNotFoundError('qemu-system-aarch64 is required')
+    disk = {'driver': 'raw', 'node-name': 'root', 'read-only': True,
+            'file': {'driver': 'file', 'filename': str(Path(image).resolve(strict=True))}}
+    return [str(Path(qemu).resolve(strict=True)), '-no-user-config', '-nodefaults', '-display', 'none',
+            '-nic', 'none', '-no-reboot', '-machine', 'virt', '-accel', 'tcg',
+            '-cpu', 'cortex-a72', '-smp', '1', '-m', '256M',
+            '-kernel', str(Path(kernel).resolve(strict=True)),
+            '-blockdev', json.dumps(disk), '-device', 'virtio-blk-device,drive=root',
+            '-append', 'console=ttyAMA0 root=/dev/vda rootfstype=iso9660 ro init=/init quiet panic=1']
