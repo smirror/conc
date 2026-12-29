@@ -61,6 +61,51 @@ func offline() error {
 	return nil
 }
 
+// tera binds the root non-recursively, so a submount on out would be lost.
+// Give the root its own tmpfs and account for all immutable input up front.
+func prepareRoot() error {
+	data, err := os.ReadFile("/outbytes")
+	if err != nil {
+		return err
+	}
+	page := uint64(os.Getpagesize())
+	var budget uint64
+	if json.Unmarshal(data, &budget) != nil || budget == 0 || budget > 1<<20 || budget%page != 0 {
+		return errors.New("invalid /out budget: require whole guest pages up to 1 MiB")
+	}
+	app, err := os.ReadFile("/app")
+	if err != nil {
+		return err
+	}
+	blocks := (uint64(len(app))+page-1)/page + budget/page
+	const inodes = 64 + 5 // root, proc, bin, out, app
+	if err := os.Mkdir("/run/root", 0755); err != nil {
+		return err
+	}
+	opts := fmt.Sprintf("size=%d,nr_inodes=%d,mode=0755", blocks*page, inodes)
+	if err := syscall.Mount("tmpfs", "/run/root", "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, opts); err != nil {
+		return fmt.Errorf("mount capped root: %w", err)
+	}
+	for _, name := range []string{"/run/root/proc", "/run/root/bin", "/run/root/out"} {
+		if err := os.Mkdir(name, 0755); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile("/run/root/bin/app", app, 0555); err != nil {
+		return err
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs("/run/root/out", &fs); err != nil {
+		return err
+	}
+	const tmpfsMagic = 0x01021994
+	if fs.Type != tmpfsMagic || uint64(fs.Bsize) != page || fs.Blocks != blocks ||
+		fs.Bavail != budget/page || fs.Bfree != budget/page || fs.Files != inodes || fs.Ffree != 64 {
+		return errors.New("cannot verify /out tmpfs budget")
+	}
+	return nil
+}
+
 func run(r *report) error {
 	for _, fs := range []struct{ kind, path, options string }{
 		{"proc", "/proc", ""}, {"sysfs", "/sys", ""}, {"cgroup2", "/sys/fs/cgroup", ""},
@@ -82,16 +127,7 @@ func run(r *report) error {
 	if err := os.WriteFile("/sys/fs/cgroup/cgroup.subtree_control", []byte("+cpu +memory +pids"), 0); err != nil {
 		return err
 	}
-	for _, name := range []string{"/run/root", "/run/root/proc", "/run/root/bin", "/run/root/out"} {
-		if err := os.Mkdir(name, 0755); err != nil {
-			return err
-		}
-	}
-	app, err := os.ReadFile("/app")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile("/run/root/bin/app", app, 0555); err != nil {
+	if err := prepareRoot(); err != nil {
 		return err
 	}
 	data, err := os.ReadFile("/args")
