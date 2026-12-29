@@ -74,6 +74,15 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     if case.audit {
         cmd.arg("--audit").arg(dir.join("audit.json"));
     }
+    if case.monitor {
+        cmd.arg("--samples").arg(dir.join("samples.json"));
+    }
+    if let Some(effect) = case.termination {
+        cmd.arg("--observe").arg(dir.join("observation.json"));
+        if let super::Termination::Kill { after_ms } = effect {
+            cmd.arg("--kill-after-ms").arg(after_ms.to_string());
+        }
+    }
     if let Some(input) = &case.record {
         if let Some(from) = replay {
             cmd.arg(from.join("trace.json"));
@@ -123,9 +132,19 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     let mut report = json!({"exit":code,"changes":changes,"contents":files,"stdout_sha256":digest(&stdout)?,"stderr_sha256":digest(&stderr)?});
     if case.audit {
         // A missing receipt is an incomplete run, never a passing timeout.
-        let snapshot = crate::audit::snapshot(dir)?;
-        matched &= snapshot["outcome"] == "verified";
+        let snapshot = crate::audit::snapshot(dir, &case.config)?;
+        let denied = snapshot["outcome"] != "verified";
         report["audit"] = snapshot;
+        if denied {
+            // No application ran; there can be no recording or injected exit.
+            report["matched"] = false.into();
+            return Ok(report);
+        }
+    }
+    if let Some(effect) = case.termination {
+        let evidence: Value = serde_json::from_reader(File::open(dir.join("observation.json"))?)?;
+        matched &= effect.fired(&evidence, code as u8)?;
+        report["termination"] = evidence;
     }
     if let Some(n) = case.expect.fired_count {
         // A failed recorder or a mismatch is not a valid application exit.
@@ -164,6 +183,8 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
     let total = suite.count * suite.cases.len();
+    let origins =
+        crate::provenance::origins(base, suite.cases.iter().map(|c| c.command[0].as_str()))?;
     defer_signals()?;
     let out = new_report(base, out)?;
     let started = Instant::now();
@@ -176,12 +197,19 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
             for i in first..total.min(first + suite.parallel) {
                 let id = format!("{:04}", i + 1);
                 let case = &suite.cases[i % suite.cases.len()];
+                let origin = &origins[i % suite.cases.len()];
                 let dir = out.join(&id);
                 let worker = move || -> io::Result<_> {
                     fs::create_dir(&dir)?;
                     let start = started.elapsed().as_micros();
                     let matched = trial(base, &dir, case, None)?;
                     let mut row = json!({"id":id,"matched":matched,"start_us":start,"end_us":started.elapsed().as_micros()});
+                    row["origin"] = json!(origin);
+                    if case.monitor
+                        && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified")
+                    {
+                        row["samples_sha256"] = digest(&dir.join("samples.json"))?.into();
+                    }
                     if case.audit {
                         row["audit_sha256"] = digest(&dir.join("audit.json"))?.into();
                     }
@@ -219,6 +247,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         }
         [op, base, report, id, out] if op == "replay" => {
             let from = report_dir(report, id)?;
+            crate::compare::validate_recording(Path::new(report), id)?;
             let case: Case = serde_json::from_reader(File::open(from.join("case.json"))?)?;
             case.validate()?;
             if case.record.is_none()

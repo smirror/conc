@@ -17,6 +17,7 @@ mod access;
 mod group;
 mod mounts;
 mod preflight;
+mod sampling;
 mod service;
 mod verify;
 pub(crate) use verify::verify;
@@ -160,7 +161,29 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
             return Err(err);
         }
     }
-    supervise(pid as libc::pid_t, &pidfd, &signals, deadline)
+    let mut observation = Observation::new(request.kill_after_ms);
+    let mut samples = request
+        .samples
+        .as_ref()
+        .map(|_| sampling::Sampler::new(group.as_ref()));
+    let code = supervise(
+        pid as libc::pid_t,
+        &pidfd,
+        &signals,
+        deadline,
+        &mut observation,
+        samples.as_mut(),
+    )?;
+    if let (Some(samples), Some(path)) = (samples, request.samples) {
+        samples.save(&path)?;
+    }
+    if let Some(path) = request.observe {
+        // Read counters before the per-run cgroup guard is dropped.
+        let evidence = serde_json::json!({"signal":observation.signal,"injected":observation.injected,
+            "timed_out":observation.timed_out,"oom_kill":group.as_ref().and_then(group::Group::oom_kills)});
+        serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
+    }
+    Ok(code)
 }
 
 fn expired(deadline: Option<Instant>) -> bool {
@@ -331,20 +354,42 @@ fn block_signals() -> io::Result<libc::sigset_t> {
     }
 }
 
+struct Observation {
+    kill_at: Option<Instant>,
+    injected: bool,
+    timed_out: bool,
+    signal: Option<i32>,
+}
+
+impl Observation {
+    fn new(after: Option<u32>) -> Self {
+        Self {
+            kill_at: after.map(|ms| Instant::now() + Duration::from_millis(ms.into())),
+            injected: false,
+            timed_out: false,
+            signal: None,
+        }
+    }
+}
+
 fn supervise(
     pid: libc::pid_t,
     pidfd: &OwnedFd,
     signals: &libc::sigset_t,
     mut deadline: Option<Instant>,
+    observation: &mut Observation,
+    mut samples: Option<&mut sampling::Sampler<'_>>,
 ) -> io::Result<u8> {
-    let mut timed_out = false;
     loop {
         let mut status = 0;
         // SAFETY: pid identifies our only child and status is writable.
         let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         check(result as _, "waitpid")?;
         if result == pid {
-            if timed_out {
+            if libc::WIFSIGNALED(status) {
+                observation.signal = Some(libc::WTERMSIG(status));
+            }
+            if observation.timed_out {
                 eprintln!("tera: deadline exceeded");
                 return Ok(124);
             }
@@ -354,7 +399,14 @@ fn supervise(
                 128 + libc::WTERMSIG(status) as u8
             });
         }
-        let remaining = deadline
+        let mut injecting = false;
+        let sample_at = samples.as_mut().and_then(|s| s.tick(pid));
+        let wake = deadline
+            .into_iter()
+            .chain(observation.kill_at)
+            .chain(sample_at)
+            .min();
+        let remaining = wake
             .map(|at| at.saturating_duration_since(Instant::now()))
             .map(|duration| libc::timespec {
                 tv_sec: duration.as_secs() as _,
@@ -375,9 +427,16 @@ fn supervise(
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) if deadline.is_some() => {
-                    timed_out = true;
-                    deadline = None;
+                Some(libc::EAGAIN) if wake.is_some() => {
+                    if expired(deadline) {
+                        observation.timed_out = true;
+                        deadline = None;
+                    } else if expired(observation.kill_at) {
+                        injecting = true;
+                    } else {
+                        continue;
+                    }
+                    observation.kill_at = None;
                     signal = libc::SIGKILL;
                 }
                 _ => return Err(err),
@@ -393,6 +452,9 @@ fn supervise(
                 0,
             )
         };
+        if injecting && sent == 0 {
+            observation.injected = true;
+        }
         if sent == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
             check(sent, "pidfd_send_signal")?;
         }

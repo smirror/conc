@@ -7,6 +7,15 @@ use std::{
     path::Path,
 };
 
+// A dangling symlink is not an absent artifact. Do not follow it to check.
+pub(super) fn present(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn input(path: &Path) -> io::Result<File> {
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::new(
@@ -15,6 +24,10 @@ pub(super) fn input(path: &Path) -> io::Result<File> {
         ));
     }
     File::open(path)
+}
+
+pub(crate) fn valid_digest(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(super) fn digest(path: &Path) -> io::Result<String> {
@@ -29,9 +42,13 @@ pub(super) fn digest(path: &Path) -> io::Result<String> {
         let n = chunk.len();
         reader.consume(n);
     }
-    let mut hex = String::with_capacity(64);
-    for byte in hash.finalize() {
+    Ok(hex(&hash.finalize()))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         write!(hex, "{byte:02x}").expect("writing to String cannot fail");
     }
-    Ok(hex)
+    hex
 }

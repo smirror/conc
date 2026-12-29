@@ -1,11 +1,10 @@
 //! Opt-in, single-process musl save fixture. No general process tracing.
 use crate::artifact::digest;
-use crate::fault::{string_enum, Fault, Scenario, Target};
+use crate::fault::{Fault, Scenario, Target};
+use crate::save_trace::{Event, Hashes, Trace, BINARIES, FILES, FORMAT, PROGRAM, TEMP};
 use crate::Run;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Write},
@@ -18,10 +17,6 @@ const USAGE: &str =
     "Usage: tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
        tera replay ROOTFS TRACE [--scenario FILE]";
-const FORMAT: &str = "conc.save.v2";
-const PROGRAM: &str = "/bin/save";
-const TEMP: &str = "/data/value.tmp";
-const FILES: [&str; 3] = ["/data/value", "/data/attempt", TEMP];
 
 impl Target {
     fn path(self) -> &'static str {
@@ -34,29 +29,6 @@ impl Target {
 }
 
 impl Scenario {
-    fn load(path: &OsStr) -> io::Result<Self> {
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected regular scenario file",
-            ));
-        }
-        let text = fs::read_to_string(path)?;
-        // Serde also accepts positional arrays for structs; a rule must name its fields.
-        if !text.trim_start().starts_with('{') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected scenario object",
-            ));
-        }
-        serde_json::from_str(&text).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid scenario: {e}"),
-            )
-        })
-    }
-
     fn enospc(n: u32) -> io::Result<Self> {
         Ok(Self {
             target: Target::Temp,
@@ -85,8 +57,20 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
         }
         _ => (Default::default(), rest),
     };
+    let (audit, rest) = match rest {
+        [flag, file, rest @ ..] if flag == "--audit" && (verb == "record" || verb == "replay") => {
+            let path = std::path::absolute(file)?;
+            let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
+            if parent.starts_with(Path::new(root).canonicalize()?) || path.try_exists()? {
+                return Err(io::Error::other("use a new audit outside rootfs"));
+            }
+            (Some(parent.join(path.file_name().ok_or_else(usage)?)), rest)
+        }
+        _ => (None, rest),
+    };
     let request = Run {
         config,
+        audit,
         rootfs: root.into(),
         command: PROGRAM.into(),
         ..Run::default()
@@ -125,41 +109,6 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
             },
         ),
     }
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-enum Event {
-    Clock {
-        seconds: u32,
-    },
-    Rand {
-        byte: u8,
-    },
-    Write {
-        size: u64,
-        result: i64,
-        injected: bool,
-    },
-    Unexpected {
-        request: char,
-        size: u64,
-    },
-}
-
-type Hashes = BTreeMap<String, Option<String>>;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Trace {
-    format: String,
-    initial: Hashes,
-    #[serde(deserialize_with = "string_enum")]
-    target: Target,
-    scenario: Option<Scenario>,
-    events: Vec<Event>,
-    code: u8,
-    output: Hashes,
 }
 
 impl Trace {
@@ -265,7 +214,7 @@ pub(crate) fn replay(request: Run, path: &Path) -> io::Result<u8> {
 
 fn replay_checked(request: Run, path: &Path, expected: Option<Scenario>) -> io::Result<u8> {
     let trace: Trace = serde_json::from_reader(File::open(path)?)?;
-    if trace.format != FORMAT || trace.target != trace.scenario.map_or(Target::Temp, |s| s.target) {
+    if !trace.supported() {
         return Err(io::Error::other("unsupported replay format or target"));
     }
     if expected.is_some() && expected != trace.scenario {
@@ -295,10 +244,7 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
         }
     }
     let mut initial = hashes(&root, &FILES)?;
-    initial.extend(hashes(
-        &root,
-        &[PROGRAM, "/lib/conc-test.so", "/lib/ld-musl-aarch64.so.1"],
-    )?);
+    initial.extend(hashes(&root, &BINARIES)?);
     let target = scenario.map_or(Target::Temp, |s| s.target);
     let errno = match scenario.map(|s| s.fault) {
         Some(Fault::Enospc) => libc::ENOSPC,
@@ -324,10 +270,8 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
             request.env.push(trace.tape()?);
         }
     }
-    for (file, hash) in &initial {
-        if hash.is_none() != (file == "/data/attempt" || file == TEMP) {
-            return Err(io::Error::other(format!("need clean save fixture: {file}")));
-        }
+    if !Trace::clean_start(&initial) {
+        return Err(io::Error::other("need clean save fixture"));
     }
     let (code, events, complete) = execute(request)?;
     if let Mode::Replay(trace) = &mode {
@@ -360,14 +304,6 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
         .iter()
         .filter(|e| matches!(e, Event::Write { injected: true, .. }))
         .count();
-    let injection = if fired_count > 0 {
-        "fired"
-    } else if scenario.is_some() {
-        "not-fired"
-    } else {
-        "disabled"
-    };
-    let preserved = initial["/data/value"] == output["/data/value"];
     let trace = Trace {
         format: FORMAT.into(),
         initial,
@@ -387,9 +323,9 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
     }
     let report = json!({
         "trace": trace,
-        "injection": injection,
+        "injection": trace.injection(fired_count as u64),
         "fired_count": fired_count,
-        "preserved": preserved,
+        "preserved": trace.preserved(),
         "replay_match": matches!(mode, Mode::Replay(_)).then_some(true),
     });
     println!("{report}");

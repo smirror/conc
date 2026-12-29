@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) struct Group(PathBuf);
+pub(super) struct Group(pub(super) PathBuf);
 
 impl Group {
     pub fn create(limits: &Limits) -> io::Result<Option<Self>> {
@@ -40,6 +40,13 @@ impl Group {
                 })?;
         }
         Ok(Some(group))
+    }
+
+    pub fn oom_kills(&self) -> Option<u64> {
+        fs::read_to_string(self.0.join("memory.events.local"))
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
     }
 
     // Keep the descriptor alive through clone3. Moving the child afterwards

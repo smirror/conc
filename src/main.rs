@@ -13,8 +13,10 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod oci;
 mod plan;
+mod provenance;
 #[cfg(target_os = "linux")]
 mod replay;
+mod save_trace;
 mod scenario;
 #[cfg(target_os = "linux")]
 mod stream;
@@ -25,18 +27,20 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
        tera plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        tera verify ROOTFS --pid HOST_PID [--config FILE] [--json]
-       tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       tera record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
-       tera replay ROOTFS TRACE [--scenario FILE]
+       tera replay ROOTFS [--config FILE] [--audit NEW_FILE] TRACE [--scenario FILE]
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
        tera scenario check SPEC
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
-       tera scenario compare [--regressions-only] BEFORE AFTER
+       tera scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER
        tera scenario replay BASE REPORT ID NEW_REPORT
        tera checkpoint BASE OUT -- /absolute/program [ARG ...]
+       tera checkpoint save BASE CHECKPOINT -- /absolute/program [ARG ...]
+       tera checkpoint restore CHECKPOINT OUT -- /absolute/program [ARG ...]
        tera stream record ROOTFS TRACE -- /bin/count INPUT ...
        tera stream replay ROOTFS TRACE
        tera [--root STATE_DIR] create|start|state|kill|delete ...";
@@ -51,6 +55,12 @@ struct Run {
     env: Vec<OsString>,
     #[cfg(target_os = "linux")]
     audit: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    observe: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    samples: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    kill_after_ms: Option<u32>,
     config: plan::Config,
 }
 
@@ -118,7 +128,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
             }
             #[cfg(target_os = "linux")]
-            Some("--audit") if verb == "run" => {
+            Some(flag @ ("--audit" | "--observe" | "--samples")) if verb == "run" => {
                 let file = PathBuf::from(args.next().ok_or_else(usage)?);
                 let name = file.file_name().ok_or_else(usage)?;
                 let path = std::path::absolute(&file)?;
@@ -127,7 +137,22 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 if parent.starts_with(&request.rootfs) {
                     return Err(io::Error::other("audit must be outside rootfs"));
                 }
-                request.audit = Some(parent.join(name));
+                if flag == "--audit" {
+                    request.audit = Some(parent.join(name));
+                } else if flag == "--samples" {
+                    request.samples = Some(parent.join(name));
+                } else {
+                    request.observe = Some(parent.join(name));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Some("--kill-after-ms") if request.observe.is_some() => {
+                request.kill_after_ms = Some(
+                    args.next()
+                        .and_then(|s| s.to_str()?.parse().ok())
+                        .filter(|&n| n > 0 && request.config.timeout_ms.is_some_and(|t| n < t))
+                        .ok_or_else(usage)?,
+                );
             }
             Some("--pid") if verb == "verify" => {
                 pid = Some(

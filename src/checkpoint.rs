@@ -18,7 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE: &str = "Usage: tera checkpoint BASE OUT -- /absolute/program [ARG ...]";
+mod durable;
+const USAGE: &str = "Usage: tera checkpoint [save|restore] BASE OUT -- /absolute/program [ARG ...]";
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn interrupt(_: i32) {
@@ -31,6 +32,11 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         return Ok(0);
     }
     let usage = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
+    let (operation, args) = match args {
+        [op, _, separator, ..] if separator == "--" && !op.is_empty() => (None, args),
+        [op, rest @ ..] if op == "save" || op == "restore" => (Some(op.as_str()), rest),
+        _ => (None, args),
+    };
     let [base, out, separator, program, args @ ..] = args else {
         return Err(usage());
     };
@@ -58,7 +64,10 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     }
     fs::DirBuilder::new().mode(0o700).create(&out)?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    let result = session(&base, &out, program, args, deadline);
+    let result = match operation {
+        Some(op) => durable::session(op, &base, &out, program, args, deadline),
+        None => session(&base, &out, program, args, deadline),
+    };
     if result.is_err() {
         fs::remove_dir_all(out)?;
     }

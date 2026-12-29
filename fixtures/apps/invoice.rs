@@ -6,7 +6,7 @@ mod point;
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
 };
 
 #[derive(Default)]
@@ -45,6 +45,53 @@ impl Invoice {
         Ok(())
     }
 
+    // The durable protocol stores aggregated balances, not original order lines.
+    fn save(&self) -> io::Result<()> {
+        let mut nonce = [0u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let nonce = u128::from_be_bytes(nonce);
+        writeln!(
+            File::create_new("progress")?,
+            "{}\t{nonce:032x}",
+            self.lines
+        )?;
+        let mut state = File::create_new("state")?;
+        writeln!(state, "invoice.v1\t{nonce:032x}")?;
+        self.write(state)
+    }
+
+    fn restore(&mut self, next: &str) -> io::Result<()> {
+        let invalid = || io::Error::other("invalid invoice checkpoint");
+        let progress = std::fs::read_to_string("progress")?;
+        let (lines, nonce) = progress.trim_end().split_once('\t').ok_or_else(invalid)?;
+        self.lines = lines.parse().map_err(|_| invalid())?;
+        let mut state = BufReader::new(File::open("state")?).lines();
+        if state.next().ok_or_else(invalid)?? != format!("invoice.v1\t{nonce}") {
+            return Err(invalid());
+        }
+        for row in state {
+            let row = row?;
+            let mut fields = row.split('\t');
+            let sku = fields
+                .next()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            let mut number = || {
+                fields
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(invalid)
+            };
+            let totals = (number()?, number()?);
+            if fields.next().is_some() || self.totals.insert(sku.into(), totals).is_some() {
+                return Err(invalid());
+            }
+        }
+        self.add(next)?;
+        writeln!(File::create_new("continued")?, "{}\t{nonce}", self.lines)?;
+        self.write(File::create_new("invoice.tsv")?)
+    }
+
     fn write(&self, mut out: impl Write) -> io::Result<()> {
         for (sku, (qty, cents)) in &self.totals {
             writeln!(out, "{sku}\t{qty}\t{cents}")?;
@@ -57,6 +104,11 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let mut invoice = Invoice::default();
     match args.as_slice() {
+        [flag, history] if flag == "--tera-save" => {
+            invoice.add(history)?;
+            invoice.save()
+        }
+        [flag, next] if flag == "--tera-restore" => invoice.restore(next),
         [flag, history] if flag == "--split" && std::path::Path::new(history).is_absolute() => {
             invoice.add(history)?;
             // Only the count is on disk. The map of balances lives solely in

@@ -31,12 +31,61 @@ struct Case {
     name: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     audit: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    monitor: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "checks::parse"
+    )]
+    termination: Option<Termination>,
     command: Vec<String>,
     config: Config,
     fault: Option<Scenario>,
     record: Option<Inputs>,
     expect: Expect,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Termination {
+    Oom {},
+    Kill { after_ms: u32 },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    // A null signal/counter is meaningful; a missing field is not.
+    #[serde(deserialize_with = "Option::deserialize")]
+    signal: Option<u8>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    oom_kill: Option<u64>,
+    injected: bool,
+    timed_out: bool,
+}
+
+impl Termination {
+    fn fired(self, evidence: &serde_json::Value, exit: u8) -> io::Result<bool> {
+        let observed = Observation::deserialize(evidence)?;
+        // Match linux::supervise: a deadline overrides the final wait status.
+        // Without a signal a process may voluntarily return any byte, even 137.
+        if !evidence.is_object()
+            || observed.signal.is_some_and(|sig| !(1..=64).contains(&sig))
+            || (observed.timed_out && exit != 124)
+            || (!observed.timed_out && observed.signal.is_some_and(|sig| exit != 128 + sig))
+            || (matches!(self, Self::Oom {}) && (observed.injected || observed.oom_kill.is_none()))
+        {
+            return Err(invalid("inconsistent termination evidence"));
+        }
+        Ok(observed.signal == Some(9)
+            && !observed.timed_out
+            && match self {
+                Self::Oom {} => observed.oom_kill.is_some_and(|n| n > 0),
+                Self::Kill { .. } => observed.injected && observed.oom_kill.unwrap_or(0) == 0,
+            })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inputs {
@@ -56,7 +105,7 @@ struct Expect {
     )]
     changes: Option<Vec<checks::Change>>,
 }
-pub(crate) const FORMAT_VERSION: usize = 2;
+pub(crate) const FORMAT_VERSION: usize = 3;
 
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
@@ -89,20 +138,39 @@ impl Case {
                 "expect.exit: 125..127 are reserved for runtime errors",
             ));
         }
-        if self.audit {
-            if self.record.is_some() {
-                return Err(invalid("audit is not supported with record or replay"));
+        if self.monitor && self.record.is_some() {
+            return Err(invalid("monitor requires a regular command"));
+        }
+        if let Some(effect) = self.termination {
+            if self.record.is_some() || self.expect.exit != 137 {
+                return Err(invalid(
+                    "termination requires a regular command and expect.exit 137",
+                ));
             }
-            if self
+            match effect {
+                Termination::Oom {} if self.config.limits.memory_bytes.is_none() => {
+                    return Err(invalid("termination.oom requires limits.memory_bytes"))
+                }
+                Termination::Kill { after_ms }
+                    if after_ms == 0 || after_ms >= self.config.timeout_ms.unwrap() =>
+                {
+                    return Err(invalid(
+                        "termination.after_ms must be positive and below timeout_ms",
+                    ))
+                }
+                _ => (),
+            }
+        }
+        if self.audit
+            && self
                 .config
                 .service
                 .as_ref()
                 .is_some_and(|s| self.config.access.is_none() || s.delay_ms != 0 || s.dns)
-            {
-                return Err(invalid(
-                    "audit with service requires access and cannot verify delay_ms or dns",
-                ));
-            }
+        {
+            return Err(invalid(
+                "audit with service requires access and cannot verify delay_ms or dns",
+            ));
         }
         if self.record.is_some() {
             if self.command != ["/bin/save"]
@@ -117,6 +185,134 @@ impl Case {
         }
         Ok(())
     }
+}
+
+/// Recheck the verdict from the artifacts, not just the two stored booleans.
+/// Normalize only unordered assertions, never argv or event lists.
+pub(crate) fn verify_result(
+    dir: &Path,
+    spec: &mut serde_json::Value,
+    result: &mut serde_json::Value,
+    origin: Option<&crate::provenance::Origin>,
+    base: &mut crate::provenance::ReportBase,
+) -> io::Result<()> {
+    use crate::artifact::{input, present};
+    use serde_json::Value;
+    let case: Case = serde_json::from_value(spec.clone())?;
+    case.validate()?;
+    if origin.is_some_and(|origin| !base.observe(&case.command[0], origin)) {
+        return Err(invalid("inconsistent origin within report"));
+    }
+    checks::verify_diff(result)?;
+    // The recorder writes its rule before the audit can block execution.
+    let rule = dir.join("rule.json");
+    if present(&rule)?.then(|| Scenario::load(&rule)).transpose()? != case.fault {
+        return Err(invalid("inconsistent recording rule"));
+    }
+    let expect = &case.expect;
+    // The case identity is independent of whether the application ran.
+    if let Some(changes) = spec["expect"]
+        .get_mut("changes")
+        .and_then(Value::as_array_mut)
+    {
+        changes.sort_by_key(Value::to_string);
+    }
+    if case.audit && result["audit"] != crate::audit::snapshot(dir, &case.config)? {
+        return Err(invalid("inconsistent audit result"));
+    }
+    let blocked = case.audit && result["audit"]["outcome"] != "verified";
+    let observation = dir.join("observation.json");
+    if present(&observation)? != (!blocked && case.termination.is_some()) {
+        return Err(invalid("missing or unexpected termination evidence"));
+    }
+    if blocked {
+        if result["matched"] != false
+            || !matches!(result["exit"].as_u64(), Some(124 | 125))
+            || [
+                "trace_sha256",
+                "application_exit",
+                "files",
+                "fired_count",
+                "termination",
+                "change_mismatches",
+            ]
+            .iter()
+            .any(|key| result.get(key).is_some())
+            || result["changes"] != serde_json::json!({})
+            || result["contents"] != serde_json::json!({})
+            || input(&dir.join("stdout"))?.metadata()?.len() != 0
+            || present(&dir.join("trace.json"))?
+        {
+            return Err(invalid("inconsistent blocked execution"));
+        }
+        return Ok(());
+    }
+    let mut matched = true;
+    if let Some(effect) = case.termination {
+        let evidence: Value = serde_json::from_reader(input(&observation)?)?;
+        if evidence != result["termination"] {
+            return Err(invalid("inconsistent termination evidence"));
+        }
+        matched &= effect.fired(&evidence, u8::deserialize(&result["exit"])?)?;
+    } else if result.get("termination").is_some() {
+        return Err(invalid("unexpected termination evidence"));
+    }
+    if let (Some(inputs), Some(n)) = (&case.record, expect.fired_count) {
+        let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
+        let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;
+        let recorded: crate::save_trace::Trace = serde_json::from_value(trace.clone())?;
+        let fired = result["fired_count"]
+            .as_u64()
+            .ok_or_else(|| invalid("missing fired_count"))?;
+        let not_fired = case.fault.is_some() && fired == 0;
+        let status = if not_fired { 3 } else { recorded.code };
+        if !recorded.matches_capture(inputs.seconds, inputs.byte, case.fault, fired)
+            || !recorded.matches_diff(result)
+            || result["exit"] != status
+            || trace != event["trace"]
+            || trace != serde_json::to_value(&recorded)?
+            || event["injection"] != recorded.injection(fired)
+            || event["preserved"] != recorded.preserved()
+            || event.get("replay_match") != Some(&Value::Null)
+            || result["application_exit"] != trace["code"]
+            || result["files"] != trace["output"]
+            || result["fired_count"] != event["fired_count"]
+            || !base.recording(recorded.initial)
+        {
+            return Err(invalid("inconsistent recording"));
+        }
+        matched &= result["fired_count"] == n && result["application_exit"] == expect.exit;
+    } else {
+        if ["files", "application_exit", "fired_count", "trace_sha256"]
+            .iter()
+            .any(|key| result.get(key).is_some())
+            || present(&dir.join("trace.json"))?
+        {
+            return Err(invalid("unexpected recording"));
+        }
+        matched &= result["exit"] == expect.exit;
+        if let Some(want) = &expect.stdout {
+            matched &= fs::read(dir.join("stdout"))? == want.as_bytes();
+        }
+    }
+    if let Some(changes) = &expect.changes {
+        let mut failures = checks::compare(changes, result)?;
+        matched &= failures.is_empty();
+        let stored = result["change_mismatches"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("missing change_mismatches"))?;
+        stored.sort_by_key(Value::to_string);
+        failures.sort_by_key(Value::to_string);
+        if *stored != failures {
+            return Err(invalid("inconsistent change_mismatches"));
+        }
+    } else if result.get("change_mismatches").is_some() {
+        return Err(invalid("unexpected change_mismatches"));
+    }
+    if result["matched"] != matched {
+        return Err(invalid("verdict contradicts observed result"));
+    }
+    Ok(())
 }
 
 impl Suite {

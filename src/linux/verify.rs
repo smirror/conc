@@ -184,7 +184,10 @@ pub(super) fn audit(
 ) -> io::Result<()> {
     let rows = observe(request, pid, receipt, timeout);
     let verified = rows.iter().all(|r| r.status == "match");
-    let report = serde_json::json!({"verified":verified,"host_pid":pid,"checks":rows});
+    let mut report = serde_json::json!({"verified":verified,"host_pid":pid,"checks":rows});
+    if let Some(bytes) = request.config.scratch_bytes {
+        report["scratch_request"] = bytes.into();
+    }
     serde_json::to_writer(fs::File::create_new(path)?, &report)?;
     if !verified {
         return Err(io::Error::other(format!(

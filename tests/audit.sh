@@ -79,7 +79,7 @@ expect 1 compare --regressions-only "$work/first" "$work/app"
 grep -Fq '"kind":"regression"' "$work/result"
 printf ' ' >> "$work/app/0001/audit.json"
 expect 2 compare "$work/first" "$work/app"
-for rule in 's/"audit":true/"audit":null/' 's/"audit":true/"audit":true,"record":{"seconds":1,"byte":1}/' 's/"config":{/"config":{"service":{"port":9000,"delay_ms":5},/'; do
+for rule in 's/"audit":true/"audit":null/' 's/"config":{/"config":{"service":{"port":9000,"delay_ms":5},/'; do
     sed "$rule" "$work/suite" > "$work/bad"
     expect 2 check "$work/bad"
     grep -q 'audit' "$work/err"

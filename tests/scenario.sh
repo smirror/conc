@@ -27,7 +27,7 @@ run test "$base" "$work/suite" "$out" || { find "$out" -name stderr -exec cat {}
 grep -q '"matched":true' "$out/summary.json"
 [ "$(find "$out" -name result.json | wc -l)" -eq 6 ]
 # First pair must actually overlap, not just claim parallelism.
-start=$(sed -n 's/.*"id":"0002","matched":true,"start_us":\([0-9]*\).*/\1/p' "$out/summary.json")
+start=$(sed -n 's/.*"id":"0002","matched":true,"origin":{[^}]*},"start_us":\([0-9]*\).*/\1/p' "$out/summary.json")
 end=$(sed -n 's/^[^[]*\[{"end_us":\([0-9]*\),"id":"0001".*/\1/p' "$out/summary.json")
 [ "$start" -lt "$end" ]
 run diff "$out" 0001 0002 | grep -q '"equal":false'
@@ -37,6 +37,343 @@ run replay "$base" "$out" 0002 "$work/replayed" > "$work/result"
 grep -q '"exit":28' "$work/result"
 grep -q '"replay_match":true' "$work/replayed/stdout"
 grep -Fq '"change_mismatches":[]' "$work/replayed/result.json"
+# One immutable BASE across two repetitions, two save cases and busybox.
+# Different commands exclude different files from the input digest.
+run compare --regressions-only --same-inputs "$out" "$out" | grep -q '"equal":true'
+old=$work/old-recording
+cp -a "$out" "$old"
+sed -i 's/"format_version":3/"format_version":2/;s/"origin":{[^}]*},//g' "$old/summary.json"
+run compare "$old" "$old" | grep -Fq '"fields":["unknown"]'
+expect compare --regressions-only --same-inputs "$old" "$old"
+[ "$code" = 2 ]
+run replay "$base" "$old" 0004 "$work/old-replayed" >/dev/null
+grep -q '"replay_match":true' "$work/old-replayed/stdout"
+echo 'base controls: mixed commands and repeated cases OK; legacy unknown, strict=2, replay OK'
+hash=$(printf different | sha256sum | cut -d' ' -f1)
+change_initial() (
+    # Keep the embedded trace and both artifact digests in sync.
+    for file in trace.json stdout; do
+        sed -i "s|\(\"initial\":{[^}]*\"$3\":\"\)[a-f0-9]*|\1$hash|" "$2/$file"
+        if cmp -s "$1/$file" "$2/$file"; then exit 1; fi
+        digest=$(sha256sum "$2/$file" | cut -d' ' -f1)
+        sed -i "s/\"${file%.json}_sha256\":\"[a-f0-9]*\"/\"${file%.json}_sha256\":\"$digest\"/" "$2/result.json"
+    done
+)
+invalid=0
+for field in adapter loader value old_adapter inputs_sha256 application_sha256 record_app unknown_app missing_origin runtime runtime_sha256 kernel architecture os other_case common_file duplicate_inputs; do
+    source=$out; id=0004
+    if [ "$field" = old_adapter ]; then source=$old; fi
+    altered=$work/base-$field
+    cp -a "$source" "$altered"
+    case "$field" in
+        duplicate_inputs)
+            # Distinct regular commands cannot exclude the same base entry.
+            sed -i "s/\"inputs_sha256\":\"[a-f0-9]*\"/\"inputs_sha256\":\"$hash\"/g" "$altered/summary.json" ;;
+        common_file)
+            # The two application hashes now agree with each other, but
+            # contradict the same path in every save trace.
+            for n in 0003 0006; do
+                sed -i 's|/bin/busybox|/lib/conc-test.so|' "$altered/$n/case.json"
+            done ;;
+        adapter|old_adapter|loader|value)
+            path=/lib/conc-test.so
+            if [ "$field" = loader ]; then path=/lib/ld-musl-aarch64.so.1; id=0002; fi
+            if [ "$field" = value ]; then path=/data/value; fi
+            change_initial "$source/$id" "$altered/$id" "$path" ;;
+        *)
+            key=$field; replacement=\"$hash\"
+            case "$field" in
+                application_sha256) id=0006 ;;
+                record_app) key=application_sha256 ;;
+                unknown_app) id=0006; key=application_sha256; replacement=null ;;
+                other_case) id=0002; key=inputs_sha256 ;;
+                runtime|runtime_sha256|kernel|architecture|os) id='000[36]' ;;
+            esac
+            if [ "$field" = missing_origin ]; then
+                edit="s/\(\"id\":\"$id\",\"matched\":true,\)\"origin\":{[^}]*},/\1/"
+            else
+                edit="s/\(\"id\":\"$id\"[^}]*\"$key\":\)\"[^\"]*\"/\1$replacement/g"
+            fi
+            sed -i "$edit" "$altered/summary.json"
+            if cmp -s "$source/summary.json" "$altered/summary.json"; then exit 1; fi ;;
+    esac
+    comparison=0; strict=0; replay=0; created=no
+    run compare "$altered" "$altered" >/dev/null 2>"$work/err" || comparison=$?
+    run compare --regressions-only --same-inputs "$altered" "$altered" >/dev/null 2>"$work/err" || strict=$?
+    # Reject the altered trial and even an intact sibling before execution.
+    if [ "$field" = adapter ]; then
+        expect replay "$base" "$altered" "$id" "$work/direct-$field"
+        direct=no
+        if [ -e "$work/direct-$field" ]; then direct=yes; fi
+        echo "altered trial replay=$code output=$direct"
+        if [ "$code/$direct" != 2/no ]; then invalid=1; fi
+    fi
+    run replay "$base" "$altered" 0001 "$work/from-$field" >/dev/null 2>"$work/err" || replay=$?
+    if [ -e "$work/from-$field" ]; then created=yes; fi
+    echo "base mismatch $field: compare=$comparison strict=$strict replay=$replay output=$created"
+    case "$field" in
+        adapter|old_adapter|loader|value) reason='inconsistent recording' ;;
+        common_file) reason='inconsistent recording and application origin' ;;
+        duplicate_inputs) reason='inconsistent input identities' ;;
+        missing_origin) reason='missing or invalid origin' ;;
+        *) reason='inconsistent origin within report' ;;
+    esac
+    if [ "$comparison/$strict/$replay/$created" != 2/2/2/no ] || ! grep -q "$reason" "$work/err"; then
+        cat "$work/err"
+        invalid=1
+    fi
+done
+[ "$invalid" = 0 ] || exit 1
+# Across reports, an unchanged input digest commits to all known files
+# except that command's own executable. Exercise all three compare modes.
+cat > "$work/single" <<'JSON'
+{"count":1,"parallel":1,"cases":[{"command":["/bin/save"],"config":{"timeout_ms":3000},"record":{"seconds":7,"byte":1},"expect":{"exit":0,"fired_count":0}}]}
+JSON
+single=$work/one
+run test "$base" "$work/single" "$single" >/dev/null
+invalid=0
+for field in same adapter loader value application input legacy sibling; do
+    left=$single; right=$work/pair-$field; want=2/2/2; label=''
+    case "$field" in
+        same) right=$left; want=0/0/0 ;;
+        application|input|legacy)
+            tree=$work/tree-$field
+            cp -a "$base" "$tree"
+            if [ "$field" = application ]; then
+                # A real new executable digest with unchanged behavior.
+                chmod u+w "$tree/bin/save"
+                printf x >> "$tree/bin/save"
+                want=1/0/0; label=application
+            else
+                printf x > "$tree/data/value"
+                want=1/0/2; label=inputs
+            fi
+            run test "$tree" "$work/single" "$right" >/dev/null
+            if [ "$field" = legacy ]; then
+                sed -i 's/"format_version":3/"format_version":2/;s/"origin":{[^}]*},//' "$right/summary.json"
+                label=unknown
+            fi ;;
+        sibling)
+            # A single executable can change, but it is still an input
+            # for every other command (including /bin/save) in this BASE.
+            left=$out; cp -a "$left" "$right"
+            sed -i "s/\(\"id\":\"000[36]\"[^}]*\"application_sha256\":\"\)[a-f0-9]*/\1$hash/g" "$right/summary.json" ;;
+        adapter|loader|value)
+            cp -a "$left" "$right"
+            case "$field" in
+                adapter) path=/lib/conc-test.so ;;
+                loader) path=/lib/ld-musl-aarch64.so.1 ;;
+                value) path=/data/value ;;
+            esac
+            change_initial "$left/0001" "$right/0001" "$path" ;;
+    esac
+    # Each side is internally consistent; only the pair has both claims.
+    run compare "$right" "$right" | grep -q '"equal":true'
+    for direction in forward reverse; do
+        normal=0; gate=0; strict=0
+        run compare "$left" "$right" >"$work/result" 2>"$work/err" || normal=$?
+        run compare --regressions-only "$left" "$right" >/dev/null 2>&1 || gate=$?
+        run compare --regressions-only --same-inputs "$left" "$right" >/dev/null 2>&1 || strict=$?
+        echo "input pair $field $direction: $normal/$gate/$strict"
+        if [ "$normal/$gate/$strict" != "$want" ]; then invalid=1; fi
+        if [ "$want" = 2/2/2 ]; then grep -q 'inconsistent file evidence for identical inputs' "$work/err" || invalid=1; fi
+        if [ -n "$label" ]; then grep -Fq "\"fields\":[\"$label\"]" "$work/result" || invalid=1; fi
+        swap=$left; left=$right; right=$swap
+    done
+done
+[ "$invalid" = 0 ] || exit 1
+# Require the same pre-exec checks at capture and at replay.
+parent=/sys/fs/cgroup/record-audit
+mkdir "$parent"
+echo +memory > "$parent/cgroup.subtree_control"
+cp -a "$base" "$work/restricted-base"
+fixture=$work/restricted-base
+mkdir "$fixture/input"
+echo readable > "$fixture/input/file"
+chown -R 0:0 "$fixture/data" "$fixture/input"
+chmod 700 "$fixture/data"
+policy='"audit":true,"config":{"timeout_ms":3000,"access":{"read":["/input"],"write":["/data"],"execute":["/bin","/lib"]},"limits":{"parent":"/sys/fs/cgroup/record-audit","memory_bytes":67108864}}'
+cat > "$work/audited" <<JSON
+{"count":1,"parallel":2,"cases":[
+ {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"expect":{"exit":0,"fired_count":0,"changes":[{"path":"data/attempt","kind":"added"},{"path":"data/value","kind":"modified"}]}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"ENOSPC","count":1},"expect":{"exit":28,"fired_count":1}}
+]}
+JSON
+run test "$fixture" "$work/audited" "$work/capture" > /dev/null || { find "$work/capture" -name stderr -exec cat {} \;; exit 1; }
+for id in 0001 0002; do
+    run replay "$fixture" "$work/capture" "$id" "$work/verified-$id" > /dev/null
+    grep -q '"verified":true' "$work/verified-$id/audit.json"
+    grep -q '"matched":true' "$work/verified-$id/result.json"
+    grep -q '"replay_match":true' "$work/verified-$id/stdout"
+done
+# Real adapter controls: a retry counts as an attempt, errors can stop
+# before count, and a one-byte tail cannot consume a short-write injection.
+cat > "$work/rules" <<JSON
+{"count":1,"parallel":2,"cases":[
+ {"command":["/bin/save"],$policy,"record":{"seconds":1700000000,"byte":42},"fault":{"target":"/data/value.tmp","nth_write":2,"fault":"short_write","count":2},"expect":{"exit":0,"fired_count":2}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":0,"byte":0},"fault":{"target":"/data/attempt","nth_write":1,"fault":"EIO","count":2},"expect":{"exit":1,"fired_count":1}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":7,"byte":255},"fault":{"target":"/data/value","nth_write":1,"fault":"EIO","count":1},"expect":{"exit":0,"fired_count":0}},
+ {"command":["/bin/save"],$policy,"record":{"seconds":7,"byte":0},"fault":{"target":"/data/value.tmp","nth_write":1,"fault":"short_write","count":6},"expect":{"exit":0,"fired_count":6}}
+]}
+JSON
+run test "$fixture" "$work/rules" "$work/events" >/dev/null
+run compare "$work/events" "$work/events" | grep -q '"equal":true'
+for id in 0001 0002 0003 0004; do
+    run replay "$fixture" "$work/events" "$id" "$work/event-$id" >/dev/null
+    grep -q '"replay_match":true' "$work/event-$id/stdout"
+done
+echo 'write controls: retries, early EIO, unselected value, one-byte tail: compare and replay OK'
+run compare "$work/capture" "$work/capture" | grep -q '"equal":true'
+invalid=0
+for field in seconds byte fault rule missing_rule extra_rule both_rules injection preserved contents missing_hash change_kind origin timeout memory no_limit access \
+             errno unknown_errno wrong_eio early late over_budget skipped short_result retry_size no_retry too_large wrong_size order dirty missing_loader changed_sample no_match attempt_bytes \
+             premature_temp wrong_prefix extra_path touched_value; do
+    source=$work/capture
+    id=0001
+    files=case.json
+    error='inconsistent recording'
+    case "$field" in
+        # Keep the trace in stdout and both digests consistent. For rule
+        # changes, also update the case and the rule passed to the recorder.
+        no_match) files=stdout; edit='s/"replay_match":null,//' ;;
+        premature_temp|wrong_prefix)
+            # Sync output, branch diff, stdout and both digests. Only the
+            # program point contradicts this otherwise consistent new file.
+            id=0002; files='result.json trace.json stdout'
+            if [ "$field" = premature_temp ]; then source=$work/events; fi
+            empty=$(printf '' | sha256sum | cut -d' ' -f1)
+            edit="
+                s|\(\"output\":{[^}]*\"/data/value\.tmp\":\)null|\1\"$empty\"|
+                s|\(\"files\":{[^}]*\"/data/value\.tmp\":\)null|\1\"$empty\"|
+                s|\"changes\":{|\"changes\":{\"data/value.tmp\":\"added\",|
+                s|\"contents\":{|\"contents\":{\"data/value.tmp\":\"$empty\",|
+            " ;;
+        extra_path|touched_value)
+            source=$work/events; id=0002; files=result.json
+            path=data/other; kind=added
+            if [ "$field" = touched_value ]; then path=data/value; kind=modified; fi
+            hash=$(sha256sum "$fixture/data/value" | cut -d' ' -f1)
+            edit="
+                s|\"changes\":{|\"changes\":{\"$path\":\"$kind\",|
+                s|\"contents\":{|\"contents\":{\"$path\":\"$hash\",|
+            " ;;
+        attempt_bytes)
+            # EIO on the first attempt cannot leave a nonempty file.
+            source=$work/events; id=0002; files='result.json trace.json stdout'
+            empty=$(printf '' | sha256sum | cut -d' ' -f1)
+            other=$(printf x | sha256sum | cut -d' ' -f1)
+            edit="s/\(data\/attempt\":\"\)$empty/\1$other/g" ;;
+        errno|unknown_errno|wrong_eio|early|late|over_budget|skipped|short_result|retry_size|no_retry|too_large|wrong_size|order|dirty|missing_loader|changed_sample)
+            files='trace.json stdout'
+            case "$field" in
+                errno) id=0002; edit='s/"result":-28/"result":-5/' ;;
+                unknown_errno) id=0002; edit='s/"result":-28/"result":-9999/' ;;
+                wrong_eio) source=$work/events; id=0002; edit='s/"result":-5/"result":-28/' ;;
+                early) id=0002; files="$files rule.json case.json"; edit='s/"nth_write":2/"nth_write":3/' ;;
+                late) id=0002; files="$files rule.json case.json"; edit='s/"nth_write":2/"nth_write":1/' ;;
+                over_budget) source=$work/events; files="$files rule.json case.json"; edit='s/"count":2/"count":1/' ;;
+                skipped) source=$work/events; files="$files rule.json case.json"; edit='s/"count":2/"count":3/' ;;
+                short_result) source=$work/events; edit='s/"result":1,/"result":2,/' ;;
+                retry_size) source=$work/events; edit='s/"size":20/"size":18/' ;;
+                no_retry) source=$work/events; edit='s/,{[^}]*"size":19[^}]*}//' ;;
+                dirty) edit='s|"/data/attempt":null|"/data/attempt":"bad"|' ;;
+                missing_loader) edit='s|,"/lib/ld-musl-aarch64.so.1":"[a-f0-9]*"||' ;;
+                changed_sample) files="$files case.json"; edit='s/"byte":42/"byte":43/' ;;
+                too_large) edit='s/"result":6/"result":7/' ;;
+                wrong_size) edit='s/"size":6/"size":7/' ;;
+                order) edit='s/\("events":\[\)\({[^}]*}\),\({[^}]*}\)/\1\3,\2/' ;;
+            esac ;;
+        seconds) edit='s/1700000000/1700000001/' ;;
+        byte) edit='s/"byte":42/"byte":43/' ;;
+        fault) id=0002; edit='s/ENOSPC/EIO/' ;;
+        rule) id=0002; files=rule.json; edit='s/ENOSPC/EIO/' ;;
+        missing_rule) id=0002; files='' ;;
+        extra_rule) files='' ;;
+        both_rules) id=0002; files='rule.json case.json'; edit='s/ENOSPC/EIO/' ;;
+        injection) id=0002; files=stdout; edit='s/"injection":"fired"/"injection":"disabled"/' ;;
+        preserved) id=0002; files=stdout; edit='s/"preserved":true/"preserved":false/' ;;
+        contents) files=result.json; edit='s|"data/value":"[a-f0-9]\{64\}"|"data/value":"0000000000000000000000000000000000000000000000000000000000000000"|' ;;
+        missing_hash) files=result.json; edit='s|,"data/value":"[a-f0-9]\{64\}"||' ;;
+        change_kind) files=result.json; edit='s|"data/value":"modified"|"data/value":"added"|' ;;
+        # Change both cases together to isolate the trace/origin check.
+        origin) files=../summary.json; edit='s/"application_sha256":"[a-f0-9]\{64\}"/"application_sha256":"0000000000000000000000000000000000000000000000000000000000000000"/g' ;;
+        *)
+            # Keep case.config == config.json to isolate the receipt check.
+            files='case.json config.json'
+            error='inconsistent audit request'
+            case "$field" in
+                timeout) edit='s/"timeout_ms":3000/"timeout_ms":4000/' ;;
+                memory) edit='s/67108864/33554432/' ;;
+                no_limit) edit='s/"memory_bytes":67108864/"memory_bytes":null/' ;;
+                access) edit='s|"/input"|"/other"|' ;;
+            esac ;;
+    esac
+    altered="$work/altered-$field"
+    cp -a "$source" "$altered"
+    case "$field" in
+        missing_rule) mv "$altered/$id/rule.json" "$work/removed-rule" ;;
+        extra_rule) cp "$altered/0002/rule.json" "$altered/$id/rule.json" ;;
+    esac
+    for file in $files; do
+        sed -i "$edit" "$altered/$id/$file"
+        if cmp -s "$altered/$id/$file" "$source/$id/$file"; then exit 1; fi
+        case "$file" in
+            stdout|trace.json)
+                hash=$(sha256sum "$altered/$id/$file" | cut -d' ' -f1)
+                sed -i "s/\"${file%.json}_sha256\":\"[a-f0-9]*\"/\"${file%.json}_sha256\":\"$hash\"/" "$altered/$id/result.json" ;;
+        esac
+    done
+    comparison=0; replay=0
+    run compare "$altered" "$altered" > /dev/null 2> "$work/cmp-err" || comparison=$?
+    run replay "$fixture" "$altered" "$id" "$work/replay-$field" > /dev/null 2> "$work/replay-err" || replay=$?
+    created=no
+    if [ -e "$work/replay-$field" ]; then created=yes; fi
+    echo "record mismatch $field: compare=$comparison replay=$replay output=$created"
+    if [ "$comparison" != 2 ] || [ "$replay" != 2 ] || [ -e "$work/replay-$field" ] ||
+       ! grep -q "$error" "$work/cmp-err" || ! grep -q "$error" "$work/replay-err"; then
+        cat "$work/cmp-err" "$work/replay-err"
+        invalid=1
+    fi
+done
+# Reverse the two expectations on the blocked side only.
+sed 's/\("changes":\[\)\({[^}]*}\),\({[^}]*}\)/\1\3,\2/' "$work/audited" > "$work/reordered"
+if cmp -s "$work/audited" "$work/reordered"; then exit 1; fi
+for denial in different unknown; do
+    if [ "$denial" = different ]; then echo 33554432 > "$parent/memory.max"; else echo max > "$parent/memory.max"; chmod 000 "$fixture/input/file"; fi
+    expect test "$fixture" "$work/reordered" "$work/blocked-$denial"
+    [ "$code" = 1 ]
+    expect replay "$fixture" "$work/capture" 0002 "$work/refused-$denial"
+    [ "$code" = 1 ]
+    for trial in "$work/blocked-$denial/0001" "$work/blocked-$denial/0002" "$work/refused-$denial"; do
+        grep -Fq "\"outcome\":\"$denial\"" "$trial/result.json"
+        grep -Fq '"changes":{}' "$trial/result.json"
+        [ ! -s "$trial/stdout" ] && [ ! -e "$trial/trace.json" ] || exit 1
+    done
+    expect compare "$work/capture" "$work/blocked-$denial"
+    [ "$code" = 1 ]
+    kind=environment_changed
+    if [ "$denial" = unknown ]; then kind=audit_unknown; fi
+    echo "reordered assertions $denial: exit=$code $(grep -o '"kind":"[a-z_]*"' "$work/result" | tr '\n' ' ')"
+    if [ "$(grep -o "\"kind\":\"$kind\"" "$work/result" | wc -l)" -ne 2 ]; then invalid=1; fi
+    # The rule is written even when the audit prevents execution.
+    cp -a "$work/blocked-$denial" "$work/no-rule-$denial"
+    mv "$work/no-rule-$denial/0002/rule.json" "$work/rule-$denial"
+    expect compare "$work/capture" "$work/no-rule-$denial"
+    [ "$code" = 2 ] && grep -q 'inconsistent recording rule' "$work/err" || exit 1
+    echo "blocked $denial missing rule: compare=$code"
+    # A refusal still needs a receipt for the requested configuration.
+    sed -i 's/"timeout_ms":3000/"timeout_ms":4000/' "$work/blocked-$denial/0001/case.json" "$work/blocked-$denial/0001/config.json"
+    expect compare "$work/capture" "$work/blocked-$denial"
+    [ "$code" = 2 ] && grep -q 'inconsistent audit request' "$work/err" || exit 1
+    echo "blocked $denial changed request: compare=$code"
+done
+[ "$invalid" = 0 ]
+chmod 644 "$fixture/input/file"
+printf x >> "$work/capture/0002/audit.json"
+expect replay "$fixture" "$work/capture" 0002 "$work/corrupt-audit"
+[ "$code" = 2 ] && [ ! -e "$work/corrupt-audit" ] || exit 1
+rmdir "$parent"
+echo 'audited capture/replay: success and ENOSPC, blocked parent and unreadable input, changed audit refused: OK'
 # The same exit and stdout must not mask a corrupted or unexpected file.
 sha=$(printf 'paid\n' | sha256sum | cut -d' ' -f1)
 change_case() {
@@ -110,13 +447,22 @@ for other in "$a" '{"command":["/app"],"config":{"timeout_ms":1},"expect":{"exit
     expect check "$work/names"
     [ "$code" = 2 ] && grep -Fq 'cases[1].name' "$work/err" || exit 1
 done
-sed -i 's/"format_version":2/"format_version":99/' "$work/ba/summary.json"
+sed -i 's/"format_version":3/"format_version":99/' "$work/ba/summary.json"
 expect compare "$work/ab" "$work/ba"
 [ "$code" = 2 ]
 cp -a "$work/clean" "$work/legacy"
-sed -i 's/"case_count":1,"format_version":2,//' "$work/legacy/summary.json"
+sed -i 's/"case_count":1,"format_version":3,//;s/"origin":{[^}]*},//' "$work/legacy/summary.json"
 ! grep -q format_version "$work/legacy/summary.json" || exit 1
-run compare "$work/legacy" "$work/clean" | grep -Fq '"equal":true'
+run compare "$work/legacy" "$work/clean" > "$work/result"
+grep -Fq '"equal":true' "$work/result"
+grep -Fq '"fields":["unknown"]' "$work/result"
+expect compare --regressions-only --same-inputs "$work/legacy" "$work/clean"
+[ "$code" = 2 ]
+cp -a "$base" "$work/app-only"
+printf '\000' >> "$work/app-only/bin/busybox"
+change_case true '[]'
+run test "$work/app-only" "$work/files" "$work/new-app" >/dev/null
+run compare --regressions-only --same-inputs "$work/clean" "$work/new-app" | grep -Fq '"fields":["application"]'
 echo 'identity: reordered repetitions, additions, duplicate/mixed names, unknown version and legacy: OK'
 # Compare independently executed reports, not only two IDs in the same suite.
 # The suite includes recordings and file expectations. Durations are not results.
@@ -139,6 +485,12 @@ expect compare "$work/before" "$work/after"
 grep -Fq '"kind":"changed","paths":["data/output"]' "$work/result"
 grep -Fq '"kind":"regression"' "$work/result"
 grep -Fq '"stdout_sha256"' "$work/result"
+grep -Fq '"fields":["inputs"]' "$work/result"
+if grep -Eq 'good|bad' "$work/result"; then exit 1; fi
+expect compare --regressions-only --same-inputs "$work/before" "$work/after"
+[ "$code" = 2 ]
+run compare --regressions-only --same-inputs "$work/before" "$work/before" | grep -Fq '"equal":true'
+echo 'origin: same inputs, input change, application-only change and missing legacy origin: OK'
 expect compare "$work/after" "$work/before"
 [ "$code" = 1 ]
 grep -Fq '"kind":"fixed"' "$work/result"

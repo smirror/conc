@@ -38,20 +38,27 @@ def stage(root, suites, upstream):
     result = run('cargo', 'test', '--locked', '--target', TARGET, '--no-run', '--message-format=json',
                  cwd=REPO, env=dict(os.environ, CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER='rust-lld'),
                  stdout=subprocess.PIPE)
+    # Cargo may report the integration test before the binary, and their
+    # output directories need not be related. Use the reported paths only.
+    executables = {}
     for line in result.stdout.splitlines():
         item = json.loads(line)
-        if item.get('executable') and item['target']['name'] == 'cli':
-            binary = Path(item['executable']).parent.parent / 'tera'
-            shutil.copy(binary, root / 'tera')
-            # cargo embeds this absolute executable path in integration tests.
-            link = root / binary.relative_to('/')
-            link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to('/tera')
-            shutil.copy(item['executable'], root / 'cli')
-        if item.get('executable') and item['target']['name'] == 'tera' and item['profile']['test']:
-            shutil.copy(item['executable'], root / 'unit')
+        if item.get('reason') == 'compiler-artifact' and item.get('executable'):
+            key = (item['target']['name'], item['profile']['test'])
+            executables[key] = Path(item['executable'])
+    targets = {'tera': ('tera', False), 'unit': ('tera', True), 'cli': ('cli', True)}
+    for name, key in targets.items():
+        if key not in executables:
+            raise RuntimeError(f'Cargo did not report the {name} executable')
+        shutil.copy(executables[key], root / name)
+    # The integration test embeds the absolute CARGO_BIN_EXE_tera path.
+    link = root / executables[targets['tera']].relative_to('/')
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to('/tera')
     for suite in suites:
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
+    if 'termination' in suites:
+        shutil.copy(REPO / 'examples/termination.json', root / 'tests')
     if 'audit' in suites:
         shutil.copy(REPO / 'examples/scratch.json', root / 'tests')
     for suite in ('apps', 'stream', 'checkpoint'):
@@ -64,6 +71,17 @@ def stage(root, suites, upstream):
     (root / 'stage').write_text('SUITES="' + ' '.join(suites) + '"\n' + (TESTS / 'guest.sh').read_text())
 
 
+def boot(d, kernel):
+    """Boot one read-only ISO. Return only once the VM process has exited."""
+    run('tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.',
+        cwd=d, env=dict(os.environ, COPYFILE_DISABLE='1'))
+    (d / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
+    run('swiftc', TESTS / 'vm.swift', '-o', 'vm', cwd=d)
+    run('codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm', cwd=d)
+    result = run('./vm', str(Path(kernel).resolve()), cwd=d, stdout=subprocess.PIPE, timeout=180)
+    return result.stdout.decode(errors='replace')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
@@ -73,17 +91,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
         stage(d / 'iso', args.suites, args.upstream_defaults)
-        run('tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.',
-            cwd=d, env=dict(os.environ, COPYFILE_DISABLE='1'))
-        (d / 'vm.plist').write_bytes(plistlib.dumps({'com.apple.security.virtualization': True}))
-        run('swiftc', TESTS / 'vm.swift', '-o', 'vm', cwd=d)
-        run('codesign', '-s', '-', '-f', '--entitlements', 'vm.plist', 'vm', cwd=d)
         try:
-            result = run('./vm', str(Path(args.kernel).resolve()), cwd=d, stdout=subprocess.PIPE, timeout=180)
+            output = boot(d, args.kernel)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
             print((error.stdout or b'')[-3000:].decode(errors='replace'))
             raise
-        output = result.stdout.decode(errors='replace')
         print(output)
         if 'VM-TEST-PASS' not in output.splitlines():
             raise SystemExit('guest verification failed')
