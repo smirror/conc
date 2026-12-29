@@ -166,10 +166,10 @@ impl Case {
                 .config
                 .service
                 .as_ref()
-                .is_some_and(|s| self.config.access.is_none() || s.delay_ms != 0 || s.dns)
+                .is_some_and(|s| self.config.access.is_none() || s.dns)
         {
             return Err(invalid(
-                "audit with service requires access and cannot verify delay_ms or dns",
+                "audit with service requires access and cannot verify dns",
             ));
         }
         if self.record.is_some() {
@@ -217,8 +217,10 @@ pub(crate) fn verify_result(
     {
         changes.sort_by_key(Value::to_string);
     }
-    if case.audit && result["audit"] != crate::audit::snapshot(dir, &case.config)? {
-        return Err(invalid("inconsistent audit result"));
+    if case.audit {
+        if result["audit"] != crate::audit::snapshot(dir, &case.config)? {
+            return Err(invalid("inconsistent audit result"));
+        }
     }
     let blocked = case.audit && result["audit"]["outcome"] != "verified";
     let observation = dir.join("observation.json");

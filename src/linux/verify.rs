@@ -185,6 +185,12 @@ pub(super) fn audit(
     let rows = observe(request, pid, receipt, timeout);
     let verified = rows.iter().all(|r| r.status == "match");
     let mut report = serde_json::json!({"verified":verified,"host_pid":pid,"checks":rows});
+    if let Some(delay) = receipt
+        .filter(|r| r.probe_error.is_none())
+        .and_then(|r| r.http_delay.as_ref())
+    {
+        report["http_delay"] = serde_json::to_value(delay)?;
+    }
     if let Some(bytes) = request.config.scratch_bytes {
         report["scratch_request"] = bytes.into();
     }
