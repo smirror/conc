@@ -1,7 +1,5 @@
 """Resume unmodified BusyBox awk and bc processes in fresh QEMU processes."""
 import argparse
-import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -9,30 +7,16 @@ import re
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from unittest.mock import patch
 
-from vm import BUSYBOX, DIGEST, REPO
+from vm import BUSYBOX, REPO
 
 sys.path.insert(0, str(REPO))
-from tools.vm_branch import Channel, _command, _machine, branch
-
-
-INIT = r'''#!/bin/busybox sh
-set -eu
-[ -c /dev/ttyAMA0 ] || /bin/busybox mount -t devtmpfs devtmpfs /dev
-exec </dev/ttyAMA0 >/dev/ttyAMA0 2>&1
-/bin/busybox stty raw -echo
-/bin/busybox mount -t proc proc /proc
-echo READY
-/bin/busybox cat /proc/sys/kernel/random/boot_id
-@PROGRAM@
-/bin/busybox cat /proc/sys/kernel/random/boot_id
-echo DONE
-exec /bin/busybox poweroff -f
-'''
+from tools.vm_branch import (Channel, ChannelClosed, Monitor, _command, _machine,
+                             branch, checkpoint, handle_cancellation)
+from tools.console_image import image as console_image
 
 AWK = r'''/bin/busybox awk '
 ! /^-?[0-9]+$/ { exit 1 }
@@ -52,18 +36,7 @@ def make_image(root, program=AWK):
     source = os.environ.get('TERA_BUSYBOX_APK')
     package = (Path(source).read_bytes() if source else
                subprocess.check_output(['curl', '-fsSL', '--max-time', '30', BUSYBOX]))
-    if hashlib.sha256(package).hexdigest() != DIGEST:
-        raise ValueError('unexpected BusyBox package digest')
-    for directory in ['bin', 'dev', 'proc']:
-        (root / directory).mkdir()
-    with tarfile.open(fileobj=io.BytesIO(package), mode='r:gz', ignore_zeros=True) as apk:
-        (root / 'bin/busybox').write_bytes(apk.extractfile('bin/busybox.static').read())
-    (root / 'bin/busybox').chmod(0o755)
-    (root / 'init').write_text(INIT.replace('@PROGRAM@', program))
-    (root / 'init').chmod(0o755)
-    subprocess.run(['tar', '--format', 'iso9660', '-cf', 'guest.iso', 'bin', 'dev', 'proc', 'init'],
-                   cwd=root, env=dict(os.environ, COPYFILE_DISABLE='1'), check=True)
-    return root / 'guest.iso'
+    return console_image(root, program, package)
 
 
 def verify(kernel):
@@ -150,15 +123,71 @@ def verify_bc(kernel):
     print('bc: PASS; prefix once, continuous controls match 58/102/58, same boot, cleanup OK')
 
 
+def verify_parallel_cleanup(kernel):
+    import hashlib
+    with tempfile.TemporaryDirectory(prefix='tera-parallel-') as tmp:
+        iso = make_image(Path(tmp))
+        children = []
+        launch = subprocess.Popen
+        command = Monitor.command
+
+        def observe(*args, **kwargs):
+            child = launch(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def missing_second(qmp, name, **kwargs):
+            if name == 'migrate-incoming' and len(children) == 2:
+                kwargs['uri'] = 'file:absent'
+            return command(qmp, name, **kwargs)
+
+        def digest():
+            with (snap.directory / 'ram').open('rb') as f:
+                return hashlib.file_digest(f, 'sha256').digest()
+
+        with checkpoint(kernel, iso, b'41\n12\n', ready=b'READY', split=b'2 53', cow=True) as snap:
+            original = digest()
+            with patch.object(subprocess, 'Popen', observe):
+                for mode in ('missing', 'shutdown', 'cancel'):
+                    children.clear()
+                    try:
+                        with patch.object(Monitor, 'command', missing_second if mode == 'missing' else command), \
+                                snap.restore(2) as machines:
+                            if mode == 'cancel':
+                                signal.raise_signal(signal.SIGTERM)
+                            assert mode == 'shutdown'
+                            # Leave the first guest blocked while the second exits.
+                            console = machines[1][1]
+                            console.send(b'invalid\n')
+                            console.through(b'DONE')
+                    except KeyboardInterrupt:
+                        assert mode == 'cancel'
+                    except ChannelClosed:
+                        assert mode in ('shutdown', 'missing')
+                    except RuntimeError as error:
+                        assert mode == 'missing' and 'migrat' in str(error)
+                    else:
+                        raise RuntimeError('accepted incomplete parallel restore')
+                    assert len(children) == 2 and all(c.returncode is not None for c in children)
+                    assert digest() == original
+            with snap.restore() as machines:
+                console = machines[0][1]
+                console.send(b'5\n')
+                restored = console.through(b'DONE')
+                assert restored == [b'3 58', snap.before[0]]
+        assert not snap.directory.exists()
+    print('parallel: PASS; second restore failure, early shutdown and TERM reaped; original restored')
+
+
 def verify_cli(kernel, tera):
     with tempfile.TemporaryDirectory(prefix='tera-cli-') as tmp:
         root = Path(tmp)
         image = make_image(root)
         plan = root / 'plan.json'
 
-        def trial(tails, code):
+        def trial(tails, code, **options):
             plan.write_text(json.dumps(dict(prefix='41\n12\n', ready='READY', split='2 53',
-                                            done='DONE', tails=tails)))
+                                            done='DONE', tails=tails, **options)))
             result = subprocess.run([tera, 'vm-branch', kernel, image, plan], cwd=root,
                                     env=dict(os.environ, TMPDIR=tmp), capture_output=True, timeout=85)
             assert result.returncode == code, (result.returncode, result.stderr[-300:])
@@ -166,7 +195,9 @@ def verify_cli(kernel, tera):
             return json.loads(result.stdout) if code != 2 else None
 
         trial(['5\n'], 2)
-        same = trial(['5\n', '5\n'], 0)
+        trial(['5\n'] * 4, 2, parallel=True)
+        trial(['5\n'] * 2, 2, accel='unsupported')
+        same = trial(['5\n', '5\n'], 0, parallel=True)
         diff = trial(['5\n', '-17\n', '5\n'], 1)
         for report, status, changes in [(same, 'same', [None, None]),
                                         (diff, 'different', [None, 1, None])]:
@@ -176,7 +207,8 @@ def verify_cli(kernel, tera):
             assert [r['first_difference'] for r in rows] == changes
             assert all(r['lines'] == 2 and len(r['sha256']) == 64 for r in rows)
             assert [(r['sha256'] == rows[0]['sha256']) for r in rows] == [c is None for c in changes]
-        assert trial(['5\n', 'invalid\n'], 125) == {'status': 'incomplete'}
+        incomplete = trial(['5\n', 'invalid\n'], 125)
+        assert incomplete == {'status': 'incomplete'}
     print('tera vm-branch: PASS; same=0, different=1, invalid=2, incomplete=125, cleanup OK')
 
 
@@ -187,7 +219,9 @@ if __name__ == '__main__':
     parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
     parser.add_argument('--tera', type=Path, help='also exercise the host CLI')
     options = parser.parse_args()
+    handle_cancellation()
     verify(options.kernel)
+    verify_parallel_cleanup(options.kernel)
     verify_bc(options.kernel)
     if options.tera:
         verify_cli(options.kernel, options.tera.resolve(strict=True))

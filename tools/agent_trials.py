@@ -4,6 +4,7 @@ import concurrent.futures
 import ctypes
 import difflib
 import hashlib
+from itertools import permutations, product
 import json
 import os
 from pathlib import Path
@@ -48,16 +49,33 @@ def model_file(path):
     return path.resolve()
 
 
-def proposal(model, env, root, code, feedback, seed):
-    prompt = ("<|im_start|>system\nYou are a Go coding agent. Fix the reported test failure. "
+def proposal(model, env, root, code, feedback, seed, *, language='Go', rejected=()):
+    prompt = (f"<|im_start|>system\nYou are a {language} coding agent. Fix the reported test failure. "
               "Respond with the corrected return expression only.<|im_end|>\n"
               f"<|im_start|>user\n{code}\nTest output:\n{feedback}\n"
               "Compute the total cost for units items at price each, then add shipping once. "
               "Use each parameter once, with two arithmetic operators.<|im_end|>\n<|im_start|>assistant\nreturn")
+    grammar = GRAMMAR
+    if language == 'C':
+        # Avoid repeating a failed proposal within the agent's current partition.
+        # Permuting an all-sum or all-product expression cannot change the result.
+        options = []
+        rejected_ops = [s.split()[1::2] for s in rejected]
+        # Give parallel agents different leading terms and rotate each retry.
+        terms = ('units', 'price', 'shipping')
+        for a, b, c in permutations(terms):
+            if a != terms[seed % len(terms)]:
+                continue
+            for op, other in product('+-*', repeat=2):
+                expr = f'{a} {op} {b} {other} {c}'
+                if expr in rejected or (op == other != '-' and [op, other] in rejected_ops):
+                    continue
+                options.append(json.dumps(' ' + expr + '\n'))
+        grammar = 'root ::= ' + ' | '.join(options) + '\n'
     result = subprocess.run(['llama-completion', '--offline', '-m', model, '-ngl', '0',
                              '-t', '1', '-tb', '1', '-c', '1024', '-n', str(TOKENS), '--no-conversation',
                              '--no-display-prompt', '--no-warmup', '--log-verbosity', '1', '--no-perf',
-                             '--seed', str(seed), '--temp', '0.6', '--grammar', GRAMMAR, '-p', prompt],
+                             '--seed', str(seed), '--temp', '0.6', '--grammar', grammar, '-p', prompt],
                             env=env, cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
                             text=True, check=True, timeout=INFERENCE_SECONDS)
     expr = result.stdout.strip().removesuffix('[end of text]').strip()
@@ -175,14 +193,15 @@ def compare(initial, runs, jobs):
     return overlap, pick
 
 
-def publish(out, result, selected, cancel):
+def publish(out, result, selected, cancel, *, language='Go'):
+    filename = {'Go': 'selected.go', 'C': 'selected.c'}[language]
     check_cancel(cancel)
     with tempfile.TemporaryDirectory(prefix='.tera-report-', dir=out.parent) as tmp:
         staged = Path(tmp)
         (staged / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')
         if selected is not None:
             check_cancel(cancel)
-            (staged / 'selected.go').write_text(selected)
+            (staged / filename).write_text(selected)
         check_cancel(cancel)
         # A plain rename could silently replace an existing empty directory.
         rename = getattr(ctypes.CDLL(None, use_errno=True), 'renamex_np', None)
@@ -193,7 +212,8 @@ def publish(out, result, selected, cancel):
         RENAME_EXCL = 0x00000004
         src, dst = os.fsencode(staged), os.fsencode(out)
         # Logging may fail (e.g. a closed pipe). Do it before committing output.
-        print('overlap_ns', result['overlap_ns'], 'proposed', result['selected'], flush=True)
+        if language == 'Go':
+            print('overlap_ns', result['overlap_ns'], 'proposed', result['selected'], flush=True)
         check_cancel(cancel)
         if rename(src, dst, RENAME_EXCL) != 0:
             error = ctypes.get_errno()

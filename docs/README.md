@@ -23,6 +23,9 @@
 | 環境差とアプリの回帰を区別する | [名前付き比較と監査](scenarios.md#実効制約とアプリの失敗を区別するm20) | `audit: true` で取得した比較可能なレポート |
 | 同じ初期入力かを照合する | [実行条件の比較](scenarios.md#判定の再検査と実行条件m201m21) | 旧版は識別情報なし |
 | 強制終了やメモリ不足を再現する | [障害と観測](scenarios.md#メモリ不足と強制終了m22) | 専用 cgroup を用意した使い捨て VM |
+| VM 全体を途中分岐する | [SQLite](sqlite.md) / [計測](vm-bench.md) / [障害比較](vm-faults.md) | 信頼済みの行指向ゲスト、QEMU 11、読み取り専用 ISO |
+| 通信を記録して再生する | [wire](wire.md) | 内蔵の HTTP・DNS・TCP クライアントのみ |
+| 同じ Git コミットから修正を試す | [Git 試行](git-trials.md) | 固定した C の課題とローカルモデル、同じ VM 保存点 |
 | AI の試行をモデルなしで確認する | [trials](trials.md) | 保存成功・失敗・期限超過の固定3試行 |
 | 実モデルから修正案を得る | [ローカルエージェント](agents.md) | Apple Silicon、ローカルモデル。編集範囲は Go の算術式 |
 | 静的実行ファイルを VM に渡す | [隔離の手順・脅威モデル](isolation.md) | Apple Silicon と Linux/arm64 の実行ファイル |

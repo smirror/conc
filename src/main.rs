@@ -22,6 +22,8 @@ mod scenario;
 mod stream;
 #[cfg(target_os = "linux")]
 mod trials;
+#[cfg(target_os = "linux")]
+mod wire;
 
 const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        tera run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
@@ -31,6 +33,10 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
        tera replay ROOTFS [--config FILE] [--audit NEW_FILE] TRACE [--scenario FILE]
        tera vm-branch KERNEL ISO PLAN
+       tera vm-faults KERNEL ISO
+       tera vm-http KERNEL ISO
+       tera wire direct|pending
+       tera wire record|replay TRACE
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
@@ -83,21 +89,35 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             return replay::cli(std::iter::once(verb.into()).chain(args).collect())
         }
         #[cfg(unix)]
-        "vm-branch" => {
+        "vm-branch" | "vm-faults" | "vm-http" => {
             use std::os::unix::process::CommandExt;
             let paths: Vec<_> = args.collect();
-            if paths.len() != 3 {
+            let expected = if verb == "vm-branch" { 3 } else { 2 };
+            if paths.len() != expected {
                 return Err(usage());
             }
             // Replace the CLI so the VM supervisor owns cancellation and cleanup.
             // Embed the reviewed driver; never load code from the trial directory.
             return Err(std::process::Command::new("python3")
-                .args(["-I", "-B", "-c", include_str!("../tools/vm_branch.py")])
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    concat!(
+                        include_str!("../tools/vm_branch.py"),
+                        "\n",
+                        include_str!("../tools/vm_faults.py"),
+                        "\nsys.exit(dispatch(*sys.argv[1:]))"
+                    ),
+                ])
+                .arg(verb)
                 .args(paths)
                 .exec());
         }
         #[cfg(target_os = "linux")]
         "branch" => return branch::cli(args.collect()),
+        #[cfg(target_os = "linux")]
+        "wire" => return wire::cli(args.collect()),
         "scenario" | "stream" | "checkpoint" => {
             let args = args
                 .map(|s| s.into_string().map_err(|_| usage()))

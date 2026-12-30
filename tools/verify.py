@@ -22,7 +22,7 @@ HOST = {
 FULL = {
     'clippy-linux': 'cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings',
     'vm': 'python3 -B tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd',
-    'scenario': 'python3 -B tests/vm.py scenario apps stream checkpoint audit',
+    'scenario': 'python3 -B tests/vm.py scenario apps stream checkpoint audit wire',
     'effects': 'python3 -B tests/vm.py termination monitor',
     'durable': 'python3 -B tests/persistent.py',
     'upstream': 'python3 -B tests/vm.py --upstream-defaults containerd',

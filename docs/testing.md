@@ -72,7 +72,7 @@ gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
 
 ```sh
 python3 -B tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
-python3 -B tests/vm.py scenario apps stream checkpoint audit
+python3 -B tests/vm.py scenario apps stream checkpoint audit wire
 python3 -B tests/vm.py termination monitor
 python3 -B tests/persistent.py
 python3 -B tests/vm.py --upstream-defaults containerd
@@ -103,6 +103,21 @@ python3 -B tests/agent_trials.py NEW_AGENT_REPORT
 ## 5. QEMU での VM 分岐試験
 
 [VM 全体の一時分岐](checkpoint.md#vm-全体の一時分岐)は `python3 -B tests/vm_branch.py` で実行する。前提は Apple Silicon Mac、Docker Desktop の Linux カーネル、`bsdtar`（`tar`）、QEMU 11 の `qemu-system-aarch64`。ホストから検査用 BusyBox を取得してハッシュを照合する。ゲストはオフラインで、元 VM 終了後の3分岐と異常終了時の回収を検査する。QEMU がない環境では実 VM の分岐は未検証。制御プロトコルの単体試験だけは 1 のホスト検査に含まれる。
+
+M35〜M42 の追加検証は次の順に実行できる。`--full` に入るのは [wire](wire.md) を含む Linux VM スイートで、以下の QEMU・実モデル試験は別に行う。`TERA_BUSYBOX_APK` に [固定版](../tests/vm.py) を指定し、`TERA_MODEL` とリポジトリ外の非公開出力先 `REPORT` を準備する。HVF にはハイパーバイザーの利用が許可された QEMU が必要。
+
+```sh
+cargo build --locked --bin tera
+python3 -B tests/vm_branch.py --tera target/debug/tera
+python3 -B tests/vm_bench.py --rounds 3
+python3 -B tests/vm_sqlite.py
+python3 -B tests/vm_faults.py --tera target/debug/tera
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --locked --target aarch64-unknown-linux-musl --bin tera
+python3 -B tests/vm_http.py --tera target/debug/tera --guest target/aarch64-unknown-linux-musl/debug/tera
+python3 -B tests/git_trials.py "$REPORT"
+```
+
+[性能の測り方](vm-bench.md) · [SQLite の固定 APK とオフライン実行](sqlite.md) · [障害の検査](vm-faults.md) · [通信条件の分岐](vm-http.md) · [Git 試行と選択基準](git-trials.md)
 
 ## 結果を記録するとき
 
