@@ -299,6 +299,8 @@ def _summary(lines):
 
 
 def compare(before, results):
+    if not 2 <= len(results) <= 8:
+        raise ValueError('expected two to eight branch results')
     reference = results[0]
     rows = []
     for index, lines in enumerate(results):
@@ -327,7 +329,10 @@ def main(kernel, image, path):
             plan = _plan(path)
         except (ValueError, RecursionError) as error:
             raise InvalidPlan from error
-        result = compare(*branch(kernel, image, **plan))
+        before, results = branch(kernel, image, **plan)
+        if len(results) != len(plan['tails']):
+            raise ValueError('incomplete branch results')
+        result = compare(before, results)
     except InvalidPlan:
         print('tera vm-branch: invalid plan', file=sys.stderr)
         return 2
