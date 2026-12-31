@@ -183,6 +183,29 @@ fn fixed(report: &Report, damage: &str) {
         "other_run" => rows[0]["run_id"] = "a".repeat(32).into(),
         "different_exit" => rows[4]["exit"] = 1.into(),
         "stop" => stop["signal"] = 9.into(),
+        "injected" => stop["injected"] = true.into(),
+        "diagnostic" => {
+            fs::remove_file(root.join("summary.json")).unwrap();
+            end["complete"] = false.into();
+            end["trials"][0]["matched"] = false.into();
+            let case_path = dir.join("case.json");
+            let mut case: Value = serde_json::from_slice(&fs::read(&case_path).unwrap()).unwrap();
+            case["termination"] = json!({"kind":"kill","after_ms":5});
+            case["expect"]["exit"] = 137.into();
+            fs::write(case_path, case.to_string()).unwrap();
+            let path = dir.join("result.json");
+            let mut result: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            result["cleanup_ok"] = true.into();
+            result["matched"] = false.into();
+            result["inspection_error"] = "private-diagnostic".into();
+            result["termination"] = stop.clone();
+            fs::write(dir.join("observation.json"), stop.to_string()).unwrap();
+            fs::write(path, result.to_string()).unwrap();
+            for event in &mut rows[5..] {
+                event["outcome"] = "error".into();
+                event["missing"] = "inspection_error".into();
+            }
+        }
         "cleanup" => {
             fs::remove_file(root.join("summary.json")).unwrap();
             end["complete"] = false.into();
@@ -197,7 +220,9 @@ fn fixed(report: &Report, damage: &str) {
         _ => unreachable!(),
     }
     fs::write(root.join("run.json"), header.to_string()).unwrap();
-    fs::write(dir.join("execution.json"), stop.to_string()).unwrap();
+    if damage != "diagnostic" {
+        fs::write(dir.join("execution.json"), stop.to_string()).unwrap();
+    }
     fs::write(dir.join("events.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
     // Recompute digests even for semantic corruption. A matching checksum
     // alone must not allow a reordered or fabricated fact to be displayed.
@@ -205,7 +230,7 @@ fn fixed(report: &Report, damage: &str) {
         end["trials"][0][format!("{name}_sha256")] =
             hash(&fs::read_to_string(dir.join(format!("{name}.json"))).unwrap()).into();
     }
-    end["summary_sha256"] = if damage == "cleanup" {
+    end["summary_sha256"] = if end["complete"] == false {
         Value::Null
     } else {
         hash(&fs::read_to_string(root.join("summary.json")).unwrap()).into()
@@ -230,6 +255,7 @@ fn current_views_preserve_facts_on_cleanup_failure_and_reject_invalid_transition
         "other_run",
         "different_exit",
         "stop",
+        "injected",
         "truncated",
     ] {
         let report = Report::new("fixed", Some(3), true);
@@ -256,6 +282,17 @@ fn current_views_preserve_facts_on_cleanup_failure_and_reject_invalid_transition
         assert_eq!(events[5]["outcome"], "ok");
         assert_eq!(events[7]["outcome"], if code == 0 { "ok" } else { "error" });
     }
+}
+
+#[test]
+fn diagnostic_claims_still_require_their_observation() {
+    let report = Report::new("diagnostic", Some(3), true);
+    fixed(&report, "diagnostic");
+    report.read("inspect", 1);
+    report.read("export", 1);
+    fs::remove_file(report.0.join("0001/observation.json")).unwrap();
+    report.read("inspect", 2);
+    report.read("export", 2);
 }
 
 #[test]

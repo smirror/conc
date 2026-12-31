@@ -210,7 +210,9 @@ fn read(root: &Path) -> io::Result<View> {
             return Err(invalid());
         }
         result["matched"] = receipt.matched.into();
-        if !end.complete && !failed {
+        if failed {
+            crate::scenario::verify_diagnostic(&dir, &case, &result)?;
+        } else if !end.complete {
             let trial = crate::report::Trial {
                 id: receipt.trial_id.clone(),
                 matched: receipt.matched,

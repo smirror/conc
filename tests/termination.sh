@@ -117,6 +117,18 @@ code=0; run test "$base" "$work/bad" "$work/failed-exec" > /dev/null 2> "$work/e
 [ "$code" = 125 ] && [ ! -e "$work/failed-exec/0001/observation.json" ] || exit 1
 grep -q 'execution not confirmed (supervisor exit 126)' "$work/failed-exec/0001/result.json"
 journal "$work/failed-exec" 1 false
+reject_journal() (
+    report=$1
+    for action in inspect export; do
+        set -- "$action" "$report"
+        if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
+        code=0; "$tera" "$@" > "$work/partial" 2> "$work/error" || code=$?
+        [ "$code" = 2 ] && [ ! -s "$work/partial" ] && [ -s "$work/error" ] || exit 1
+    done
+)
+cp -a "$work/failed-exec" "$work/damaged-exec"
+printf x >> "$work/damaged-exec/0001/stderr"
+reject_journal "$work/damaged-exec"
 grep -q '"stage":"execute".*"missing":"execution_unconfirmed"' "$work/events"
 grep -q '"stage":"stop"' "$work/events"
 if grep -q '"stage":"stop".*"exit":' "$work/events"; then exit 1; fi
@@ -227,12 +239,7 @@ stopped_trial() (
         for artifact in stdout stderr config.json; do
             cp -a "$out" "$work/damaged-$artifact"
             printf x >> "$work/damaged-$artifact/0002/$artifact"
-            for action in inspect export; do
-                set -- "$action" "$work/damaged-$artifact"
-                if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
-                code=0; "$tera" "$@" > "$work/partial" 2> "$work/error" || code=$?
-                [ "$code" = 2 ] && [ ! -s "$work/partial" ] || exit 1
-            done
+            reject_journal "$work/damaged-$artifact"
         done
     else
         grep -q '"trial_error":"[^"]*trials interrupted' "$result"

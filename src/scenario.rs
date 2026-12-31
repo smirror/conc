@@ -65,7 +65,10 @@ struct Observation {
 }
 
 pub(crate) fn verify_stop(evidence: &serde_json::Value, exit: u8) -> io::Result<()> {
-    Observation::verified(evidence, exit).map(|_| ())
+    if Observation::verified(evidence, exit)?.injected {
+        return Err(invalid("unexpected injection on an ordinary command"));
+    }
+    Ok(())
 }
 
 impl Observation {
@@ -238,6 +241,48 @@ impl Case {
         }
         Ok(())
     }
+}
+
+/// Failed trials do not have a comparable verdict. Recheck the evidence
+/// they did collect without requiring streams from an unstarted supervisor.
+pub(crate) fn verify_diagnostic(
+    dir: &Path,
+    spec: &serde_json::Value,
+    result: &serde_json::Value,
+) -> io::Result<()> {
+    use crate::artifact::{digest, read_json};
+    use serde_json::Value;
+    let case = Case::deserialize(spec)?;
+    case.validate()?;
+    if spec["config"] != read_json::<Value>(&dir.join("config.json"))? {
+        return Err(invalid("inconsistent diagnostic config"));
+    }
+    if ["exit", "stdout_sha256", "stderr_sha256", "inspection_error"]
+        .iter()
+        .any(|key| result.get(*key).is_some())
+    {
+        crate::report::Execution::verify(dir, result)?;
+    }
+    if let Some(snapshot) = result.get("audit") {
+        if !case.audit || *snapshot != crate::audit::snapshot(dir, &case.config)? {
+            return Err(invalid("inconsistent diagnostic audit"));
+        }
+    }
+    if let Some(observed) = result.get("termination") {
+        let effect = case
+            .termination
+            .ok_or_else(|| invalid("unexpected diagnostic termination"))?;
+        if *observed != read_json::<Value>(&dir.join("observation.json"))? {
+            return Err(invalid("inconsistent diagnostic observation"));
+        }
+        effect.fired(observed, u8::deserialize(&result["exit"])?)?;
+    }
+    if let Some(trace) = result.get("trace_sha256") {
+        if case.record.is_none() || *trace != digest(&dir.join("trace.json"))? {
+            return Err(invalid("inconsistent diagnostic trace"));
+        }
+    }
+    Ok(())
 }
 
 /// Recheck the verdict from the artifacts, not just the two stored booleans.
