@@ -2,6 +2,8 @@ use std::process::{Command, Output};
 
 #[path = "cli/compare.rs"]
 mod compare;
+#[path = "cli/journal.rs"]
+mod journal;
 
 fn tera(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tera"))

@@ -124,6 +124,15 @@ fn read_report(root: &Path) -> io::Result<(Report, InputEvidence)> {
     Ok((entries, base.finish().map_err(invalid)?))
 }
 
+// Presentation uses the same validation as comparison, but preserves trial
+// order rather than the comparison key (which can be a user-provided name).
+pub(crate) fn journal_trials(root: &Path) -> io::Result<Vec<(Value, Value)>> {
+    let (entries, _) = read_report(root)?;
+    let mut entries: Vec<_> = entries.into_values().collect();
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(entries.into_iter().map(|e| (e.case, e.result)).collect())
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn validate_recording(root: &Path, id: &str) -> io::Result<()> {
     let (entries, _) =

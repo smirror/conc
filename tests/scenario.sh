@@ -571,3 +571,72 @@ sed -i 's/"expect":{/"expect":{"stdout":null,/' "$legacy/0004/case.json"
 grep -Fq '"stdout":null' "$legacy/0004/case.json"
 run replay "$base" "$legacy" 0004 "$work/legacy-null-replay" > "$work/result"
 grep -Fq '"replay_match":true' "$work/legacy-null-replay/stdout"
+
+# A stored command run outside the isolated trial would leave a host marker.
+marker=$work/tera-journal-canary-46
+cat > "$work/journal-suite" <<JSON
+{"count":1,"parallel":1,"cases":[
+ {"command":["/bin/busybox","sh","-ec","if [ -d '$work' ]; then echo ran > '$marker'; fi; echo tera-journal-canary-46; echo tera-journal-canary-46 >&2"],"config":{"timeout_ms":3000},"expect":{"exit":0,"stdout":"tera-journal-canary-46\\n"}}
+]}
+JSON
+journal=$work/journal
+run test "$base" "$work/journal-suite" "$journal" >/dev/null
+run test "$base" "$work/journal-suite" "$work/journal-again" >/dev/null
+journal_id() {
+    sed -n 's/.*"run_id":"\([0-9a-f]\{32\}\)".*/\1/p' "$1/run.json"
+}
+run_id=$(journal_id "$journal")
+again=$(journal_id "$work/journal-again")
+[ -n "$run_id" ] && [ -n "$again" ] && [ "$run_id" != "$again" ] || exit 1
+grep -Fq '"format_version":1' "$journal/run.json"
+grep -Fq '"trial_count":1' "$journal/run.json"
+[ -s "$journal/run-end.json" ]
+[ -s "$journal/0001/events.json" ]
+grep -Fxq tera-journal-canary-46 "$journal/0001/stderr"
+[ ! -e "$marker" ]
+journal_hashes() (
+    cd "$journal"
+    sha256sum *.json 0001/*.json 0001/stdout 0001/stderr
+)
+journal_hashes > "$work/journal-before"
+"$conc" inspect "$journal" > "$work/view" 2> "$work/view-err"
+"$conc" export "$journal" --format jsonl > "$work/events" 2> "$work/export-err"
+[ ! -s "$work/view-err" ] && [ ! -s "$work/export-err" ] || exit 1
+if grep -Fq tera-journal-canary-46 "$work/view" "$work/events"; then exit 1; fi
+[ "$(wc -l < "$work/view")" -eq 1 ]
+grep -Fq '"format_version":1' "$work/view"
+sed 's/"events":\[.*\]//g' "$work/view" | grep -Fq "\"run_id\":\"$run_id\""
+grep -Fq '"complete":true' "$work/view"
+[ "$(wc -l < "$work/events")" -eq 8 ]
+seq=0; events=''
+for stage in prepare enforce observe execute stop check record cleanup; do
+    seq=$((seq + 1))
+    event=$(sed -n "${seq}p" "$work/events")
+    echo "$event" | grep -Eq "\"seq\":$seq[,}]"
+    echo "$event" | grep -Fq "\"stage\":\"$stage\""
+    echo "$event" | grep -Fq '"trial_id":"0001"'
+    echo "$event" | grep -Fq "\"run_id\":\"$run_id\""
+    events=${events}${events:+,}$event
+done
+grep -Fq "\"events\":[$events]" "$work/view"
+journal_hashes | cmp - "$work/journal-before"
+# Mismatch is a completed run, not a reader error.
+"$conc" inspect "$work/missed" >/dev/null
+"$conc" export "$work/missed" --format jsonl >/dev/null
+broken=$work/journal-broken
+cp -a "$journal" "$broken"
+for damage in corrupt missing; do
+    case "$damage" in
+        corrupt) printf x >> "$broken/0001/events.json" ;;
+        missing) rm "$broken/0001/events.json" ;;
+    esac
+    for action in inspect export; do
+        set -- "$action" "$broken"
+        if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
+        code=0
+        "$conc" "$@" > "$work/result" 2> "$work/err" || code=$?
+        [ "$code" = 2 ] && [ ! -s "$work/result" ] && [ -s "$work/err" ] || exit 1
+        if grep -Eq '/|\.json|journal-broken|tera-journal-canary-46' "$work/err"; then exit 1; fi
+    done
+done
+[ ! -e "$marker" ]

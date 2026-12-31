@@ -64,8 +64,12 @@ struct Observation {
     timed_out: bool,
 }
 
-impl Termination {
-    fn fired(self, evidence: &serde_json::Value, exit: u8) -> io::Result<bool> {
+pub(crate) fn verify_stop(evidence: &serde_json::Value, exit: u8) -> io::Result<()> {
+    Observation::verified(evidence, exit).map(|_| ())
+}
+
+impl Observation {
+    fn verified(evidence: &serde_json::Value, exit: u8) -> io::Result<Self> {
         let observed = Observation::deserialize(evidence)?;
         // Match linux::supervise: a deadline overrides the final wait status.
         // Without a signal a process may voluntarily return any byte, even 137.
@@ -73,8 +77,17 @@ impl Termination {
             || observed.signal.is_some_and(|sig| !(1..=64).contains(&sig))
             || (observed.timed_out && exit != 124)
             || (!observed.timed_out && observed.signal.is_some_and(|sig| exit != 128 + sig))
-            || (matches!(self, Self::Oom {}) && (observed.injected || observed.oom_kill.is_none()))
         {
+            return Err(invalid("inconsistent termination evidence"));
+        }
+        Ok(observed)
+    }
+}
+
+impl Termination {
+    fn fired(self, evidence: &serde_json::Value, exit: u8) -> io::Result<bool> {
+        let observed = Observation::verified(evidence, exit)?;
+        if matches!(self, Self::Oom {}) && (observed.injected || observed.oom_kill.is_none()) {
             return Err(invalid("inconsistent termination evidence"));
         }
         Ok(observed.signal == Some(9)

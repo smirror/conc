@@ -144,6 +144,36 @@ impl History {
     }
 }
 
+/// The caller establishes that the target ran. Report only coverage, not
+/// observed values or whether they agreed with the requested policy.
+pub(crate) fn journal_gap(
+    dir: &Path,
+    case: &serde_json::Value,
+) -> io::Result<Option<&'static str>> {
+    if case["monitor"] != true {
+        return Ok(None);
+    }
+    let config: Config = serde_json::from_value(case["config"].clone())
+        .map_err(|_| invalid("invalid monitor configuration"))?;
+    let history: History = read_json(&dir.join("samples.json"))
+        .map_err(|_| invalid("invalid resource sample history"))?;
+    let coverage = history.coverage()?;
+    let mut missing = false;
+    // Validate every requested ceiling even if a gap is already known.
+    for (key, requested) in config.limits.controls() {
+        missing |= history.check(key, requested, "")?.missing > 0;
+    }
+    Ok(if coverage.truncated {
+        Some("truncated")
+    } else if !coverage.sufficient() {
+        Some("insufficient_samples")
+    } else if missing {
+        Some("missing_readings")
+    } else {
+        None
+    })
+}
+
 fn inspect(root: &Path, report: &Report) -> io::Result<Vec<Check>> {
     let mut checks = Vec::new();
     for trial in report.values().filter(|e| e.case["monitor"] == true) {
@@ -200,6 +230,35 @@ pub(crate) fn cli(path: &str) -> io::Result<u8> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn journal_reports_coverage_independently_of_policy() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("tera-journal-gap-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let case = json!({"monitor":true,"config":{"limits":{"pids":4}}});
+        let usage = json!({"monitor":true,"config":{}});
+        let check = |case: &serde_json::Value, history: &serde_json::Value| {
+            std::fs::write(dir.join("samples.json"), history.to_string())?;
+            journal_gap(&dir, case)
+        };
+        let mut history = json!({"truncated":false,"samples":[
+            {"elapsed_us":0,"ceilings":{"pids.max":{"effective":"3","ancestor":true}}},
+            {"elapsed_us":1,"ceilings":{"pids.max":{"effective":"4","ancestor":false}}}
+        ]});
+        assert_eq!(check(&case, &history)?, None);
+        history["samples"][1]["ceilings"] = json!(null);
+        assert_eq!(check(&case, &history)?, Some("missing_readings"));
+        assert_eq!(check(&usage, &history)?, None);
+        history["samples"][1]["elapsed_us"] = json!(0);
+        assert!(check(&usage, &history).is_err());
+        history["samples"].as_array_mut().unwrap().pop();
+        assert_eq!(check(&usage, &history)?, Some("insufficient_samples"));
+        history["truncated"] = json!(true);
+        assert_eq!(check(&case, &history)?, Some("truncated"));
+        history["samples"][0]["ceilings"]["pids.max"]["effective"] = json!("03");
+        assert!(check(&case, &history).is_err());
+        std::fs::remove_dir_all(dir)
+    }
 
     #[test]
     fn contradiction_survives_missing_samples_and_truncation_but_not_malformed_data() {

@@ -2,6 +2,7 @@
 //! in this (possibly multithreaded) coordinator: it changes cwd and signals.
 use super::{checks, invalid, Case, Suite};
 use crate::artifact::digest;
+use crate::journal::Journal;
 use crate::report::{Execution, TimedTrial, Trial};
 use crate::trials::{defer_signals, uninterrupted};
 mod supervise;
@@ -77,6 +78,7 @@ fn finish(
     case: &Case,
     replay: Option<&Path>,
     sweep: &io::Result<bool>,
+    journal: Option<&mut Journal>,
 ) -> io::Result<bool> {
     let work = dir.join(".branch");
     let mut cleanup_errors = Vec::new();
@@ -99,6 +101,15 @@ fn finish(
         }
         inspect_result(&work, dir, case, replay, code)
     });
+    let mut report = match result {
+        Ok(report) => report,
+        Err(err) => json!({"trial_error":err.to_string()}),
+    };
+    // Do not propagate an I/O error until after the mandatory cleanup.
+    let snapshot = journal.map(|j| {
+        let captured = j.capture(dir, &json!(case), &report);
+        (j, captured)
+    });
     if sweep.is_err() {
         // A child may still be using its own view of this mount. Neither an
         // unmount in our namespace nor a supervisor exit proves quiescence.
@@ -106,9 +117,13 @@ fn finish(
     } else if let Err(err) = crate::branch::cli(vec!["discard".into(), work.into()]) {
         cleanup_errors.push(format!("branch discard: {err}"));
     }
-    let mut report = match result {
-        Ok(report) => report,
-        Err(err) => json!({"trial_error":err.to_string()}),
+    let journal_error = match snapshot {
+        Some((j, Ok(hash))) => {
+            j.recovered(hash, cleanup_errors.is_empty(), report["matched"] == true);
+            None
+        }
+        Some((_, Err(err))) => Some(err),
+        None => None,
     };
     if report.get("inspection_error").is_some()
         || report.get("trial_error").is_some()
@@ -128,12 +143,18 @@ fn finish(
         } else {
             message.push_str("; branch discarded");
         }
+        if let Some(err) = journal_error {
+            message.push_str(&format!("; saving events: {err}"));
+        }
         if let Err(err) = save(dir.join("result.json"), &report) {
             message.push_str(&format!("; saving result: {err}"));
         }
         return Err(io::Error::other(message));
     }
     save(dir.join("result.json"), &report)?;
+    if let Some(err) = journal_error {
+        return Err(err);
+    }
     Ok(report["matched"] == true)
 }
 
@@ -153,7 +174,7 @@ fn failed_batch_recovery_retains_workspace() -> io::Result<()> {
         }),
     };
     let sweep = Err(io::Error::other("reap deadline exceeded"));
-    let err = finish(pending, &dir, &case, None, &sweep).unwrap_err();
+    let err = finish(pending, &dir, &case, None, &sweep, None).unwrap_err();
     assert!(err.to_string().contains("branch retained"));
     let report = load(&dir)?;
     assert_eq!(report["trial_error"], "supervisor stopped");
@@ -359,6 +380,32 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     defer_signals()?;
     supervise::prepare()?;
     let out = new_report(base, out)?;
+    let mut journal = Journal::start(&out, total)?;
+    let result = run_suite(base, &suite, &out, &origins, &mut journal);
+    let sealed = journal.finish(&out, result.is_ok());
+    let (summary, ok) = match (result, sealed) {
+        (Ok(summary), Ok(())) => summary,
+        (Err(primary), Err(extra)) => {
+            return Err(io::Error::other(format!(
+                "{primary}; saving run end: {extra}"
+            )))
+        }
+        (Err(err), _) | (_, Err(err)) => return Err(err),
+    };
+    // Preserve summary.json as the final completion marker for existing readers.
+    save(out.join("summary.json"), &summary)?;
+    println!("{summary}");
+    Ok(u8::from(!ok))
+}
+
+fn run_suite(
+    base: &Path,
+    suite: &Suite,
+    out: &Path,
+    origins: &[crate::provenance::Origin],
+    journal: &mut Journal,
+) -> io::Result<(Value, bool)> {
+    let total = suite.count * suite.cases.len();
     let started = Instant::now();
     let mut results = Vec::new();
     let mut ok = true;
@@ -396,7 +443,7 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
         for item in pending {
             batch.push(item.and_then(|(trial, dir, id, i, start, end)| {
                 let case = &suite.cases[i % suite.cases.len()];
-                let matched = finish(trial, &dir, case, None, &sweep)?;
+                let matched = finish(trial, &dir, case, None, &sweep, Some(journal))?;
                 let sampled =
                     case.monitor && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified");
                 let trial = Trial {
@@ -424,9 +471,7 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
         results.extend(batch);
     }
     let summary = json!({"format_version":super::FORMAT_VERSION,"case_count":suite.cases.len(),"matched":ok,"trials":results});
-    save(out.join("summary.json"), &summary)?;
-    println!("{summary}");
-    Ok(u8::from(!ok))
+    Ok((summary, ok))
 }
 
 pub fn cli(args: &[String]) -> io::Result<u8> {
@@ -455,7 +500,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
             let dest = new_report(&base, out)?;
             let pending = launch(&base, &dest, &case, Some(&from))?;
             let sweep = sweep(pending.failed());
-            let matched = finish(pending, &dest, &case, Some(&from), &sweep)?;
+            let matched = finish(pending, &dest, &case, Some(&from), &sweep, None)?;
             uninterrupted()?;
             println!("{}", load(&dest)?);
             Ok(u8::from(!matched))

@@ -27,6 +27,7 @@ mod children;
 mod compare;
 mod decision;
 mod fault;
+mod journal;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -60,6 +61,8 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
+       tera inspect REPORT
+       tera export REPORT --format jsonl
        tera scenario check SPEC
        tera scenario test BASE SPEC NEW_REPORT
        tera scenario diff REPORT ID ID
@@ -103,6 +106,18 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(0);
+        }
+        "inspect" | "export" => {
+            let root = args.next().filter(|s| !s.is_empty()).ok_or_else(usage)?;
+            let jsonl = verb == "export";
+            if (jsonl
+                && (args.next().as_deref() != Some("--format".as_ref())
+                    || args.next().as_deref() != Some("jsonl".as_ref())))
+                || args.next().is_some()
+            {
+                return Err(usage());
+            }
+            return journal::cli(&PathBuf::from(root), jsonl);
         }
         #[cfg(target_os = "linux")]
         "record" | "replay" | "inject" => {
