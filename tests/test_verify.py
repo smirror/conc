@@ -100,6 +100,16 @@ class Summary(unittest.TestCase):
         self.assertEqual(report['checks'][0]['reason'], 'interrupted')
         self.assertEqual(report['checks'][1]['status'], 'passed')
 
+    def test_interrupted_driver_without_descendants_records_its_exit(self):
+        # On macOS the final group signal can return EPERM for a lone zombie.
+        (self.root / 'driver.py').write_text(
+            'from pathlib import Path\nimport time\nPath("ready").touch()\ntime.sleep(10)\n')
+        result = verify.check('python3 -B driver.py', self.root, self.logs / 'driver.log',
+                              (self.root / 'ready').exists)
+        self.assertEqual(result['status'], 'cancelled')
+        self.assertIsNotNone(result['exit'])
+        self.assertNotEqual(result['exit'], 0)
+
     def test_interrupt_ends_a_running_command_and_skips_the_rest(self):
         marker = self.root / 'started'
         (self.root / 'wait.py').write_text('''

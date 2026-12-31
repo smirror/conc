@@ -127,6 +127,11 @@ def wait_for_check(proc, cancelled):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # Darwin returns EPERM, not ESRCH, for a group containing only
+            # the unreaped leader. Only accept it after confirming exit.
+            if sys.platform != 'darwin' or proc.poll() is None:
+                raise
     proc.wait()
 
 
@@ -137,12 +142,15 @@ def check(command, cwd, log, cancelled=lambda: False):
     env = os.environ.copy()
     env.pop('CARGO_TARGET_DIR', None)
     env['CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER'] = 'rust-lld'
+    proc = None
     try:
         with log.open('xb') as stream, subprocess.Popen(
                 argv, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT,
                 start_new_session=True) as proc:
             wait_for_check(proc, cancelled)
     except OSError:
+        if proc is not None:
+            return {'status': 'failed', 'exit': proc.returncode, 'reason': 'could not supervise command'}
         return {'status': 'failed', 'exit': None, 'reason': 'could not start command or open log'}
     code = proc.returncode
     if cancelled() or code in (-signal.SIGINT, -signal.SIGTERM, 130, 143):
