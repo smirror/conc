@@ -1,6 +1,6 @@
 # テストと検証の手順
 
-[使い方一覧](README.md) · [工程ごとの完了条件](milestones.md) · [開発状況](../ROADMAP.md)
+[使い方一覧](README.md) · [工程ごとの完了条件](milestones.md) · [開発状況](../ROADMAP.md) · [実行記録の読み方と検証の境界](run-boundaries.md)
 
 リポジトリ直下で実行する。手元の CLI、Linux での実動作、追加の VM・モデル試験を区別する。`cargo test` の合格だけでは Namespace や cgroup の動作は確認できない。
 

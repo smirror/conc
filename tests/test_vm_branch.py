@@ -3,8 +3,45 @@ import json
 import socket
 import time
 import unittest
+from unittest.mock import Mock, call, patch
 
-from tools.vm_branch import Channel, Monitor, branch, compare
+from tools.vm_branch import Channel, ChannelClosed, Monitor, _launch, _shutdown, branch, compare
+
+
+class Supervision(unittest.TestCase):
+    @patch('tools.vm_branch.time.monotonic', return_value=10)
+    def test_poweroff_before_quit_reply_still_requires_clean_exit(self, clock):
+        qmp, process = Mock(), Mock()
+        closed = ChannelClosed()
+        qmp.command.side_effect = closed
+        process.wait.return_value = 0
+        _shutdown(qmp, process, 22)
+        qmp.command.assert_called_once_with('quit')
+        process.wait.assert_called_once_with(timeout=12)
+        process.wait.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, 'did not exit cleanly') as failure:
+            _shutdown(qmp, process, 22)
+        self.assertIs(failure.exception.__cause__, closed)
+
+    @patch('tools.vm_branch.signal.pthread_sigmask')
+    @patch('tools.vm_branch.subprocess.Popen')
+    def test_expired_shutdown_forces_kill_and_reap(self, popen, mask):
+        child = popen.return_value
+        child.poll.return_value = None
+        with self.assertRaisesRegex(TimeoutError, 'shutdown deadline'):
+            with _launch([], None, Mock(), Mock()) as process:
+                _shutdown(Mock(), process, 0)
+        self.assertEqual(child.method_calls, [call.poll(), call.kill(), call.wait()])
+
+    @patch('tools.vm_branch.signal.pthread_sigmask', side_effect=[set(), KeyboardInterrupt])
+    @patch('tools.vm_branch.subprocess.Popen')
+    def test_pending_cancellation_on_unmask_reaps_owned_child(self, popen, mask):
+        child = popen.return_value
+        child.poll.return_value = None
+        with self.assertRaises(KeyboardInterrupt):
+            with _launch([], None, Mock(), Mock()):
+                self.fail('cancelled before yield')
+        self.assertEqual(child.method_calls, [call.poll(), call.kill(), call.wait()])
 
 
 class BranchProtocol(unittest.TestCase):

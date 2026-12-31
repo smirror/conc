@@ -1,9 +1,5 @@
 """Fixed offline Linux save trials, embedded after vm_branch.py."""
-import json
 import re
-import signal
-import subprocess
-import sys
 
 
 _FAULT_CASES = {'normal': None, 'full': 'ENOSPC', 'readonly': 'EROFS'}
@@ -74,6 +70,17 @@ _HTTP = {'ok': ('200', 'updated', 0), 'unavailable': ('503', 'retained', 7),
          'disconnect': ('eof', 'retained', 8)}
 
 
+def _http_client_evidence(lines, boot, token):
+    """Read the guest client's observation independently of the requested server case."""
+    identity, response, outcome, status, end = (line.decode('ascii') for line in lines)
+    if identity != 'connection=' + token or end != boot:
+        raise ValueError('different boot or TCP connection')
+    if (response not in ('observed=200', 'observed=503', 'observed=eof')
+            or outcome not in ('result=updated', 'result=retained')):
+        raise ValueError('invalid client evidence')
+    return response.removeprefix('observed='), outcome.removeprefix('result='), _exit_status(status)
+
+
 def _http_report(before, results):
     boot, pending = _initial_evidence(before)
     if not re.fullmatch('pending=[0-9a-f]{64}', pending):
@@ -81,13 +88,7 @@ def _http_report(before, results):
     token = pending.removeprefix('pending=')
     rows = []
     for (case, expected), lines in zip(_HTTP.items(), results, strict=True):
-        identity, response, outcome, status, end = (line.decode('ascii') for line in lines)
-        if identity != 'connection=' + token or end != boot:
-            raise ValueError('different boot or TCP connection')
-        if (response not in ('observed=200', 'observed=503', 'observed=eof')
-                or outcome not in ('result=updated', 'result=retained')):
-            raise ValueError('invalid client evidence')
-        actual = (response.removeprefix('observed='), outcome.removeprefix('result='), _exit_status(status))
+        actual = _http_client_evidence(lines, boot, token)
         rows.append(dict(case=case, observed=actual[0], result=actual[1], status=actual[2],
                          verdict='pass' if actual == expected else 'fail'))
     return dict(status='pass' if all(row['verdict'] == 'pass' for row in rows) else 'fail',
@@ -95,25 +96,18 @@ def _http_report(before, results):
 
 
 def dispatch(verb, kernel, image, *args):
+    # The embedded CLI already has vm_branch.py in this namespace.
+    if 'branch' in globals():
+        run, run_cli, branch_main = branch, _run_cli, main
+    else:
+        from tools.vm_branch import branch as run, _run_cli as run_cli, main as branch_main
     if verb == 'vm-branch':
-        return main(kernel, image, *args)
+        return branch_main(kernel, image, *args)
     cases, report = (_HTTP, _http_report) if verb == 'vm-http' else (_FAULT_CASES, _fault_report)
-    run = globals().get('branch')
-    if run is None:
-        from tools.vm_branch import branch as run
 
-    def interrupt(*_):
-        raise KeyboardInterrupt
-
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, interrupt)
-    try:
+    def trial():
         tails = [(case + '\n').encode() for case in cases]
-        result = report(*run(kernel, image, b'prepare\n', tails, ready=b'READY',
-                             split=b'SPLIT', done=b'DONE', parallel=True))
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        print(f'tera {verb}:', type(error).__name__, file=sys.stderr)
-        print(json.dumps(dict(status='incomplete')))
-        return 125
-    print(json.dumps(result))
-    return 0 if result['status'] == 'pass' else 1
+        return report(*run(kernel, image, b'prepare\n', tails, ready=b'READY',
+                           split=b'SPLIT', done=b'DONE', parallel=True))
+
+    return run_cli(verb, 'pass', trial)
