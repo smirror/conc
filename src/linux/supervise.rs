@@ -1,0 +1,239 @@
+//! Regular runs have one PID-1 supervisor. It blocks signals before clone,
+//! forwards only after startup hands off, and owns waitpid through forced stop.
+//! The recorder, when present, independently guards against supervisor failure.
+use super::{check, expired, group, reap, sampling};
+use crate::Run;
+use std::{
+    fs, io,
+    os::fd::{AsRawFd, OwnedFd},
+    ptr,
+    time::{Duration, Instant},
+};
+
+pub(super) struct Clock {
+    started: Instant,
+    pub(super) budget: Option<Duration>,
+    pub(super) deadline: Option<Instant>,
+}
+
+impl Clock {
+    pub(super) fn start(timeout_ms: Option<u32>) -> Self {
+        let started = Instant::now();
+        let budget = timeout_ms.map(|ms| Duration::from_millis(ms.into()));
+        Self {
+            started,
+            budget,
+            deadline: budget.map(|duration| started + duration),
+        }
+    }
+
+    // The fallback bounds receipt collection only, never the application.
+    pub(super) fn setup_end(&self, audited: bool) -> Option<Instant> {
+        self.deadline
+            .or_else(|| audited.then(|| self.started + Duration::from_secs(5)))
+    }
+}
+
+pub(super) fn block_signals() -> io::Result<libc::sigset_t> {
+    // Block before cloning so an early exit cannot race the parent's sigwait.
+    // SAFETY: the mask is initialized before use. This supervisor exits after one run.
+    unsafe {
+        let mut signals = std::mem::zeroed();
+        libc::sigemptyset(&mut signals);
+        for signal in [
+            libc::SIGCHLD,
+            libc::SIGTERM,
+            libc::SIGINT,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+        ] {
+            libc::sigaddset(&mut signals, signal);
+        }
+        check(
+            libc::sigprocmask(libc::SIG_BLOCK, &signals, ptr::null_mut()) as _,
+            "block signals",
+        )?;
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        Ok(signals)
+    }
+}
+
+pub(super) struct Observation<'a> {
+    samples: Option<sampling::Sampler<'a>>,
+    kill_at: Option<Instant>,
+    injected: bool,
+    timed_out: bool,
+    signal: Option<i32>,
+}
+
+impl<'a> Observation<'a> {
+    pub(super) fn start(request: &'a Run, group: Option<&'a group::Group>, executed: bool) -> Self {
+        Self {
+            kill_at: request
+                .kill_after_ms
+                .filter(|_| executed)
+                .map(|ms| Instant::now() + Duration::from_millis(ms.into())),
+            samples: request
+                .samples
+                .as_ref()
+                .map(|_| sampling::Sampler::new(group, &request.config.limits)),
+            injected: false,
+            timed_out: false,
+            signal: None,
+        }
+    }
+
+    // Only a confirmed exec and a terminal wait status permit publication.
+    pub(super) fn finish(self, request: &Run, group: Option<&group::Group>) -> io::Result<()> {
+        if let (Some(samples), Some(path)) = (self.samples, &request.samples) {
+            samples.save(path)?;
+        }
+        if let Some(path) = &request.observe {
+            // Read counters before the per-run cgroup guard is dropped.
+            let evidence = serde_json::json!({"signal":self.signal,"injected":self.injected,
+            "timed_out":self.timed_out,"oom_kill":group.and_then(group::Group::oom_kills)});
+            serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn wait(
+    pid: libc::pid_t,
+    pidfd: &OwnedFd,
+    signals: &libc::sigset_t,
+    deadline: Option<Instant>,
+    observation: &mut Observation<'_>,
+) -> io::Result<u8> {
+    let status = loop {
+        let mut status = 0;
+        // SAFETY: pid identifies our only child and status is writable.
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        check(result as _, "waitpid")?;
+        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            break status;
+        }
+        let mut injecting = false;
+        let sample_at = observation.samples.as_mut().and_then(|s| s.tick(pid));
+        let wake = deadline
+            .into_iter()
+            .chain(observation.kill_at)
+            .chain(sample_at)
+            .min();
+        let remaining = wake
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .map(|duration| libc::timespec {
+                tv_sec: duration.as_secs() as _,
+                tv_nsec: duration.subsec_nanos() as _,
+            });
+        // SAFETY: signals is blocked, and the optional timeout remains live.
+        let mut signal = unsafe {
+            libc::sigtimedwait(
+                signals,
+                ptr::null_mut(),
+                remaining.as_ref().map_or(ptr::null(), ptr::from_ref),
+            )
+        };
+        if signal == libc::SIGCHLD {
+            continue;
+        }
+        if signal == -1 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EAGAIN) if wake.is_some() => {
+                    if expired(deadline) {
+                        observation.timed_out = true;
+                    } else if expired(observation.kill_at) {
+                        injecting = true;
+                    } else {
+                        continue;
+                    }
+                    observation.kill_at = None;
+                    signal = libc::SIGKILL;
+                }
+                _ => return Err(err),
+            }
+        }
+        // SAFETY: the pidfd remains owned throughout the call; no custom siginfo.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                signal,
+                ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if injecting && sent == 0 {
+            observation.injected = true;
+        }
+        if sent == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            check(sent, "pidfd_send_signal")?;
+        }
+        if signal == libc::SIGKILL {
+            break reap::after_kill(pid, observation.timed_out)?;
+        }
+    };
+    Ok(exit_code(status, observation))
+}
+
+fn exit_code(status: i32, observation: &mut Observation<'_>) -> u8 {
+    if libc::WIFSIGNALED(status) {
+        observation.signal = Some(libc::WTERMSIG(status));
+    }
+    if observation.timed_out {
+        eprintln!("tera: deadline exceeded");
+        return 124;
+    }
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status) as u8
+    } else {
+        128 + libc::WTERMSIG(status) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_fallback_never_replaces_or_extends_the_run_deadline() {
+        let unlimited = Clock::start(None);
+        assert_eq!(unlimited.setup_end(false), None);
+        assert_eq!(
+            unlimited.setup_end(true),
+            Some(unlimited.started + Duration::from_secs(5))
+        );
+        assert_eq!(unlimited.deadline, None);
+        for ms in [1, 6000] {
+            let clock = Clock::start(Some(ms));
+            assert_eq!(
+                clock.deadline,
+                Some(clock.started + Duration::from_millis(ms.into()))
+            );
+            assert_eq!(clock.setup_end(true), clock.deadline);
+            assert_eq!(clock.setup_end(false), clock.deadline);
+        }
+    }
+
+    #[test]
+    fn failed_exec_cannot_arm_injection_and_status_is_not_evidence() {
+        let run = Run {
+            kill_after_ms: Some(1),
+            ..Run::default()
+        };
+        let mut failed = Observation::start(&run, None, false);
+        assert!(failed.kill_at.is_none());
+        assert_eq!(exit_code(126 << 8, &mut failed), 126);
+        let mut app = Observation::start(&run, None, true);
+        assert!(app.kill_at.is_some());
+        assert_eq!(exit_code(137 << 8, &mut app), 137);
+        assert_eq!(app.signal, None);
+        assert_eq!(exit_code(libc::SIGKILL, &mut app), 137);
+        assert_eq!(app.signal, Some(libc::SIGKILL));
+        assert!(!app.injected && !app.timed_out);
+        app.timed_out = true;
+        assert_eq!(exit_code(libc::SIGKILL, &mut app), 124);
+    }
+}

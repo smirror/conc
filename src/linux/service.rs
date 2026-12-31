@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn loopback() -> io::Result<()> {
+pub(super) fn loopback() -> io::Result<()> {
     let control = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     // SAFETY: ifreq is zero-initialized including the interface name terminator.
     unsafe {
@@ -48,7 +48,6 @@ fn worker(gate: &mut Option<UnixStream>, serve: impl FnOnce() -> io::Result<()>)
 pub(super) static DELAY_PROBE: OnceLock<(Duration, io::PipeReader)> = OnceLock::new();
 
 pub(super) fn start(spec: &Service, gate: &mut Option<UnixStream>) -> io::Result<()> {
-    loopback()?;
     if spec.dns {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 53))?;
         worker(gate, move || dns(socket))?;

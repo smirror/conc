@@ -1,7 +1,8 @@
 //! Wait for setup and exec without forwarding cancellation to an unready PID 1.
-use super::{check, expired};
+use super::{access, check, expired, reap, supervise::Clock, verify};
+use crate::Run;
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
@@ -30,7 +31,7 @@ fn fork_only(stat: &[u8]) -> io::Result<bool> {
     Ok(flags & PF_FORKNOEXEC != 0)
 }
 
-pub fn verify_phase(pid: libc::pid_t, before: bool) -> io::Result<()> {
+fn verify_phase(pid: libc::pid_t, before: bool) -> io::Result<()> {
     let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
     if fork_only(&stat)? != before {
         return Err(io::Error::other("cannot confirm exec transition"));
@@ -38,9 +39,15 @@ pub fn verify_phase(pid: libc::pid_t, before: bool) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) enum Handoff {
+    Executed,
+    ExecFailed,
+    Stopped(u8),
+}
+
 pub(super) struct Startup {
     signals: OwnedFd,
-    pub cancelled: Option<i32>,
+    cancelled: Option<i32>,
 }
 
 impl Startup {
@@ -59,7 +66,63 @@ impl Startup {
         }
     }
 
-    pub fn wait(&mut self, gate: &UnixStream, deadline: Option<Instant>) -> io::Result<()> {
+    // Own the gate and any verified receipt until exec status is resolved.
+    // On failure close the gate before stopping the child and revoking evidence.
+    pub(super) fn confirm(
+        mut self,
+        mut parent: UnixStream,
+        request: &Run,
+        pid: libc::pid_t,
+        clock: &Clock,
+    ) -> io::Result<Handoff> {
+        let deadline = clock.deadline;
+        let mut evidence = None;
+        let result = (|| {
+            let setup_end = clock.setup_end(request.audit.is_some());
+            let receipt = read_receipt(&mut parent, &mut self, setup_end)?;
+            verify_phase(pid, true)?;
+            if let Some(path) = &request.audit {
+                evidence = Some(verify::audit(
+                    request,
+                    pid as u32,
+                    path,
+                    receipt.as_ref(),
+                    clock.budget,
+                )?);
+            }
+            self.check_cancel()?;
+            authorize(&mut parent, deadline)?;
+            self.executed(&mut parent, pid, deadline)
+        })();
+        match self.resolve(result) {
+            Ok(true) => Ok(Handoff::Executed),
+            Ok(false) => Ok(Handoff::ExecFailed),
+            Err(err) => {
+                let timed_out = expired(deadline);
+                drop(parent);
+                let phase = if request.audit.is_some() {
+                    "audit"
+                } else {
+                    "startup"
+                };
+                let (code, diagnostic) = reap::startup_failure(
+                    err,
+                    self.cancelled,
+                    timed_out.then_some(phase),
+                    pid,
+                    reap::stop(pid),
+                    evidence,
+                );
+                if let Some(code) = code {
+                    eprintln!("tera: {diagnostic}");
+                    return Ok(Handoff::Stopped(code));
+                }
+                Err(diagnostic)
+            }
+        }
+    }
+
+    fn wait(&mut self, gate: &UnixStream, deadline: Option<Instant>) -> io::Result<()> {
         let poll = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -93,7 +156,7 @@ impl Startup {
         }
     }
 
-    pub fn resolve(&mut self, result: io::Result<bool>) -> io::Result<bool> {
+    fn resolve(&mut self, result: io::Result<bool>) -> io::Result<bool> {
         // Only confirmed exec transfers pending signals to supervision. For a
         // returning execve, preserve 126/127 unless cancellation is pending.
         if matches!(result, Ok(true)) || self.cancelled.is_some() {
@@ -105,7 +168,7 @@ impl Startup {
         result.and_then(|executed| pending.map(|()| executed))
     }
 
-    pub fn check_cancel(&mut self) -> io::Result<()> {
+    fn check_cancel(&mut self) -> io::Result<()> {
         // SAFETY: info is a writable record of exactly the size signalfd returns.
         let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&info);
@@ -128,7 +191,7 @@ impl Startup {
 
     // A release acknowledgement alone is not exec. The child keeps this
     // socket CLOEXEC and explicitly reports a returning (failed) execve.
-    pub fn executed(
+    fn executed(
         &mut self,
         gate: &mut UnixStream,
         pid: libc::pid_t,
@@ -149,6 +212,93 @@ impl Startup {
     }
 }
 
+fn authorize(parent: &mut UnixStream, deadline: Option<Instant>) -> io::Result<()> {
+    if expired(deadline) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    parent.write_all(b"+")
+}
+
+pub(super) fn release(
+    child: &mut UnixStream,
+    request: &Run,
+    mut receipt: Option<access::Receipt>,
+    deadline: Option<Instant>,
+) -> io::Result<bool> {
+    if request.audit.is_none() {
+        receipt = None;
+    }
+    if let Some(receipt) = &mut receipt {
+        if let Err(err) = receipt.probe(&request.command) {
+            receipt.probe_error = Some(err.to_string());
+        }
+    }
+    serde_json::to_writer(&*child, &receipt)?;
+    child.write_all(b"\n")?;
+    accept_release(child, deadline)
+}
+
+fn accept_release(child: &mut UnixStream, deadline: Option<Instant>) -> io::Result<bool> {
+    let mut token = [0];
+    child.read_exact(&mut token)?;
+    if token != *b"+" || expired(deadline) {
+        return Ok(false);
+    }
+    child.write_all(b"+")?;
+    Ok(true)
+}
+
+#[test]
+fn expired_after_audit_cannot_leave_a_passing_receipt() -> io::Result<()> {
+    let (mut parent, mut child) = UnixStream::pair()?;
+    let error = authorize(&mut parent, Some(Instant::now())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    drop(parent);
+    assert_eq!(child.read(&mut [0])?, 0);
+    // Model a token written on time but consumed after expiry, without sleeps.
+    let (mut parent, mut child) = UnixStream::pair()?;
+    authorize(&mut parent, None)?;
+    assert!(!accept_release(&mut child, Some(Instant::now()))?);
+    drop(child);
+    assert_eq!(parent.read(&mut [0])?, 0);
+    Ok(())
+}
+
+fn read_receipt(
+    stream: &mut UnixStream,
+    startup: &mut Startup,
+    deadline: Option<Instant>,
+) -> io::Result<Option<access::Receipt>> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        startup.wait(stream, deadline)?;
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                // Compact JSON has no literal newlines. Reserve the following
+                // byte for the acknowledgement, sent only after our reply.
+                data.extend_from_slice(&chunk[..n]);
+                if data.ends_with(b"\n") {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(serde_json::from_slice(&data)?)
+}
+
 #[test]
 fn distinguish_exec_from_child_death() -> io::Result<()> {
     assert!(fork_only(b"2 (abc) \xff) Z 1 2 3 4 5 65 0")?);
@@ -159,9 +309,6 @@ fn distinguish_exec_from_child_death() -> io::Result<()> {
 
 #[test]
 fn resolve_queued_gate_before_startup_failure() -> io::Result<()> {
-    use super::{read_receipt, reap};
-    use std::io::Write;
-
     struct Restore(libc::sigset_t, libc::sigset_t);
     impl Drop for Restore {
         fn drop(&mut self) {

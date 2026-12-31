@@ -6,6 +6,24 @@ trap 'rm -rf "$work"' EXIT
 base=$work/base
 mkdir -p "$base/proc" "$base/bin"
 cp "$2" "$base/bin/busybox"
+
+# Only a confirmed execution can publish an observation. A voluntary exit
+# has the same shell status as an executable that could not be found.
+observe_127() {
+    kind=$1
+    shift
+    code=0
+    "$tera" run "$base" --observe "$work/$kind" -- "$@" 2>"$work/err" || code=$?
+    [ "$code" = 127 ] || exit 1
+}
+observe_127 missing /bin/missing
+observe_127 voluntary /bin/busybox sh -c 'exit 127'
+[ ! -e "$work/missing" ]
+grep -q '"signal":null' "$work/voluntary"
+grep -q '"timed_out":false' "$work/voluntary"
+grep -q '"injected":false' "$work/voluntary"
+echo 'observe: missing executable has no record; voluntary 127 confirmed: OK'
+
 dd if=/dev/zero of="$base/in" bs=1048576 count=4 2>/dev/null
 echo '+cpu +memory' > /sys/fs/cgroup/cgroup.subtree_control
 cat > "$base/cpu" <<'AWK'
