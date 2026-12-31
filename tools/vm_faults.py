@@ -29,10 +29,15 @@ def _exit_status(line):
     return code
 
 
-def _fault_report(before, results):
-    boot, initial = (line.decode('ascii') for line in before)
+def _initial_evidence(before):
+    boot, state = (line.decode('ascii') for line in before)
     if not re.fullmatch('[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', boot):
         raise ValueError('invalid boot ID')
+    return boot, state
+
+
+def _fault_report(before, results):
+    boot, initial = _initial_evidence(before)
     if initial != 'initial=original':
         raise ValueError('missing initial state')
     rows = []
@@ -70,9 +75,7 @@ _HTTP = {'ok': ('200', 'updated', 0), 'unavailable': ('503', 'retained', 7),
 
 
 def _http_report(before, results):
-    boot, pending = (line.decode('ascii') for line in before)
-    if not re.fullmatch('[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', boot):
-        raise ValueError('missing boot identity')
+    boot, pending = _initial_evidence(before)
     if not re.fullmatch('pending=[0-9a-f]{64}', pending):
         raise ValueError('missing pending connection')
     token = pending.removeprefix('pending=')
