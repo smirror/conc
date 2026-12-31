@@ -57,17 +57,14 @@ pub(super) fn apply(limits: &[Limit], listener: &UnixListener) -> io::Result<()>
             rlim_cur: limit.soft,
             rlim_max: limit.hard,
         };
-        // Preserve the existing NOFILE policy. For byte limits, never use
-        // init's pre-drop privileges to increase either inherited ceiling.
-        if limit.kind != Kind::Nofile {
-            let mut inherited = value;
-            // SAFETY: getrlimit writes one live rlimit for this process.
-            if unsafe { libc::getrlimit(resource, &mut inherited) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if limit.soft > inherited.rlim_cur || limit.hard > inherited.rlim_max {
-                return Err(io::Error::other("cannot raise inherited byte limits"));
-            }
+        // Never use init's pre-drop privileges to raise either ceiling.
+        let mut inherited = value;
+        // SAFETY: getrlimit writes one live rlimit for this process.
+        if unsafe { libc::getrlimit(resource, &mut inherited) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if limit.soft > inherited.rlim_cur || limit.hard > inherited.rlim_max {
+            return Err(io::Error::other("cannot raise inherited process limits"));
         }
         // SAFETY: a valid limit for this child only.
         if unsafe { libc::setrlimit(resource, &value) } < 0 {

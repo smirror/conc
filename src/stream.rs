@@ -181,15 +181,39 @@ fn load(path: &Path) -> io::Result<Trace> {
 fn save(path: &Path, trace: &Trace) -> io::Result<()> {
     let mut data = serde_json::to_vec(trace)?;
     data.push(b'\n');
+    write_record(path, &data, cancel::check)
+}
+
+fn write_record(
+    path: &Path,
+    data: &[u8],
+    commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    if let Err(e) = out.write_all(&data) {
+    // A cancellation while serializing or writing still owns this output.
+    // Once committed, reporting errors must not undo a completed recording.
+    let result = out.write_all(data).and_then(|()| commit());
+    drop(out);
+    if let Err(e) = result {
         return cancel::finish(Err(e), fs::remove_file(path));
     }
     Ok(())
+}
+
+#[test]
+fn cancellation_at_stream_commit_permits_retry() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("tera-stream-{}", std::process::id()));
+    let result = write_record(&path, b"first", || {
+        assert_eq!(fs::read(&path)?, b"first");
+        Err(io::ErrorKind::Interrupted.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    write_record(&path, b"retry", || Ok(()))?;
+    fs::remove_file(path)
 }
 
 fn usage() -> io::Error {
@@ -296,6 +320,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     }
     let cleanup = cancel::finish(cleanup, fs::remove_dir(dir));
     let (code, log, stdout) = cancel::finish(result, cleanup)?;
+    cancel::check()?;
     if log.ends_with("limit\n") {
         return Err(io::Error::other("stream exceeds 64 events"));
     }

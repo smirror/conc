@@ -74,7 +74,7 @@ sudo ./target/debug/tera run ./rootfs -- /bin/busybox ps
 
 ## 資源制限と障害の設定
 
-`--config FILE` は JSON を受け付ける。`limits.json` の例では、`parent` に CPU・メモリ・PID の各コントローラーを委譲した cgroup v2 ディレクトリを指定する。`tera` は親を変更せずに子を作り、`CLONE_INTO_CGROUP` で起動時から制限する。
+`--config FILE` は JSON を受け付ける。`limits.json` の例では、`parent` に CPU・メモリ・PID の各コントローラーを委譲した cgroup v2 ディレクトリを指定する。`tera` は親を変更せずに子を作り、`CLONE_INTO_CGROUP` で起動時から制限する。上限を指定するときは、実際のマウントと呼び出し元の所属を照合し、作成したグループが呼び出し元の階層内にあると確認できない場合は起動しない。統合 cgroup v2 が必要で、マウント情報でパスがエスケープされる構成は対象外。
 
 ```json
 {"limits":{"parent":"/sys/fs/cgroup/lab","cpu_quota_us":50000,"memory_bytes":536870912,"pids":8}}

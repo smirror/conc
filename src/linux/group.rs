@@ -3,8 +3,79 @@ use std::{
     fs::{self, File},
     io,
     os::fd::AsRawFd,
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
 };
+
+// A delegated cgroup mount may expose only part of the hierarchy. Resolve
+// the exact mount of the clone fd, not just the /sys/fs/cgroup path prefix.
+fn within_caller(line: &str, path: &Path, caller: &Path) -> bool {
+    let Some((fields, fs)) = line.split_once(" - ") else {
+        return false;
+    };
+    let mut fields = fields.split_whitespace().skip(3);
+    let (Some(root), Some(mount)) = (fields.next(), fields.next()) else {
+        return false;
+    };
+    let Ok(relative) = path.strip_prefix(mount) else {
+        return false;
+    };
+    // Fail closed on escaped mount paths and namespace-relative parent hops.
+    let normal =
+        |p: &Path| p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir));
+    fs.starts_with("cgroup2 ")
+        && !root.contains('\\')
+        && !mount.contains('\\')
+        && normal(Path::new(root))
+        && normal(caller)
+        && Path::new(root).join(relative).starts_with(caller)
+}
+
+fn verify_parent(dir: &File, path: &Path) -> io::Result<()> {
+    let invalid = || io::Error::other("cannot confirm cgroup is within caller's hierarchy");
+    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    let caller = membership
+        .strip_prefix("0::")
+        .and_then(|s| s.strip_suffix('\n'))
+        .filter(|s| !s.contains('\n'))
+        .ok_or_else(invalid)?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
+    let id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .ok_or_else(invalid)?
+        .trim();
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    let line = mounts
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(id))
+        .ok_or_else(invalid)?;
+    if !within_caller(line, path, Path::new(caller)) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[test]
+fn delegated_limits_stay_under_caller() {
+    let mount = "12 1 0:2 /lab /sys/fs/cgroup rw - cgroup2 none rw";
+    let path = Path::new("/sys/fs/cgroup/job/child");
+    for caller in ["/", "/lab", "/lab/job"] {
+        assert!(within_caller(mount, path, Path::new(caller)));
+    }
+    for caller in ["/labs", "/lab/jo", "/lab/other", "/../lab"] {
+        assert!(!within_caller(mount, path, Path::new(caller)));
+    }
+    assert!(!within_caller(
+        &mount.replace("/lab", "/.."),
+        path,
+        Path::new("/")
+    ));
+    assert!(!within_caller(
+        &mount.replace("cgroup2", "tmpfs"),
+        path,
+        Path::new("/")
+    ));
+}
 
 pub(super) struct Group(pub(super) PathBuf);
 
@@ -54,6 +125,7 @@ impl Group {
     pub fn attach(&self, args: &mut libc::clone_args) -> io::Result<File> {
         const CLONE_INTO_CGROUP: u64 = 1 << 33;
         let dir = File::open(&self.0)?;
+        verify_parent(&dir, &self.0)?;
         args.flags |= CLONE_INTO_CGROUP;
         args.cgroup = dir.as_raw_fd() as u64;
         Ok(dir)

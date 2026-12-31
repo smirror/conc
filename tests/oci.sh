@@ -252,7 +252,15 @@ for change in 's/CAP_CHOWN/CAP_UNKNOWN/g' 's/CAP_KILL/CAP_SYS_ADMIN/g' \
     sed "$change" "$work/restricted" >"$config"
     refuse_policy "$change"
 done
-# Even a privileged init may not raise inherited byte limits.
+# Even a privileged init may not raise inherited descriptor or byte limits.
+(
+    cp "$work/restricted" "$config"
+    ulimit -Sn 100
+    refuse_policy 'raise soft descriptor limit'
+    ulimit -Sn 123
+    ulimit -Hn 400
+    refuse_policy 'raise hard descriptor limit'
+)
 (
     ulimit -Sc 0
     sed '/RLIMIT_CORE/s/"soft":0,"hard":0/"soft":1,"hard":1/' "$work/restricted" >"$config"

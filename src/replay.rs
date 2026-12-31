@@ -60,21 +60,24 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
         }
         _ => (Default::default(), rest),
     };
+    let mut rootfs = Path::new(root).to_owned();
     let (audit, rest) = match rest {
         [flag, file, rest @ ..] if flag == "--audit" && (verb == "record" || verb == "replay") => {
             let path = std::path::absolute(file)?;
             let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
-            if parent.starts_with(Path::new(root).canonicalize()?) || occupied(&path)? {
+            rootfs = rootfs.canonicalize()?;
+            if parent.starts_with(&rootfs) || occupied(&path)? {
                 return Err(io::Error::other("use a new audit outside rootfs"));
             }
             (Some(parent.join(path.file_name().ok_or_else(usage)?)), rest)
         }
         _ => (None, rest),
     };
+    config.validate_audit(audit.is_some())?;
     let request = Run {
         config,
         audit,
-        rootfs: root.into(),
+        rootfs,
         command: PROGRAM.into(),
         ..Run::default()
     };
@@ -289,20 +292,53 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
     // As with stream, a deferred signal must not wait indefinitely for a
     // fixture without an explicit budget. Preserve configured deadlines.
     request.config.timeout_ms.get_or_insert(5000);
-    let (code, events, complete) = execute(request)?;
+    run_fixture(request, initial, scenario, mode, crate::execute, |_| {
+        cancel::check()
+    })
+}
+
+enum Prepared<'a> {
+    Mismatch(String),
+    Report {
+        trace: Option<(&'a Path, Vec<u8>)>,
+        report: String,
+        status: u8,
+    },
+}
+
+fn prepare_result<'a>(
+    root: &Path,
+    initial: Hashes,
+    scenario: Option<Scenario>,
+    mode: Mode<'a>,
+    code: u8,
+    log: &str,
+) -> io::Result<Prepared<'a>> {
+    let complete = log.strip_suffix("done\n");
+    let events: Vec<Event> = complete
+        .unwrap_or(log)
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
     if let Mode::Replay(trace) = &mode {
         for i in 0..events.len().max(trace.events.len()) {
             let want = trace.events.get(i);
             let got = events.get(i);
             if want != got {
-                return mismatch(format!("event {} expected {want:?}, got {got:?}", i + 1));
+                return Ok(Prepared::Mismatch(format!(
+                    "event {} expected {want:?}, got {got:?}",
+                    i + 1
+                )));
             }
         }
         if code != trace.code {
-            return mismatch(format!("exit expected {}, got {code}", trace.code));
+            return Ok(Prepared::Mismatch(format!(
+                "exit expected {}, got {code}",
+                trace.code
+            )));
         }
     }
-    if !complete
+    if complete.is_none()
         || !events.iter().any(|e| matches!(e, Event::Clock { .. }))
         || !events.iter().any(|e| matches!(e, Event::Rand { .. }))
     {
@@ -310,10 +346,10 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
             "incomplete save adapter log (exit {code})"
         )));
     }
-    let output = hashes(&root, &FILES)?;
+    let output = hashes(root, &FILES)?;
     if let Mode::Replay(trace) = &mode {
         if let Some(file) = difference(&trace.output, &output) {
-            return mismatch(format!("output {file}"));
+            return Ok(Prepared::Mismatch(format!("output {file}")));
         }
     }
     let fired_count = events
@@ -323,23 +359,22 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
     let trace = Trace {
         format: FORMAT.into(),
         initial,
-        target,
+        target: scenario.map_or(Target::Temp, |s| s.target),
         scenario,
         events,
         code,
         output,
     };
-    if let Mode::Capture {
+    let recording = if let Mode::Capture {
         path: Some(path), ..
     } = mode
     {
         let mut data = serde_json::to_vec(&trace)?;
         data.push(b'\n');
-        let mut out = File::create_new(path)?;
-        if let Err(err) = out.write_all(&data) {
-            return cancel::finish(Err(err), fs::remove_file(path));
-        }
-    }
+        Some((path, data))
+    } else {
+        None
+    };
     let report = json!({
         "trace": trace,
         "injection": trace.injection(fired_count as u64),
@@ -347,30 +382,74 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
         "preserved": trace.preserved(),
         "replay_match": matches!(mode, Mode::Replay(_)).then_some(true),
     });
-    println!("{report}");
-    Ok(if scenario.is_some() && fired_count == 0 {
-        3
-    } else {
-        code
+    Ok(Prepared::Report {
+        trace: recording,
+        report: serde_json::to_string(&report)?,
+        status: if scenario.is_some() && fired_count == 0 {
+            3
+        } else {
+            code
+        },
     })
 }
 
-// Open exclusively and unlink even on a supervisor error. No log survives in a branch diff.
-fn execute(request: Run) -> io::Result<(u8, Vec<Event>, bool)> {
-    let path = request.rootfs.join("data/.conc-events");
+fn run_fixture(
+    request: Run,
+    initial: Hashes,
+    scenario: Option<Scenario>,
+    mode: Mode<'_>,
+    run: impl FnOnce(Run) -> io::Result<u8>,
+    before_publish: impl FnOnce(&io::Result<Prepared<'_>>) -> io::Result<()>,
+) -> io::Result<u8> {
+    let root = request.rootfs.clone();
+    let data = root.join("data");
+    let value = data.join("value");
+    let backup = data.join(".conc-original");
+    if occupied(&backup)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    // Pin the original through finalization without adding a writable alias.
+    let original = File::open(&value)?;
+    let path = data.join(".conc-events");
     File::create_new(&path)?;
-    let result = run_fixture(request).and_then(|code| Ok((code, fs::read_to_string(&path)?)));
-    let (code, log) = cancel::finish(result, fs::remove_file(path))?;
-    let complete = log.strip_suffix("done\n");
-    let events = complete
-        .unwrap_or(&log)
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
-    Ok((code, events, complete.is_some()))
+    let result = with_audit(request, |request| {
+        cancel::check()?;
+        let result = run(request).and_then(|code| {
+            cancel::check()?;
+            let log = fs::read_to_string(&path)?;
+            prepare_result(&root, initial, scenario, mode, code, &log)
+        });
+        // Publication boundary, including mismatches and failed launches.
+        // Until here both the original value and any staged audit are private.
+        if let Err(err) = before_publish(&result) {
+            // clean_start required both names absent; the trusted single writer
+            // opens each with O_EXCL. The supervisor has finished before rollback.
+            let result = cancel::finish(Err(err), cancel::remove(&data.join("attempt")));
+            let result = cancel::finish(result, cancel::remove(&data.join("value.tmp")));
+            return cancel::finish(result, restore_value(original, &value, &backup));
+        }
+        result
+    });
+    match cancel::finish(result, fs::remove_file(path))? {
+        Prepared::Mismatch(detail) => mismatch(detail),
+        Prepared::Report {
+            trace,
+            report,
+            status,
+        } => {
+            if let Some((path, data)) = trace {
+                let mut out = File::create_new(path)?;
+                if let Err(err) = out.write_all(&data) {
+                    return cancel::finish(Err(err), fs::remove_file(path));
+                }
+            }
+            println!("{report}");
+            Ok(status)
+        }
+    }
 }
 
-fn run_fixture(mut request: Run) -> io::Result<u8> {
+fn with_audit<T>(mut request: Run, run_save: impl FnOnce(Run) -> io::Result<T>) -> io::Result<T> {
     let Some(audit) = request.audit.take() else {
         return run_save(request);
     };
@@ -397,28 +476,6 @@ fn run_fixture(mut request: Run) -> io::Result<u8> {
     cancel::finish(result, fs::remove_dir(dir))
 }
 
-fn run_save(request: Run) -> io::Result<u8> {
-    let data = request.rootfs.join("data");
-    let value = data.join("value");
-    let backup = data.join(".conc-original");
-    if occupied(&backup)? {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
-    // save.c replaces value only by rename. Pin the original without adding
-    // a name or increasing the link count in the writable grant.
-    let original = File::open(&value)?;
-    cancel::check()?;
-    let result = crate::execute(request);
-    if let Err(err) = cancel::check() {
-        // clean_start required both names absent; the trusted single writer
-        // opens each with O_EXCL. The supervisor has finished before rollback.
-        let result = cancel::finish(Err(err), cancel::remove(&data.join("attempt")));
-        let result = cancel::finish(result, cancel::remove(&data.join("value.tmp")));
-        return cancel::finish(result, restore_value(original, &value, &backup));
-    }
-    result
-}
-
 fn restore_value(mut original: File, value: &Path, backup: &Path) -> io::Result<()> {
     let before = original.metadata()?;
     let current = fs::symlink_metadata(value)?;
@@ -439,4 +496,67 @@ fn restore_value(mut original: File, value: &Path, backup: &Path) -> io::Result<
     copy.set_permissions(before.permissions())?;
     copy.set_modified(before.modified()?)?;
     fs::rename(backup, value)
+}
+
+#[test]
+fn interrupted_after_serialization_discards_record_and_audit() -> io::Result<()> {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("tera-save-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let tmp = Scratch(dir);
+    let root = tmp.0.join("root");
+    let data = root.join("data");
+    fs::create_dir_all(&data)?;
+    let value = data.join("value");
+    fs::write(&value, "original")?;
+    let trace = tmp.0.join("trace");
+    let audit = tmp.0.join("audit");
+    let result = run_fixture(
+        Run {
+            rootfs: root.clone(),
+            audit: Some(audit.clone()),
+            ..Run::default()
+        },
+        hashes(&root, &FILES)?,
+        None,
+        Mode::Capture {
+            seconds: 1,
+            byte: 2,
+            path: Some(&trace),
+        },
+        |request| {
+            fs::write(request.audit.unwrap(), "verified")?;
+            fs::write(data.join("attempt"), "sample")?;
+            fs::write(data.join("value.tmp"), "saved")?;
+            fs::rename(data.join("value.tmp"), &value)?;
+            fs::write(
+                data.join(".conc-events"),
+                concat!(
+                    r#"{"op":"clock","seconds":1}"#,
+                    "\n",
+                    r#"{"op":"rand","byte":2}"#,
+                    "\ndone\n"
+                ),
+            )?;
+            Ok(0)
+        },
+        |prepared| {
+            assert!(matches!(
+                prepared,
+                Ok(Prepared::Report { trace: Some(_), .. })
+            ));
+            assert!(!trace.try_exists()? && !audit.try_exists()?);
+            Err(io::ErrorKind::Interrupted.into())
+        },
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fs::read(value)?, b"original");
+    assert_eq!(fs::read_dir(data)?.count(), 1); // value only
+    assert_eq!(fs::read_dir(&tmp.0)?.count(), 1); // root only, no staged or published files
+    Ok(())
 }

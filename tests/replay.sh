@@ -210,8 +210,9 @@ check 'Unexpected'
 # A changed input of the same length must actually be supplied to the app.
 fresh
 sed 's/"byte":42/"byte":43/' "$trace" >"$tmp/changed"
-expect 4 replay "$root" "$tmp/changed"
+expect 4 replay "$root" --audit "$tmp/mismatch.audit" "$tmp/changed"
 check 'first discrepancy: output /data/attempt'
+grep -q '"verified":true' "$tmp/mismatch.audit"
 [ "$(cat "$root/data/attempt")" = '1700000000 sample=2b' ]
 fresh
 sed 's/"code":28/"code":0/' "$trace" >"$tmp/changed"
@@ -243,6 +244,17 @@ ln -s missing "$root/data/.conc-original"
 expect 125 record "$root" "$tmp/rejected" --time 1 --random 2
 [ -L "$root/data/.conc-original" ] && [ ! -e "$root/data/attempt" ] || exit 1
 [ ! -e "$tmp/rejected" ]
+
+# A missing audit is a caller error, not a failed run or replay mismatch.
+fresh
+echo '{"access":{},"service":{"port":9000,"dns":true,"dns_expect":"127.0.0.1"}}' >"$tmp/dns"
+expect 2 record "$root" --config "$tmp/dns" "$tmp/rejected" --time 1 --random 2
+check 'service.dns_expect requires audit'
+expect 2 replay "$root" --config "$tmp/dns" "$trace"
+check 'service.dns_expect requires audit'
+[ ! -e "$tmp/rejected" ]
+[ "$(ls -A "$root/data")" = value ]
+cmp /replay/data/value "$root/data/value"
 
 # A real alias must still fail the writable grant check before save runs.
 policy=$tmp/access.json
@@ -298,9 +310,13 @@ interrupt_save() {
     cmp "$root/data/attempt" "$tmp/expected"
 }
 retry=$tmp/retry.json
-interrupt_save TERM record "$root" --config "$policy" --audit "$tmp/record.audit" "$retry" --time 1700000000 --random 42
-cp "$retry" "$tmp/recorded"
-interrupt_save INT replay "$root" --config "$policy" --audit "$tmp/replay.audit" "$retry"
+# The supervisor changes cwd before verifying the selected rootfs.
+(
+    cd "$tmp"
+    interrupt_save TERM record ./root --config "$policy" --audit "$tmp/record.audit" "$retry" --time 1700000000 --random 42
+    cp "$retry" "$tmp/recorded"
+    interrupt_save INT replay ./root --config "$policy" --audit "$tmp/replay.audit" "$retry"
+)
 check '"replay_match":true'
 cmp "$tmp/recorded" "$retry"
 echo 'save: interrupted record and replay restored initial data, same invocations succeeded'
