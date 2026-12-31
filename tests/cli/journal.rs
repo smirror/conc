@@ -184,22 +184,38 @@ fn fixed(report: &Report, damage: &str) {
         "different_exit" => rows[4]["exit"] = 1.into(),
         "stop" => stop["signal"] = 9.into(),
         "injected" => stop["injected"] = true.into(),
-        "diagnostic" => {
+        "diagnostic" | "command_diagnostic" | "application_exit" | "files" | "fired_count"
+        | "trace_sha256" => {
             fs::remove_file(root.join("summary.json")).unwrap();
             end["complete"] = false.into();
             end["trials"][0]["matched"] = false.into();
-            let case_path = dir.join("case.json");
-            let mut case: Value = serde_json::from_slice(&fs::read(&case_path).unwrap()).unwrap();
-            case["termination"] = json!({"kind":"kill","after_ms":5});
-            case["expect"]["exit"] = 137.into();
-            fs::write(case_path, case.to_string()).unwrap();
             let path = dir.join("result.json");
             let mut result: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             result["cleanup_ok"] = true.into();
             result["matched"] = false.into();
             result["inspection_error"] = "private-diagnostic".into();
-            result["termination"] = stop.clone();
-            fs::write(dir.join("observation.json"), stop.to_string()).unwrap();
+            match damage {
+                "diagnostic" => {
+                    let case_path = dir.join("case.json");
+                    let mut case: Value =
+                        serde_json::from_slice(&fs::read(&case_path).unwrap()).unwrap();
+                    case["termination"] = json!({"kind":"kill","after_ms":5});
+                    case["expect"]["exit"] = 137.into();
+                    fs::write(case_path, case.to_string()).unwrap();
+                    result["termination"] = stop.clone();
+                    fs::write(dir.join("observation.json"), stop.to_string()).unwrap();
+                }
+                "command_diagnostic" => (),
+                "application_exit" => {
+                    // The event agrees with the forgery, not the command's exit (0).
+                    result["application_exit"] = 42.into();
+                    rows[4]["exit"] = 42.into();
+                }
+                "files" => result["files"] = json!({}),
+                "fired_count" => result["fired_count"] = 0.into(),
+                "trace_sha256" => result["trace_sha256"] = hash("private-trace").into(),
+                _ => unreachable!(),
+            }
             fs::write(path, result.to_string()).unwrap();
             for event in &mut rows[5..] {
                 event["outcome"] = "error".into();
@@ -293,6 +309,22 @@ fn diagnostic_claims_still_require_their_observation() {
     fs::remove_file(report.0.join("0001/observation.json")).unwrap();
     report.read("inspect", 2);
     report.read("export", 2);
+}
+
+#[test]
+fn command_inspection_errors_do_not_allow_recording_fields() {
+    for (damage, code) in [
+        ("command_diagnostic", 1),
+        ("application_exit", 2),
+        ("files", 2),
+        ("fired_count", 2),
+        ("trace_sha256", 2),
+    ] {
+        let report = Report::new(damage, Some(3), true);
+        fixed(&report, damage);
+        report.read("inspect", code);
+        report.read("export", code);
+    }
 }
 
 #[test]

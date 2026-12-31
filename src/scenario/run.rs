@@ -51,13 +51,14 @@ fn load(dir: &Path) -> io::Result<Value> {
         dir.join("result.json"),
     )?)?)
 }
-struct Pending {
-    outcome: io::Result<supervise::Outcome>,
+enum Pending {
+    PreparationFailed(io::Error),
+    Prepared(io::Result<supervise::Outcome>),
 }
 
 impl Pending {
     fn failed(&self) -> bool {
-        !self.outcome.as_ref().is_ok_and(|o| o.status.is_ok())
+        !matches!(self, Self::Prepared(Ok(o)) if o.status.is_ok())
     }
 }
 
@@ -65,11 +66,16 @@ fn launch(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Re
     save(dir.join("case.json"), case)?;
     save(dir.join("config.json"), &case.config)?;
     let work = dir.join(".branch");
-    crate::branch::create_overlay(base, &work)?;
+    if let Err(err) = crate::branch::create_overlay(base, &work) {
+        // The overlay creator owns rollback. Keep replay's existing error
+        // path, but finalize the failed trial in a journaled batch.
+        if replay.is_some() {
+            return Err(err);
+        }
+        return Ok(Pending::PreparationFailed(err));
+    }
     // After creation even a launch error must pass through finish().
-    Ok(Pending {
-        outcome: execute(&work, dir, case, replay),
-    })
+    Ok(Pending::Prepared(execute(&work, dir, case, replay)))
 }
 
 fn finish(
@@ -85,7 +91,12 @@ fn finish(
     if let Err(err) = sweep {
         cleanup_errors.push(format!("batch recovery: {err}"));
     }
-    let result = pending.outcome.and_then(|outcome| {
+    let prepared = matches!(pending, Pending::Prepared(_));
+    let outcome = match pending {
+        Pending::PreparationFailed(err) => Err(err),
+        Pending::Prepared(outcome) => outcome,
+    };
+    let result = outcome.and_then(|outcome| {
         if let Err(err) = outcome
             .recovery
             .and_then(|g| g.map_or(Ok(()), |g| g.remove()))
@@ -105,12 +116,21 @@ fn finish(
         Ok(report) => report,
         Err(err) => json!({"trial_error":err.to_string()}),
     };
+    if !prepared {
+        report["preparation_failed"] = true.into();
+    }
     // Do not propagate an I/O error until after the mandatory cleanup.
     let snapshot = journal.map(|j| {
         let captured = j.capture(dir, &json!(case), &report);
         (j, captured)
     });
-    if sweep.is_err() {
+    if !prepared {
+        // Never discard a path we could not exclusively acquire. The only
+        // confirmation of rollback is absence, including no dangling link.
+        if !matches!(crate::artifact::present(&work), Ok(false)) {
+            cleanup_errors.push("branch rollback unconfirmed".into());
+        }
+    } else if sweep.is_err() {
         // A child may still be using its own view of this mount. Neither an
         // unmount in our namespace nor a supervisor exit proves quiescence.
         cleanup_errors.push("branch retained: child exit unconfirmed".into());
@@ -140,8 +160,10 @@ fn finish(
             let detail = cleanup_errors.join("; ");
             message.push_str(&format!("; {detail}"));
             report["cleanup_error"] = detail.into();
-        } else {
+        } else if prepared {
             message.push_str("; branch discarded");
+        } else {
+            message.push_str("; no branch retained");
         }
         if let Some(err) = journal_error {
             message.push_str(&format!("; saving events: {err}"));
@@ -160,32 +182,92 @@ fn finish(
 
 #[test]
 fn failed_batch_recovery_retains_workspace() -> io::Result<()> {
-    let dir = std::env::temp_dir().join(format!("tera-retain-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let work = dir.join(".branch");
-    fs::create_dir(&work)?;
+    for gap in ["interrupted", "truncated"] {
+        let root = std::env::temp_dir().join(format!("tera-retain-{gap}-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let dir = root.join("0001");
+        fs::create_dir(&dir)?;
+        let mut journal = Journal::start(&root, 1)?;
+        let work = dir.join(".branch");
+        fs::create_dir(&work)?;
+        let case: Case = serde_json::from_str(
+            r#"{"monitor":true,"command":["/test"],"config":{"timeout_ms":100},"expect":{"exit":0}}"#,
+        )?;
+        save(dir.join("case.json"), &case)?;
+        save(dir.join("config.json"), &case.config)?;
+        // A real partial observation survives even when the supervisor fails.
+        if gap == "truncated" {
+            save(
+                dir.join("samples.json"),
+                &json!({"truncated":true,"samples":[{"elapsed_us":0}]}),
+            )?;
+        }
+        let pending = Pending::Prepared(Ok(supervise::Outcome {
+            status: Err("supervisor stopped; trials interrupted".into()),
+            recovery: Ok(None),
+        }));
+        let sweep = Err(io::Error::other("reap deadline exceeded"));
+        let err = finish(pending, &dir, &case, None, &sweep, Some(&mut journal)).unwrap_err();
+        journal.finish(&root, None)?;
+        assert!(err.to_string().contains("branch retained"));
+        let report = load(&dir)?;
+        assert_eq!(
+            report["trial_error"],
+            "supervisor stopped; trials interrupted"
+        );
+        assert_eq!(report["cleanup_ok"], false);
+        assert_eq!(report["matched"], false);
+        let detail = report["cleanup_error"].as_str().unwrap();
+        assert!(detail.contains("reap deadline") && !detail.contains("branch discard"));
+        assert!(work.is_dir() && !dir.join("summary.json").exists());
+        let view = crate::journal::test_view(&root)?;
+        assert_eq!(view["complete"], false);
+        let rows = &view["events"];
+        assert_eq!(rows[2]["outcome"], "unknown");
+        assert_eq!(rows[2]["missing"], gap);
+        assert_eq!(rows[3]["outcome"], "unknown");
+        assert_eq!(rows[5]["outcome"], "not_run");
+        assert_eq!(rows[6]["outcome"], "error");
+        assert_eq!(rows[6]["missing"], "supervisor_stopped");
+        assert_eq!(rows[7]["missing"], "cleanup_failed");
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_inspection_is_not_an_application_mismatch() -> io::Result<()> {
+    let root = std::env::temp_dir().join(format!("tera-checker-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let dir = root.join("0001");
+    fs::create_dir(&dir)?;
+    let mut journal = Journal::start(&root, 1)?;
     let case: Case = serde_json::from_str(
         r#"{"command":["/test"],"config":{"timeout_ms":100},"expect":{"exit":0}}"#,
     )?;
-    let pending = Pending {
-        outcome: Ok(supervise::Outcome {
-            status: Err("supervisor stopped".into()),
-            recovery: Ok(None),
-        }),
-    };
-    let sweep = Err(io::Error::other("reap deadline exceeded"));
-    let err = finish(pending, &dir, &case, None, &sweep, None).unwrap_err();
-    assert!(err.to_string().contains("branch retained"));
-    let report = load(&dir)?;
-    assert_eq!(report["trial_error"], "supervisor stopped");
-    assert_eq!(report["cleanup_ok"], false);
-    assert_eq!(report["matched"], false);
-    let detail = report["cleanup_error"].as_str().unwrap();
-    assert!(detail.contains("reap deadline") && !detail.contains("branch discard"));
-    assert!(work.is_dir() && !dir.join("summary.json").exists());
-    fs::remove_dir(work)?;
-    fs::remove_file(dir.join("result.json"))?;
-    fs::remove_dir(dir)
+    save(dir.join("case.json"), &case)?;
+    save(dir.join("config.json"), &case.config)?;
+    save(
+        dir.join("execution.json"),
+        &json!({"signal":null,"injected":false,"timed_out":false,"oom_kill":null}),
+    )?;
+    File::create_new(dir.join("stdout"))?;
+    File::create_new(dir.join("stderr"))?;
+    // No branch descriptor: the diff checker must fail, even with a matching
+    // command status. No real mount, process or cgroup is created here.
+    let pending = Pending::Prepared(Ok(supervise::Outcome {
+        status: Ok(0),
+        recovery: Ok(None),
+    }));
+    let err = finish(pending, &dir, &case, None, &Ok(false), Some(&mut journal)).unwrap_err();
+    assert!(err.to_string().contains("branch diff failed"));
+    journal.finish(&root, None)?;
+    let rows = &crate::journal::test_view(&root)?["events"];
+    assert_eq!(rows[4]["exit"], 0);
+    assert_eq!(rows[5]["outcome"], "error");
+    assert_eq!(rows[5]["missing"], "inspection_error");
+    assert_eq!(rows[7]["missing"], "cleanup_failed");
+    fs::remove_dir_all(root)
 }
 
 fn inspect(work: &Path, report: &mut Value) -> io::Result<()> {

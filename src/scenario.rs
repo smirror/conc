@@ -241,6 +241,58 @@ impl Case {
         }
         Ok(())
     }
+
+    fn verify_rule(&self, dir: &Path) -> io::Result<()> {
+        let rule = dir.join("rule.json");
+        if crate::artifact::present(&rule)?
+            .then(|| Scenario::load(&rule))
+            .transpose()?
+            != self.fault
+        {
+            return Err(invalid("inconsistent recording rule"));
+        }
+        Ok(())
+    }
+
+    // Inspection failures can still have a complete capture, but no branch diff.
+    fn verify_capture(
+        &self,
+        dir: &Path,
+        result: &serde_json::Value,
+        inputs: &Inputs,
+    ) -> io::Result<crate::save_trace::Trace> {
+        use crate::artifact::input;
+        use serde_json::Value;
+        let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
+        let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;
+        let recorded: crate::save_trace::Trace = serde_json::from_value(trace.clone())?;
+        let fired = result["fired_count"]
+            .as_u64()
+            .ok_or_else(|| invalid("missing fired_count"))?;
+        let not_fired = self.fault.is_some() && fired == 0;
+        let status = if not_fired { 3 } else { recorded.code };
+        if !recorded.matches_capture(inputs.seconds, inputs.byte, self.fault, fired)
+            || recorded.output.len() != crate::save_trace::FILES.len()
+            || result["exit"] != status
+            || trace != event["trace"]
+            || trace != serde_json::to_value(&recorded)?
+            || event["injection"] != recorded.injection(fired)
+            || event["preserved"] != recorded.preserved()
+            || event.get("replay_match") != Some(&Value::Null)
+            || result["application_exit"] != trace["code"]
+            || result["files"] != trace["output"]
+            || result["fired_count"] != event["fired_count"]
+        {
+            return Err(invalid("inconsistent recording"));
+        }
+        Ok(recorded)
+    }
+}
+
+fn claims_recording(result: &serde_json::Value) -> bool {
+    ["files", "application_exit", "fired_count", "trace_sha256"]
+        .iter()
+        .any(|key| result.get(*key).is_some())
 }
 
 /// Failed trials do not have a comparable verdict. Recheck the evidence
@@ -277,10 +329,19 @@ pub(crate) fn verify_diagnostic(
         }
         effect.fired(observed, u8::deserialize(&result["exit"])?)?;
     }
-    if let Some(trace) = result.get("trace_sha256") {
-        if case.record.is_none() || *trace != digest(&dir.join("trace.json"))? {
+    let blocked = case.audit && result["audit"]["outcome"] != "verified";
+    if let Some(inputs) = case
+        .record
+        .as_ref()
+        .filter(|_| !blocked && result.get("trial_error").is_none())
+    {
+        case.verify_rule(dir)?;
+        if result["trace_sha256"] != digest(&dir.join("trace.json"))? {
             return Err(invalid("inconsistent diagnostic trace"));
         }
+        case.verify_capture(dir, result, inputs)?;
+    } else if claims_recording(result) {
+        return Err(invalid("unexpected recording"));
     }
     Ok(())
 }
@@ -303,10 +364,7 @@ pub(crate) fn verify_result(
     }
     checks::verify_diff(result)?;
     // The recorder writes its rule before the audit can block execution.
-    let rule = dir.join("rule.json");
-    if present(&rule)?.then(|| Scenario::load(&rule)).transpose()? != case.fault {
-        return Err(invalid("inconsistent recording rule"));
-    }
+    case.verify_rule(dir)?;
     let expect = &case.expect;
     // Legacy null placeholders and omission describe the same case.
     if let Some(fields) = spec["expect"].as_object_mut() {
@@ -332,16 +390,9 @@ pub(crate) fn verify_result(
     if blocked {
         if result["matched"] != false
             || !matches!(result["exit"].as_u64(), Some(124 | 125))
-            || [
-                "trace_sha256",
-                "application_exit",
-                "files",
-                "fired_count",
-                "termination",
-                "change_mismatches",
-            ]
-            .iter()
-            .any(|key| result.get(key).is_some())
+            || claims_recording(result)
+            || result.get("termination").is_some()
+            || result.get("change_mismatches").is_some()
             || result["changes"] != serde_json::json!({})
             || result["contents"] != serde_json::json!({})
             || input(&dir.join("stdout"))?.metadata()?.len() != 0
@@ -362,36 +413,13 @@ pub(crate) fn verify_result(
         return Err(invalid("unexpected termination evidence"));
     }
     if let (Some(inputs), Some(n)) = (&case.record, expect.fired_count) {
-        let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
-        let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;
-        let recorded: crate::save_trace::Trace = serde_json::from_value(trace.clone())?;
-        let fired = result["fired_count"]
-            .as_u64()
-            .ok_or_else(|| invalid("missing fired_count"))?;
-        let not_fired = case.fault.is_some() && fired == 0;
-        let status = if not_fired { 3 } else { recorded.code };
-        if !recorded.matches_capture(inputs.seconds, inputs.byte, case.fault, fired)
-            || !recorded.matches_diff(result)
-            || result["exit"] != status
-            || trace != event["trace"]
-            || trace != serde_json::to_value(&recorded)?
-            || event["injection"] != recorded.injection(fired)
-            || event["preserved"] != recorded.preserved()
-            || event.get("replay_match") != Some(&Value::Null)
-            || result["application_exit"] != trace["code"]
-            || result["files"] != trace["output"]
-            || result["fired_count"] != event["fired_count"]
-            || !base.recording(recorded.initial)
-        {
+        let recorded = case.verify_capture(dir, result, inputs)?;
+        if !recorded.matches_diff(result) || !base.recording(recorded.initial) {
             return Err(invalid("inconsistent recording"));
         }
         matched &= result["fired_count"] == n && result["application_exit"] == expect.exit;
     } else {
-        if ["files", "application_exit", "fired_count", "trace_sha256"]
-            .iter()
-            .any(|key| result.get(key).is_some())
-            || present(&dir.join("trace.json"))?
-        {
+        if claims_recording(result) || present(&dir.join("trace.json"))? {
             return Err(invalid("unexpected recording"));
         }
         matched &=

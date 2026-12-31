@@ -579,6 +579,21 @@ cat > "$work/journal-suite" <<JSON
  {"command":["/bin/busybox","sh","-ec","if [ -d '$work' ]; then echo ran > '$marker'; fi; echo tera-journal-canary-46; echo tera-journal-canary-46 >&2"],"config":{"timeout_ms":3000},"expect":{"exit":0,"stdout":"tera-journal-canary-46\\n"}}
 ]}
 JSON
+# A comma is legal in the report name but cannot be part of the overlay
+# mount options. Exercise a real pre-launch Environment failure, not a mock.
+failed=$work/prepare,failed
+code=0; run test "$base" "$work/journal-suite" "$failed" >/dev/null 2> "$work/prepare-err" || code=$?
+[ "$code" = 125 ] && [ ! -e "$failed/summary.json" ] && [ ! -e "$failed/0001/stdout" ] && [ ! -e "$failed/0001/.branch" ] || exit 1
+code=0; "$conc" inspect "$failed" > "$work/prepare-view" || code=$?
+[ "$code" = 1 ] && grep -Fq '"complete":false' "$work/prepare-view" || exit 1
+code=0; "$conc" export "$failed" --format jsonl > "$work/prepare-events" || code=$?
+[ "$code" = 1 ]
+grep -q '"stage":"prepare".*"outcome":"error".*"missing":"preparation_failed"' "$work/prepare-events"
+for stage in enforce observe execute stop check; do
+    grep -q "\"stage\":\"$stage\".*\"outcome\":\"not_run\"" "$work/prepare-events"
+done
+grep -q '"stage":"cleanup".*"outcome":"ok"' "$work/prepare-events"
+echo 'journal: overlay preparation failure, no target, rollback confirmed: OK'
 journal=$work/journal
 run test "$base" "$work/journal-suite" "$journal" >/dev/null
 run test "$base" "$work/journal-suite" "$work/journal-again" >/dev/null

@@ -72,6 +72,7 @@ fn optional_digest(path: &Path) -> io::Result<Option<String>> {
 fn failure_marker(result: &Value) -> bool {
     [
         "trial_error",
+        "preparation_failed",
         "inspection_error",
         "cleanup_error",
         "cleanup_ok",
@@ -182,6 +183,18 @@ fn read(root: &Path) -> io::Result<View> {
             let diagnostic = result
                 .get("trial_error")
                 .or_else(|| result.get("inspection_error"));
+            if result.get("preparation_failed").is_some()
+                && (result["preparation_failed"] != true
+                    || !result["trial_error"].is_string()
+                    || result.get("inspection_error").is_some()
+                    || result.get("exit").is_some()
+                    || receipt.samples_sha256.is_some()
+                    || receipt.audit_sha256.is_some()
+                    || present(&dir.join("execution.json"))?
+                    || present(&dir.join("observation.json"))?)
+            {
+                return Err(invalid());
+            }
             if !case.is_object()
                 || !result["matched"].is_boolean()
                 || optional_digest(&dir.join("samples.json"))? != receipt.samples_sha256
@@ -239,6 +252,11 @@ fn read(root: &Path) -> io::Result<View> {
         complete: end.complete,
         events: rows,
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_view(root: &Path) -> io::Result<Value> {
+    Ok(serde_json::to_value(read(root)?)?)
 }
 
 pub(crate) fn cli(root: &Path, jsonl: bool) -> io::Result<u8> {

@@ -17,9 +17,10 @@ pub(super) fn preflight() -> std::io::Result<()> {
     pipeline::validate(&pipeline::BUILTINS)
 }
 
-#[cfg(any(target_os = "linux", test))]
 mod pipeline {
     use super::Role;
+    use crate::journal::model::Outcome;
+    #[cfg(any(target_os = "linux", test))]
     use std::io;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +64,6 @@ mod pipeline {
     // A target not launched is distinct from a launched target with gaps.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum NonPass {
-        Excluded,
         NotRun,
         Unknown,
         Error,
@@ -81,6 +81,15 @@ mod pipeline {
     }
 
     impl Role {
+        // Capture and offline reconstruction apply exactly the same policy.
+        pub(in crate::journal) fn failure(self) -> Outcome {
+            match self.contract().on_failure {
+                NonPass::NotRun => Outcome::NotRun,
+                NonPass::Unknown => Outcome::Unknown,
+                NonPass::Error => Outcome::Error,
+            }
+        }
+
         fn contract(self) -> Contract {
             match self {
                 Self::Environment => Contract {
@@ -122,6 +131,7 @@ mod pipeline {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(super) const BUILTINS: [(Role, Output); 5] = [
         (Role::Environment, Output::EnvironmentAndCleanup),
         (Role::Enforcement, Output::ApplicationEvidence),
@@ -130,6 +140,7 @@ mod pipeline {
         (Role::Checker, Output::ReasonedVerdict),
     ];
 
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn validate(providers: &[(Role, Output)]) -> io::Result<()> {
         for role in [
             Role::Environment,
@@ -143,11 +154,11 @@ mod pipeline {
                 .iter()
                 .filter(|&&(owner, output)| owner == role || output == contract.required);
             let (problem, reason) = match claims.next() {
-                None => ("missing", NonPass::Excluded),
+                None => ("missing", "Excluded"),
                 Some(&claim) if claim == (role, contract.required) && claims.next().is_none() => {
                     continue
                 }
-                Some(_) => ("conflicting", NonPass::Error),
+                Some(_) => ("conflicting", "Error"),
             };
             let Contract {
                 input,
@@ -159,7 +170,7 @@ mod pipeline {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "{problem} provider for {role:?}: {reason:?}; required {input:?} -> {required:?} \
+                    "{problem} provider for {role:?}: {reason}; required {input:?} -> {required:?} \
                      (owner {owner:?}, permission {permission:?}, on failure {on_failure:?})"
                 ),
             ));

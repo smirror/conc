@@ -130,6 +130,10 @@ sed 's/127\.0\.0\.1/192.0.2.1/' "$work/dns" > "$work/wrong-answer"
 expect 1 test "$base" "$work/wrong-answer" "$work/dns-different"
 clean "$work/dns-different"
 [ ! -s "$work/dns-different/0001/stdout" ]
+"$tera" export "$work/dns-different" --format jsonl > "$work/denied.jsonl"
+grep -q '"stage":"enforce".*"outcome":"blocked"' "$work/denied.jsonl"
+grep -q '"stage":"execute".*"outcome":"not_run"' "$work/denied.jsonl"
+grep -q '"stage":"check".*"outcome":"not_run"' "$work/denied.jsonl"
 grep -Fq '"exit":125' "$work/dns-different/0001/result.json"
 grep -Fq '"service.dns":{"observed":"127.0.0.1","requested":"192.0.2.1","status":"different"}' "$work/dns-different/0001/result.json"
 run compare "$work/dns-ok" "$work/dns-ok" | grep -q '"equal":true'
@@ -142,6 +146,9 @@ chmod 000 "$base/input/file"
 expect 1 test "$base" "$work/dns" "$work/dns-unknown"
 clean "$work/dns-unknown"
 [ ! -s "$work/dns-unknown/0001/stdout" ]
+"$tera" export "$work/dns-unknown" --format jsonl > "$work/unknown.jsonl"
+grep -q '"stage":"enforce".*"outcome":"unknown".*"missing":"insufficient_evidence"' "$work/unknown.jsonl"
+grep -q '"stage":"execute".*"outcome":"not_run"' "$work/unknown.jsonl"
 grep -Fq '"observed":null,"property":"service.dns"' "$work/dns-unknown/0001/audit.json"
 expect 2 compare --regressions-only "$work/dns-unknown" "$work/dns-unknown"
 echo 'DNS fixture: match, mismatch, unknown, HTTP disconnect + delay and restricted UDP denial: OK'

@@ -78,9 +78,30 @@ pub(super) fn events(
     cleanup: Outcome,
 ) -> io::Result<Vec<Event>> {
     let mut evidence = Evidence::default();
-    if result.get("trial_error").is_none()
-        && (case["audit"] != true || result["audit"]["outcome"] == "verified")
-    {
+    let failed = result.get("trial_error").is_some();
+    if case["monitor"] == true && result["preparation_failed"] != true {
+        // A failed supervisor can still leave a usable prefix. Absence on
+        // interruption is a gap, not a reason to discard the primary error.
+        let sampled = present(&dir.join("samples.json"))?;
+        if sampled
+            || (!failed && (case["audit"] != true || result["audit"]["outcome"] == "verified"))
+        {
+            evidence.sample_gap = crate::compare::limits::journal_gap(dir, case)?;
+        }
+        if failed && evidence.sample_gap.is_none() {
+            evidence.sample_gap = Some(
+                if result["trial_error"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("trials interrupted"))
+                {
+                    "interrupted"
+                } else {
+                    "observation_unconfirmed"
+                },
+            );
+        }
+    }
+    if !failed && (case["audit"] != true || result["audit"]["outcome"] == "verified") {
         if !result["termination"].is_null() {
             evidence.stop = Some(result["termination"].clone());
         } else if case["record"].is_null() {
@@ -94,9 +115,6 @@ pub(super) fn events(
                 evidence.stop = Some(stop);
             }
         }
-        if case["monitor"] == true {
-            evidence.sample_gap = crate::compare::limits::journal_gap(dir, case)?;
-        }
     }
     Ok(project(run, index, case, result, cleanup, evidence))
 }
@@ -106,7 +124,9 @@ pub(super) fn events(
 fn primary_error(result: &Value) -> Option<&'static str> {
     result.get("trial_error").map(|error| {
         let text = error.as_str().unwrap_or_default();
-        if text.starts_with("supervisor stopped") {
+        if result["preparation_failed"] == true {
+            "preparation_failed"
+        } else if text.starts_with("supervisor stopped") {
             "supervisor_stopped"
         } else if text.contains("trials interrupted") {
             "interrupted"
@@ -133,7 +153,10 @@ fn project(
     let legacy = run.is_none();
     let failure = primary_error(result);
     let inspection_error = result.get("inspection_error").is_some();
-    let enforcement = if case["audit"] != true {
+    let preparation_failed = result["preparation_failed"] == true;
+    let enforcement = if preparation_failed {
+        Environment.failure()
+    } else if case["audit"] != true {
         NotRequested
     } else {
         match result["audit"]["outcome"].as_str() {
@@ -143,20 +166,22 @@ fn project(
         }
     };
     let blocked = matches!(enforcement, Blocked | Unknown) && failure.is_none();
-    let execution = if blocked {
-        NotRun
+    let execution = if preparation_failed {
+        Environment.failure()
+    } else if blocked {
+        Enforcement.failure()
     } else if failure.is_some() || (evidence.stop.is_none() && !result["application_exit"].is_u64())
     {
         Unknown
     } else {
         Ok
     };
-    let observation = if case["monitor"] != true {
+    let observation = if preparation_failed || blocked {
+        execution
+    } else if case["monitor"] != true {
         NotRequested
-    } else if blocked {
-        NotRun
     } else if failure.is_some() || evidence.sample_gap.is_some() {
-        Unknown
+        Observer.failure()
     } else {
         Ok
     };
@@ -176,18 +201,19 @@ fn project(
     let verdict = if failure.is_some() || blocked {
         NotRun
     } else if inspection_error {
-        Error
+        Checker.failure()
     } else if result["matched"] == true {
         Ok
     } else {
         Failed
     };
     let exit = if stop == Ok {
-        result
-            .get("application_exit")
-            .unwrap_or(&result["exit"])
-            .as_u64()
-            .and_then(|n| n.try_into().ok())
+        let code = if case["record"].is_object() {
+            &result["application_exit"]
+        } else {
+            &result["exit"]
+        };
+        code.as_u64().and_then(|n| n.try_into().ok())
     } else {
         None
     };
@@ -196,7 +222,13 @@ fn project(
             Prepare,
             Environment,
             Supervisor,
-            if legacy { Unknown } else { Ok },
+            if preparation_failed {
+                Error
+            } else if legacy {
+                Unknown
+            } else {
+                Ok
+            },
             "trial",
         ),
         (
@@ -215,7 +247,7 @@ fn project(
             Scenario,
             Supervisor,
             if failure.is_some() || inspection_error {
-                Error
+                Scenario.failure()
             } else {
                 Ok
             },
