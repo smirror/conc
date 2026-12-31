@@ -1,8 +1,10 @@
 """Use tiny local commands instead of compiling or booting a VM."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -66,7 +68,10 @@ class Summary(unittest.TestCase):
         for name in ('branch', 'sqlite', 'faults', 'http'):
             self.assertEqual(checks[name]['status'], 'unsupported')
             self.assertIn('qemu-system', checks[name]['reason'])
-        for name in ('performance', 'agent-trials', 'git-trials'):
+        self.assertIn('--skip-branch-benchmark', checks['vm']['command'].split())
+        self.assertIn('branches', checks['vm']['command'].split())
+        self.assertNotIn('--skip-branch-benchmark', checks['branch-performance']['command'].split())
+        for name in ('branch-performance', 'performance', 'agent-trials', 'git-trials'):
             self.assertEqual(checks[name]['status'], 'skipped')
             self.assertIsNone(checks[name]['exit'])
             self.assertIn('permission', checks[name]['reason'])
@@ -97,14 +102,33 @@ class Summary(unittest.TestCase):
 
     def test_interrupt_ends_a_running_command_and_skips_the_rest(self):
         marker = self.root / 'started'
-        (self.root / 'wait.py').write_text(
-            'from pathlib import Path\nimport time\nPath("started").touch()\ntime.sleep(10)\n')
+        (self.root / 'wait.py').write_text('''
+import fcntl, os, signal, time
+from pathlib import Path
+if os.fork() == 0:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    lock = open('writer', 'x')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    Path('started').touch()
+time.sleep(10)
+''')
         commands = {'host': {'wait': 'python3 -B wait.py', 'later': 'python3 -B probe.py 0'}}
         with patch.object(verify, 'versions', return_value={}), patch.object(verify, 'stages', return_value=commands):
             report = verify.verify('a' * 40, self.root, self.logs, True, cancelled=marker.exists)
         first, later = report['checks']
         self.assertEqual(first['status'], 'cancelled')
         self.assertNotEqual(first['exit'], 0)
+        # The writer must release its lock even if init hasn't reaped it yet.
+        deadline = time.monotonic() + 2
+        with (self.root / 'writer').open() as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        self.fail('descendant survived cancellation')
+                    time.sleep(0.02)
         self.assertEqual(later['status'], 'skipped')
         self.assertFalse((self.logs / 'later.log').exists())
         self.assertEqual(report['status'], 'incomplete')
@@ -144,7 +168,11 @@ class Summary(unittest.TestCase):
             self.assertEqual(verify.version('cargo --version', 'cargo ', self.root), '1.101.0')
 
     def test_start_error_is_not_a_successful_exit(self):
-        result = verify.check('./missing', self.root, self.logs / 'start.log')
+        with patch.object(verify, 'versions', return_value={}), \
+             patch.object(verify, 'stages', return_value={'host': {'start': './missing'}}):
+            report = verify.verify('a' * 40, self.root, self.logs, True)
+        self.assertEqual((report['executed'], report['complete'], report['status']), ('none', False, 'failed'))
+        result, = report['checks']
         self.assertEqual(result['status'], 'failed')
         self.assertIsNone(result['exit'])
         self.assertTrue(result['reason'])

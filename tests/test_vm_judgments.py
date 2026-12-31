@@ -30,6 +30,14 @@ class VMJudgments(unittest.TestCase):
             self.assertEqual(report, {'status': 'incomplete'})
         return report.get('branches')
 
+    def check_malformed_boot(self, results, check):
+        # All IDs agree: only the UUID validation can reject this evidence.
+        for row in results:
+            row[-1] = b'invalid'
+        check(125, 'incomplete', b'invalid')
+        for row in results:
+            row[-1] = BOOT
+
     def test_save(self):
         results = [
             [b'case=normal', b'before=original', b'probe=0:', b'stdout=saved',
@@ -40,12 +48,13 @@ class VMJudgments(unittest.TestCase):
              b'status=7', b'stderr=' + READONLY, b'after=original', BOOT],
         ]
 
-        def check(code, status):
+        def check(code, status, boot=BOOT):
             return self.check_command(vm_faults.dispatch, ('vm-faults', '', ''),
-                                      ([BOOT, b'initial=original'], results), code, status)
+                                      ([boot, b'initial=original'], results), code, status)
 
         rows = check(0, 'pass')
         self.assertEqual([r['app']['errno'] for r in rows], [None, 'ENOSPC', 'EROFS'])
+        self.check_malformed_boot(results, check)
         results[1][5] = b'stderr=' + READONLY
         rows = check(1, 'fail')
         self.assertEqual([r['verdict'] for r in rows], ['pass', 'fail', 'pass'])
@@ -65,12 +74,13 @@ class VMJudgments(unittest.TestCase):
             [connection, b'observed=eof', b'result=retained', b'status=8', BOOT],
         ]
 
-        def check(code, status):
+        def check(code, status, boot=BOOT):
             return self.check_command(vm_faults.dispatch, ('vm-http', '', ''),
-                                      ([BOOT, b'pending=' + TOKEN], results), code, status)
+                                      ([boot, b'pending=' + TOKEN], results), code, status)
 
         rows = check(0, 'pass')
         self.assertEqual([r['observed'] for r in rows], ['200', '503', 'eof'])
+        self.check_malformed_boot(results, check)
         results[2][3] = b'status=7'
         rows = check(1, 'fail')
         self.assertEqual([r['verdict'] for r in rows], ['pass', 'pass', 'fail'])

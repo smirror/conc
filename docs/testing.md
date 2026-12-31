@@ -139,15 +139,17 @@ python3 -B tools/verify.py --host-only --logs target/private-host
 | `host` | 単体試験、CLI、文書、整形、Clippy、設定例 | 常に実行 |
 | `linux-vm` | Linux 向け Clippy・ビルド、通常・永続化・上流設定の VM、M14 の隔離 | `--full` と Apple Silicon Mac |
 | `qemu` | M30 の分岐、M38 の SQLite、M40 の保存と HTTP | 上記に加え QEMU。保存と HTTP は `TERA_BUSYBOX_APK` 必須 |
-| `performance` | M35〜M37 の TCG/HVF 比較 | `--full --bench`、QEMU と固定 APK、HVF 利用許可 |
+| `performance` | 分岐と全コピーの比較、M35〜M37 の TCG/HVF 比較 | `--full --bench`。後者は QEMU と固定 APK、HVF 利用許可も必要 |
 | `model` | エージェント試行、M41〜M42 の Git 試行 | `--full --models`、`TERA_MODEL`。Git 試行は QEMU と固定 APK も必要 |
+
+集約時は `tests/vm.py --skip-branch-benchmark` で分岐の機能試験だけを実行する。`tests/vm.py branches` を直接指定すると従来どおり計測も行う。
 
 モデル推論と測定の両方を許可された環境でのみ `--full --bench --models` を使う。モデル試験の出力は一時領域に作って破棄する。結果を保管する場合は 4・5 の個別手順を使う。
 
 標準出力の JSON には対象 SHA、ツール版、工程、検査名・コマンド、`status`、終了値 `exit` と成功以外の理由 `reason` を残す。各行は成功 `passed`、失敗 `failed`、取消 `cancelled`、未実施 `skipped`、非対応 `unsupported`。起動失敗は `failed`。起動しなければ `exit` は `null`。検査中に集約側が INT・TERM を受けたら実行中の工程を取り消し、残りは未実施とする。
 
-- `executed` は実施分のみの判定。失敗、取消、成功の順で優先し、対象なしは `none`。
-- `complete` は検査範囲の充足。未実施・非対応・取消や版の取得不能があれば `false`。
+- `executed` は実施分（プロセスが起動した検査）のみの判定。失敗、取消、成功の順で優先し、対象なしは `none`。
+- `complete` は検査範囲の充足。未実施・非対応・取消・起動失敗や版の取得不能（`missing_versions`）があれば `false`。
 - 全体の `status` は全範囲合格なら `passed`（終了0）、失敗を含めば `failed`（終了1）、それ以外は `incomplete`（終了2）。したがって `--full` 単独では実施分が全て成功しても性能・モデル未実施で終了2。JSON が完成しなければ合格ではない。
 
 `--logs` は**新規の非公開ディレクトリ**。各 `<検査名>.log` にコマンドの生出力を残す。外部に共有できるのは内容を確認した集約 JSON のみ。ログ・ツールの標準エラー・入力・保存物は添付しない。公開用 JSON はログの文字列を伏せ字にするのではなく、決められた項目と数値の版だけから作る。[集約の対照試験](../tests/test_verify.py)は通常のホスト検査に含まれる。

@@ -1,5 +1,5 @@
 //! Exercise the public comparison contract with completed, host-only reports.
-use super::{hash, origin, tera, write_trial, Scratch};
+use super::{hash, origin, tera, write_report, write_trial, Scratch, Variant};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
@@ -142,6 +142,7 @@ fn effective_memory_differs_or_is_unreadable() {
     let tmp = scratch("audit");
     let pass = tmp.0.join("pass");
     report(&pass, case(), 0, Some(("verified", Some("67108864"))));
+    compare(&pass, &pass, true, 0, diff(json!([]), 0));
     for (status, observed, kind) in [
         ("different", Some("33554432"), "environment_changed"),
         ("unknown", None, "audit_unknown"),
@@ -162,15 +163,11 @@ fn effective_memory_differs_or_is_unreadable() {
                 0,
             ),
         );
-        compare(
-            &pass,
-            &blocked,
-            true,
-            2,
-            json!(
-                "required audit failed or unknown; compare without --regressions-only for details"
-            ),
-        );
+        let reason =
+            "required audit failed or unknown; compare without --regressions-only for details";
+        for (left, right) in [(&pass, &blocked), (&blocked, &blocked), (&blocked, &pass)] {
+            compare(left, right, true, 2, json!(reason));
+        }
     }
 }
 
@@ -208,6 +205,31 @@ fn legacy_reports_compare_with_format_three_without_claiming_known_inputs() {
         regression["provenance"] = expected["provenance"].clone();
         compare(&old, &failing, true, 1, regression);
     }
+}
+
+#[test]
+fn missing_or_corrupt_save_trace_fails_without_a_diff() {
+    let tmp = scratch("trace");
+    let good = tmp.0.join("good");
+    let bad = tmp.0.join("bad");
+    write_report(&good, Variant::Same);
+    write_report(&bad, Variant::Same);
+    compare(&good, &bad, false, 0, diff(json!([]), 0));
+
+    let trace = bad.join("0001/trace.json");
+    let reject = |reason: &str| {
+        compare(
+            &good,
+            &bad,
+            false,
+            2,
+            json!(format!("{}: trial 0001: {reason}", bad.display())),
+        )
+    };
+    fs::remove_file(&trace).unwrap();
+    reject(&fs::metadata(&trace).unwrap_err().to_string());
+    fs::write(&trace, "{}").unwrap();
+    reject("missing or inconsistent recording");
 }
 
 #[test]

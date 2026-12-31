@@ -91,11 +91,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
     parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
+    parser.add_argument('--skip-branch-benchmark', action='store_true',
+                        help='run functional branches checks without the copy/overlay benchmark')
     parser.add_argument('suites', nargs='+', choices=sorted(p.stem for p in TESTS.glob('*.sh') if p.stem != 'guest'))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
         stage(d / 'iso', args.suites, args.upstream_defaults)
+        if args.skip_branch_benchmark:
+            (d / 'iso/tests/skip-branch-benchmark').touch()
         try:
             output = boot(d, args.kernel)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:

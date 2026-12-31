@@ -114,6 +114,11 @@ branch discard "$b"
 [ ! -e "$base/tag" ]
 [ ! -L "$base/link" ]
 
+if [ -f /tests/skip-branch-benchmark ]; then
+    echo 'branches: functional checks passed; benchmark skipped'
+    exit 0
+fi
+
 # 32 MiB plus BusyBox, two simultaneous preparations, ten rounds per method.
 $bb dd if=/dev/zero of="$base/payload" bs=1048576 count=32 2>"$root/dd.log"
 $bb du -sk "$base" >"$root/size"
