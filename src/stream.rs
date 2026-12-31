@@ -221,6 +221,8 @@ fn usage() -> io::Error {
 }
 
 fn mismatch(detail: impl std::fmt::Display) -> io::Result<u8> {
+    // A mismatch commits a replay result just as a successful comparison does.
+    cancel::check()?;
     eprintln!("first discrepancy: {detail}");
     Ok(4)
 }
