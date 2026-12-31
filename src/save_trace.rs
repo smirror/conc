@@ -291,3 +291,6 @@ fn possible_prefix(file: &Option<String>, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod evidence_tests;

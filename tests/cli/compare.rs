@@ -284,3 +284,6 @@ fn compare_input_evidence_in_both_directions() {
         }
     }
 }
+
+#[path = "compare_reports.rs"]
+mod reports;

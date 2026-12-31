@@ -178,6 +178,18 @@ fn config(sleep: bool) -> Config {
     }
 }
 
+fn verified_result(
+    verification: &Value,
+    code: u8,
+    expected: u8,
+    sleep: bool,
+    elapsed_ms: u128,
+) -> bool {
+    verification["verified"] == true
+        && code == expected
+        && (!sleep || elapsed_ms >= u128::from(SLEEP_TIMEOUT_MS))
+}
+
 fn run(task: Task, work: &Path, out: &Path) -> io::Result<Value> {
     let root = work.join("merged");
     let data = root.join("data");
@@ -232,10 +244,7 @@ fn run(task: Task, work: &Path, out: &Path) -> io::Result<Value> {
     }
     let verification: Value = serde_json::from_slice(&fs::read(&audit)?)?;
     fs::remove_file(audit)?;
-    if verification["verified"] != true
-        || code != expected
-        || (sleep && elapsed_ms < u128::from(SLEEP_TIMEOUT_MS))
-    {
+    if !verified_result(&verification, code, expected, sleep, elapsed_ms) {
         return Err(io::Error::other(format!(
             "unverified or unexpected {outcome} result (exit {code})"
         )));
@@ -273,4 +282,32 @@ fn run(task: Task, work: &Path, out: &Path) -> io::Result<Value> {
         report["review"] = json!("review/data/value");
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_exit_requires_the_full_sleep_budget() {
+        let audit = json!({"verified": true});
+        let limit = u128::from(SLEEP_TIMEOUT_MS);
+        assert!(!verified_result(&audit, 124, 124, true, limit - 1));
+        assert!(verified_result(&audit, 124, 124, true, limit));
+        assert!(!verified_result(&audit, 125, 124, true, limit + 1));
+    }
+
+    #[test]
+    fn expected_failure_requires_positive_audit_and_matching_exit() {
+        let audit = json!({"verified": true});
+        assert!(verified_result(&audit, 28, 28, false, 0));
+        assert!(!verified_result(&audit, 4, 28, false, 0));
+        for bad in [
+            json!({}),
+            json!({"verified": false}),
+            json!({"verified": "true"}),
+        ] {
+            assert!(!verified_result(&bad, 28, 28, false, 0));
+        }
+    }
 }

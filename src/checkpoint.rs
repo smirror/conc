@@ -334,3 +334,33 @@ fn success(stage: &str, status: i32) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_consumes_one_frame_and_rejects_truncated_next_frame() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        tx.write_all(b"abcdx").unwrap();
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(receive::<4>(&mut rx, deadline).unwrap(), *b"abcd");
+        assert_eq!(
+            receive::<2>(&mut rx, deadline).unwrap_err().to_string(),
+            "checkpoint channel closed early"
+        );
+    }
+
+    #[test]
+    fn expired_deadline_does_not_consume_ready_data() {
+        let (mut tx, mut rx) = UnixStream::pair().unwrap();
+        tx.write_all(b"x").unwrap();
+        drop(tx);
+        assert!(receive::<1>(&mut rx, Instant::now()).is_err());
+        assert_eq!(
+            receive::<1>(&mut rx, Instant::now() + Duration::from_secs(10)).unwrap(),
+            *b"x"
+        );
+    }
+}
