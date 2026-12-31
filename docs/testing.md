@@ -8,11 +8,13 @@
 
 | 実行場所 | 必要なもの | 確認できること |
 |---|---|---|
-| macOS / Linux | Rust、Cargo、rustfmt、Clippy | ビルド、CLI、計画表示、レポート比較 |
+| macOS / Linux | Rust 1.89.0 以上、Cargo、rustfmt、Clippy、Python 3.11 以上 | ビルド、CLI、計画表示、レポート比較 |
 | Apple Silicon Mac → 一時 Linux VM | Swift、Python 3、Docker Desktop 同梱の Linux カーネル、Rust の `aarch64-unknown-linux-musl` ターゲット | [VM ハーネス](../tests/vm.py)での実行・障害・回収 |
 | 追加試験 | Clang、Go 1.25 以降。実モデル試験のみ Python 3.11 以降、`llama-completion` と指定モデル | 記録再生、実アプリ、OCI、隔離、エージェント |
 
 ホストで依存物を準備し、ゲストは NIC や共有ディレクトリを付けずに起動する。Docker デーモンの起動は不要。`tests/vm.py` のカーネルは `--kernel PATH` で変更できる。BusyBox、musl、Alpine パッケージ、Go モジュールなどはホストからの取得が必要。特権操作は破棄可能な VM でのみ行う。
+
+最小 Rust 版は Linux の `File::lock` を使える 1.89.0。固定した依存で `cargo +1.89.0 test --locked` と `cargo +1.89.0 check --locked --all-targets --target aarch64-unknown-linux-musl` を確認した。Clippy の検証版は 0.1.101（rustc 1.101.0）。CI のランナーに入っている版は変わり得るため、最小版の確認と区別する。
 
 ## 1. ローカルの確認
 
@@ -24,9 +26,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-[Rust ワークフロー](../.github/workflows/rust.yml) は `main` 向け PR、`main` と検証用 `ci-check/**` への push のうち、依存定義・ソース・テスト・ガイドや例・検査自身の変更で起動する。Linux と macOS の双方で相対リンク・見出し・JSON と CLI を検査し、Linux で整形・Clippy も確認する。チェックアウトへの書き戻しや特権実行は行わない。Actions の実績は対象コミットのチェックで確認する。
+[Rust ワークフロー](../.github/workflows/rust.yml) は `main` 向け PR、`main` と検証用 `ci-check/**` への push のうち、依存定義・ソース・テスト・ガイドや例・検査自身の変更で起動する。バイナリに埋め込む `tools/vm_branch.py` と `tools/vm_faults.py` はそれぞれ単独の変更でも対象。Linux と macOS の双方で相対リンク・見出し・JSON と CLI を検査し、Linux で整形・Clippy も確認する。チェックアウトへの書き戻しや特権実行は行わない。Actions の実績は対象コミットのチェックで確認する。
 
-[比較のホスト試験](../tests/cli/compare.rs)は `cargo test --locked --test cli compare_input_evidence` でも単独実行できる。合成レポート9組を双方向・3モードで実際の CLI に渡し、同一・アプリのみ変更・入力変更・旧版の由来不明・入力の矛盾を区別する。実際の記録と再生は引き続き `scenario` スイートで確認する。
+この公開リポジトリの [標準ランナーは無料](https://docs.github.com/en/billing/concepts/product-billing/github-actions)。ワークフローの権限は `contents: read` のみで、管理者権限を使わない。[入れ子の仮想化は公式サポート外](https://docs.github.com/en/actions/concepts/runners/github-hosted-runners)であり、ホストでの成功をゲスト動作の証拠にしない。VM は以下の手順でローカル実行する。大型ランナー、有料枠、モデル推論、性能測定は CI で自動実行しない。
+
+[判定の単体試験と結合試験の対応表](judgment-tests.md)も参照。保存記録、監査、VM 応答の判定には合成データを使う。[比較のホスト試験](../tests/cli/compare.rs)は `cargo test --locked --test cli compare_input_evidence` でも単独実行できる。合成レポート9組を双方向・3モードで実際の CLI に渡し、同一・アプリのみ変更・入力変更・旧版の由来不明・入力の矛盾を区別する。実際の記録と再生は引き続き `scenario` スイートで確認する。
 
 [VM 準備のスモークテスト](../tests/test_vm.py)は Cargo の旧・新出力配置と全順序、通常バイナリ・単体テスト・統合テストの欠落を合成データで検査する。`unittest` は VM、ダウンロード、特権を必要としない。
 
@@ -92,19 +96,19 @@ python3 -B tests/isolate_vm.py
 
 [隔離試験](isolation.md)では非公開ファイル・ネットワーク・状態の持ち越し、タイムアウトや異常終了時の回収を確認する。これで未信頼コード全般の安全性が証明されるわけではない。
 
-[実モデル試験](agents.md)はローカル推論が許可された環境でのみ実行する。`TERA_MODEL` に固定版 GGUF の絶対パスを指定する。未指定時は約 491 MB のモデルをホストで一時取得する。出力には既存ディレクトリを指定しない。
+[実モデル試験](agents.md)はローカル推論が許可された環境でのみ実行する。`TERA_MODEL` に固定版 GGUF の絶対パスを指定する。[指定のモデルを事前に用意](agents.md)する。未指定なら起動せず、自動取得もしない。Python のアサーションを有効にする。出力には既存ディレクトリを指定しない。
 
 ```sh
 python3 -B tests/agent_trials.py NEW_AGENT_REPORT
 ```
 
-`comparison.json` で各試行の成否と候補選択を確認する。推論結果にはばらつきがあり、`selected.go` は合格した候補がある場合だけ生成される。
+`comparison.json` で各試行の成否と候補選択を確認する。推論結果にはばらつきがあり、`selected.go` は合格した候補がある場合だけ生成される。ツール本体は候補なしを許すが、`tests/agent_trials.py` は選択まで確認できなければ不合格。
 
 ## 5. QEMU での VM 分岐試験
 
 [VM 全体の一時分岐](checkpoint.md#vm-全体の一時分岐)は `python3 -B tests/vm_branch.py` で実行する。前提は Apple Silicon Mac、Docker Desktop の Linux カーネル、`bsdtar`（`tar`）、QEMU 11 の `qemu-system-aarch64`。ホストから検査用 BusyBox を取得してハッシュを照合する。ゲストはオフラインで、元 VM 終了後の3分岐と異常終了時の回収を検査する。QEMU がない環境では実 VM の分岐は未検証。制御プロトコルの単体試験だけは 1 のホスト検査に含まれる。
 
-M35〜M42 の追加検証は次の順に実行できる。`--full` に入るのは [wire](wire.md) を含む Linux VM スイートで、以下の QEMU・実モデル試験は別に行う。`TERA_BUSYBOX_APK` に [固定版](../tests/vm.py) を指定し、`TERA_MODEL` とリポジトリ外の非公開出力先 `REPORT` を準備する。HVF にはハイパーバイザーの利用が許可された QEMU が必要。
+M35〜M42 の追加検証は次の順に実行できる。`--full` には [wire](wire.md) を含む Linux VM と QEMU の機能試験が入る。性能測定と実モデルは別に許可された場合だけ実行する。`TERA_BUSYBOX_APK` に [固定版](../tests/vm.py) を指定し、`TERA_MODEL` とリポジトリ外の非公開出力先 `REPORT` を準備する。HVF にはハイパーバイザーの利用が許可された QEMU が必要。
 
 ```sh
 cargo build --locked --bin tera
@@ -124,13 +128,27 @@ python3 -B tests/git_trials.py "$REPORT"
 [検証の集約](../tools/verify.py)は **コミット済みの HEAD** を一時領域に展開して実行する。未コミットの差分は含まない。検査項目や判定がすり替わらないように、実行中の `tools/verify.py` が展開した版と異なる場合は検査を開始せず終了する。信頼できる版で、既存ファイルを上書きしない出力先を使う。
 
 ```sh
-# Apple Silicon Mac。上記 1〜3 と設定例2件を実行（4 と 5 は別途実行）
+# Apple Silicon Mac。ホストと VM の機能試験。性能・モデルの未実施も記録する。
 python3 -B tools/verify.py --full --logs target/private-full
 # ホストのみ。Linux ターゲットと VM は未実施として記録する（正常に検査できても終了2）
 python3 -B tools/verify.py --host-only --logs target/private-host
 ```
 
-標準出力の JSON に対象 SHA、ツール版、検査名・コマンド、`status`、終了値 `exit`、未実施なら `reason` を記録する。全件合格は `passed`（終了0）、失敗があれば `failed`（終了1）、失敗なしでも未実施や版の取得不能があれば `incomplete`（終了2）。起動できなかった検査は失敗とし、未実施と同様 `exit` は `null`。起動準備の失敗や中断で JSON が完成しなければ合格ではない。
+| JSON の `stage` | 対象 | 実行条件 |
+|---|---|---|
+| `host` | 単体試験、CLI、文書、整形、Clippy、設定例 | 常に実行 |
+| `linux-vm` | Linux 向け Clippy・ビルド、通常・永続化・上流設定の VM、M14 の隔離 | `--full` と Apple Silicon Mac |
+| `qemu` | M30 の分岐、M38 の SQLite、M40 の保存と HTTP | 上記に加え QEMU。保存と HTTP は `TERA_BUSYBOX_APK` 必須 |
+| `performance` | M35〜M37 の TCG/HVF 比較 | `--full --bench`、QEMU と固定 APK、HVF 利用許可 |
+| `model` | エージェント試行、M41〜M42 の Git 試行 | `--full --models`、`TERA_MODEL`。Git 試行は QEMU と固定 APK も必要 |
+
+モデル推論と測定の両方を許可された環境でのみ `--full --bench --models` を使う。モデル試験の出力は一時領域に作って破棄する。結果を保管する場合は 4・5 の個別手順を使う。
+
+標準出力の JSON には対象 SHA、ツール版、工程、検査名・コマンド、`status`、終了値 `exit` と成功以外の理由 `reason` を残す。各行は成功 `passed`、失敗 `failed`、取消 `cancelled`、未実施 `skipped`、非対応 `unsupported`。起動失敗は `failed`。起動しなければ `exit` は `null`。検査中に集約側が INT・TERM を受けたら実行中の工程を取り消し、残りは未実施とする。
+
+- `executed` は実施分のみの判定。失敗、取消、成功の順で優先し、対象なしは `none`。
+- `complete` は検査範囲の充足。未実施・非対応・取消や版の取得不能があれば `false`。
+- 全体の `status` は全範囲合格なら `passed`（終了0）、失敗を含めば `failed`（終了1）、それ以外は `incomplete`（終了2）。したがって `--full` 単独では実施分が全て成功しても性能・モデル未実施で終了2。JSON が完成しなければ合格ではない。
 
 `--logs` は**新規の非公開ディレクトリ**。各 `<検査名>.log` にコマンドの生出力を残す。外部に共有できるのは内容を確認した集約 JSON のみ。ログ・ツールの標準エラー・入力・保存物は添付しない。公開用 JSON はログの文字列を伏せ字にするのではなく、決められた項目と数値の版だけから作る。[集約の対照試験](../tests/test_verify.py)は通常のホスト検査に含まれる。
 

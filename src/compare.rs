@@ -357,3 +357,63 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         !equal
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(case: Value, result: Value) -> Entry {
+        Entry {
+            origin: None,
+            id: "0001".into(),
+            case,
+            result,
+        }
+    }
+
+    #[test]
+    fn changed_definition_precedes_a_changed_verdict() {
+        let old = entry(
+            json!({"command":["/demo"],"expect":{"exit":0}}),
+            json!({"matched":true}),
+        );
+        let new = entry(
+            json!({"command":["/demo","arg"],"expect":{"exit":1}}),
+            json!({"matched":false}),
+        );
+        assert_eq!(
+            difference("0001", &old, &new),
+            Some(json!({
+                "id":"0001","kind":"case_changed","fields":["command","expect"]
+            }))
+        );
+    }
+
+    #[test]
+    fn audit_only_change_between_blocked_trials_is_not_an_application_change() {
+        let blocked = |outcome: &str, observed: Value| {
+            entry(
+                json!({"audit":true}),
+                json!({
+                    "matched":false,"exit":125,"audit":{"outcome":outcome,"checks":{
+                        "pid":{"status":"match"},"memory.max":{"observed":observed}
+                    }}
+                }),
+            )
+        };
+        let first = blocked("different", json!("32"));
+        for (outcome, observed, kind) in [
+            ("different", json!("16"), "environment_changed"),
+            ("unknown", Value::Null, "audit_unknown"),
+        ] {
+            let other = blocked(outcome, observed.clone());
+            assert_eq!(
+                difference("0001", &other, &first),
+                Some(json!({
+                    "id":"0001","kind":kind,"checks":[{"property":"memory.max",
+                    "before":{"observed":observed},"after":{"observed":"32"}}]
+                }))
+            );
+        }
+    }
+}

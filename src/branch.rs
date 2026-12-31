@@ -200,12 +200,13 @@ fn unmount(merged: &Path) -> io::Result<()> {
 // Reject stacked, nested and bind mounts before recursive removal, even when
 // they share the same st_dev. Unrelated mount names need not be valid UTF-8.
 fn overlay_mount(dir: &Path) -> io::Result<Option<u64>> {
+    parse_overlay_mount(dir, &fs::read("/proc/self/mountinfo")?)
+}
+
+fn parse_overlay_mount(dir: &Path, mountinfo: &[u8]) -> io::Result<Option<u64>> {
     let merged = dir.join("merged");
     let mut found = None;
-    for line in fs::read("/proc/self/mountinfo")?
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-    {
+    for line in mountinfo.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let mut fields = line.split(|&b| b == b' ');
         let id = fields.next().unwrap();
         let target = fields
@@ -344,4 +345,39 @@ fn same_contents(a: &Path, b: &Path, mut len: u64) -> io::Result<bool> {
         len -= n as u64;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_lookup_matches_components_and_skips_optional_fields() {
+        let dir = Path::new("/work");
+        let sibling = "1 0 0:1 / /work2/merged rw - tmpfs none rw\n";
+        assert_eq!(parse_overlay_mount(dir, sibling.as_bytes()).unwrap(), None);
+        let mounts =
+            format!("{sibling}42 1 0:2 / /work/merged rw shared:1 - overlay conc-branch rw\n");
+        assert_eq!(
+            parse_overlay_mount(dir, mounts.as_bytes()).unwrap(),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn workspace_rejects_foreign_nested_or_stacked_mounts() {
+        let line = "42 1 0:2 / /work/merged rw - overlay conc-branch rw\n";
+        for mounts in [
+            line.replace("conc-branch", "other"),
+            line.replace("overlay", "tmpfs"),
+            line.replace("merged", "merged/sub"),
+            line.replace("42", "bad"),
+            format!("{line}{}", line.replace("42", "43")),
+        ] {
+            assert!(
+                parse_overlay_mount(Path::new("/work"), mounts.as_bytes()).is_err(),
+                "{mounts}"
+            );
+        }
+    }
 }

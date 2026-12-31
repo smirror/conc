@@ -351,3 +351,46 @@ fn execute(request: Run) -> io::Result<(u8, Vec<Event>, bool)> {
         .collect::<Result<_, _>>()?;
     Ok((code, events, complete.is_some()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_file_is_not_an_omitted_hash_entry() {
+        let absent = Hashes::from([(TEMP.into(), None)]);
+        let present = Hashes::from([(TEMP.into(), Some("a".repeat(64)))]);
+        assert_eq!(difference(&absent, &absent), None);
+        for other in [Hashes::new(), present] {
+            assert_eq!(difference(&absent, &other).as_deref(), Some(TEMP));
+            assert_eq!(difference(&other, &absent).as_deref(), Some(TEMP));
+        }
+    }
+
+    #[test]
+    fn tape_preserves_request_order_and_size_not_write_result() {
+        let mut trace = Trace {
+            format: FORMAT.into(),
+            initial: Hashes::new(),
+            target: Target::Temp,
+            scenario: None,
+            code: 0,
+            output: Hashes::new(),
+            events: vec![
+                Event::Clock { seconds: 0 },
+                Event::Rand { byte: 255 },
+                Event::Write {
+                    size: 12,
+                    result: 1,
+                    injected: true,
+                },
+            ],
+        };
+        assert_eq!(trace.tape().unwrap(), "CONC_TAPE=T0,R255,W12,");
+        trace.events.push(Event::Unexpected {
+            request: 'X',
+            size: 0,
+        });
+        assert!(trace.tape().is_err());
+    }
+}

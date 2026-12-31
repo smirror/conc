@@ -193,3 +193,6 @@ pub(crate) fn snapshot(dir: &Path, config: &Config) -> io::Result<Value> {
     }
     Ok(json!({"outcome":outcome,"checks":properties}))
 }
+
+#[cfg(test)]
+mod tests;

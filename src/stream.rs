@@ -390,3 +390,50 @@ fn execute(
     regular(&output, 4096)?;
     Ok((code, fs::read_to_string(log)?, fs::read_to_string(output)?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_distinguishes_errno_eof_and_short_payloads() {
+        assert!(valid_read(0, 1, -4095, &[]));
+        assert!(!valid_read(0, 1, -4096, &[]));
+        assert!(!valid_read(0, 1, -1, &[0]));
+        assert!(valid_read(0, 1, 0, &[]));
+        assert!(valid_read(0, 2, 1, &[0]));
+        assert!(!valid_read(0, 2, 2, &[0]));
+        assert!(!valid_read(0, 1, 2, &[0, 1]));
+    }
+
+    #[test]
+    fn positioned_read_requires_v2_and_bounded_offset() {
+        let read = |offset| Event::Pread {
+            fd: 3,
+            size: CHUNK,
+            offset,
+            result: 0,
+            bytes: vec![],
+        };
+        assert!(read(0).valid(POSITIONED_FORMAT));
+        assert!(!read(0).valid(FORMAT));
+        assert!(!read(-1).valid(POSITIONED_FORMAT));
+        assert!(read(MAX_OFFSET).valid(POSITIONED_FORMAT));
+        assert!(!read(MAX_OFFSET + 1).valid(POSITIONED_FORMAT));
+    }
+
+    #[test]
+    fn scatter_bounds_each_region_before_adding_lengths() {
+        let read = |lengths| Event::Readv {
+            fd: 3,
+            lengths,
+            result: 0,
+            bytes: vec![],
+        };
+        assert!(read([1, CHUNK - 1]).valid(SCATTER_FORMAT));
+        assert!(!read([1, CHUNK - 1]).valid(POSITIONED_FORMAT));
+        for lengths in [[0, CHUNK], [CHUNK, 1], [1, usize::MAX]] {
+            assert!(!read(lengths).valid(SCATTER_FORMAT));
+        }
+    }
+}

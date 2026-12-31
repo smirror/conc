@@ -291,3 +291,36 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
     println!("{result}");
     Ok(0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observe(body: &[u8], address: &[u8], raw: &[u8]) -> io::Result<Observed> {
+        client(|kind, _| {
+            Ok(match kind {
+                Kind::Http => [HEADER, body].concat(),
+                Kind::Dns => [ANSWER, address].concat(),
+                Kind::Raw => raw.to_vec(),
+            })
+        })
+    }
+
+    #[test]
+    fn response_lengths_are_exact_in_bytes() {
+        let ip = [192, 0, 2, 1];
+        let raw = [0, 255, 16, 128];
+        let body = "é".as_bytes();
+        let result = observe(body, &ip, &raw).unwrap();
+        assert_eq!(result.http_body, "é");
+        assert_eq!(result.dns_a, Ipv4Addr::from(ip));
+        assert_eq!(result.raw_hex, "00ff1080");
+        for bad in [b"a".as_slice(), b"abc", &[255, 255]] {
+            assert!(observe(bad, &ip, &raw).is_err());
+        }
+        for bad in [&[0; 3][..], &[0; 5]] {
+            assert!(observe(body, bad, &raw).is_err());
+            assert!(observe(body, &ip, bad).is_err());
+        }
+    }
+}
