@@ -33,6 +33,7 @@ def stage(tmp, iso):
                         '-o', f'{name}.o'], check=True, cwd=tmp)
         subprocess.run([lld, '-flavor', 'gnu', '-z', 'defs', *flags, f'{name}.o', '-Llib',
                         '-lc', '-o', root / output], check=True, cwd=tmp)
+    REPLAY['delayed'](tmp, lld, 'count', iso / 'count-delayed')
     shutil.copytree(root, iso / 'stream', symlinks=True)
 
 

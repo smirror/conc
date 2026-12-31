@@ -1,4 +1,6 @@
 //! Opt-in, single-process musl save fixture. No general process tracing.
+pub(crate) mod cancel;
+
 use crate::artifact::digest;
 use crate::fault::{Fault, Scenario, Target};
 use crate::save_trace::{Event, Hashes, Trace, BINARIES, FILES, FORMAT, PROGRAM, TEMP};
@@ -9,6 +11,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     num::NonZeroU32,
+    os::unix::fs::{fchown, DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
     str::FromStr,
 };
@@ -61,7 +64,7 @@ pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
         [flag, file, rest @ ..] if flag == "--audit" && (verb == "record" || verb == "replay") => {
             let path = std::path::absolute(file)?;
             let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
-            if parent.starts_with(Path::new(root).canonicalize()?) || path.try_exists()? {
+            if parent.starts_with(Path::new(root).canonicalize()?) || occupied(&path)? {
                 return Err(io::Error::other("use a new audit outside rootfs"));
             }
             (Some(parent.join(path.file_name().ok_or_else(usage)?)), rest)
@@ -177,6 +180,15 @@ pub(crate) fn record(
     )
 }
 
+// A dangling symlink is occupied too. Reject it before running the writer.
+fn occupied(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn record_scenario(
     request: Run,
     path: &Path,
@@ -190,7 +202,7 @@ fn record_scenario(
     } else {
         parent
     };
-    if path.try_exists()?
+    if occupied(path)?
         || parent
             .canonicalize()?
             .starts_with(request.rootfs.canonicalize()?)
@@ -273,6 +285,10 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
     if !Trace::clean_start(&initial) {
         return Err(io::Error::other("need clean save fixture"));
     }
+    cancel::prepare()?;
+    // As with stream, a deferred signal must not wait indefinitely for a
+    // fixture without an explicit budget. Preserve configured deadlines.
+    request.config.timeout_ms.get_or_insert(5000);
     let (code, events, complete) = execute(request)?;
     if let Mode::Replay(trace) = &mode {
         for i in 0..events.len().max(trace.events.len()) {
@@ -317,9 +333,12 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
         path: Some(path), ..
     } = mode
     {
+        let mut data = serde_json::to_vec(&trace)?;
+        data.push(b'\n');
         let mut out = File::create_new(path)?;
-        serde_json::to_writer(&mut out, &trace)?;
-        writeln!(out)?;
+        if let Err(err) = out.write_all(&data) {
+            return cancel::finish(Err(err), fs::remove_file(path));
+        }
     }
     let report = json!({
         "trace": trace,
@@ -340,9 +359,8 @@ fn trial(mut request: Run, scenario: Option<Scenario>, mode: Mode<'_>) -> io::Re
 fn execute(request: Run) -> io::Result<(u8, Vec<Event>, bool)> {
     let path = request.rootfs.join("data/.conc-events");
     File::create_new(&path)?;
-    let result = crate::execute(request).and_then(|code| Ok((code, fs::read_to_string(&path)?)));
-    fs::remove_file(path)?;
-    let (code, log) = result?;
+    let result = run_fixture(request).and_then(|code| Ok((code, fs::read_to_string(&path)?)));
+    let (code, log) = cancel::finish(result, fs::remove_file(path))?;
     let complete = log.strip_suffix("done\n");
     let events = complete
         .unwrap_or(&log)
@@ -350,4 +368,75 @@ fn execute(request: Run) -> io::Result<(u8, Vec<Event>, bool)> {
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
     Ok((code, events, complete.is_some()))
+}
+
+fn run_fixture(mut request: Run) -> io::Result<u8> {
+    let Some(audit) = request.audit.take() else {
+        return run_save(request);
+    };
+    // Never unlink an audit path supplied by the caller. Publish the supervisor's
+    // new file without replacement only once cancellation has been checked.
+    let dir = audit.with_file_name(format!(".tera-audit-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let staged = dir.join("audit");
+    request.audit = Some(staged.clone());
+    let result = run_save(request);
+    let publish = if result
+        .as_ref()
+        .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+    {
+        Ok(())
+    } else {
+        match fs::hard_link(&staged, audit) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound && result.is_err() => Ok(()),
+            result => result,
+        }
+    };
+    let result = cancel::finish(result, publish);
+    let result = cancel::finish(result, cancel::remove(&staged));
+    cancel::finish(result, fs::remove_dir(dir))
+}
+
+fn run_save(request: Run) -> io::Result<u8> {
+    let data = request.rootfs.join("data");
+    let value = data.join("value");
+    let backup = data.join(".conc-original");
+    if occupied(&backup)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    // save.c replaces value only by rename. Pin the original without adding
+    // a name or increasing the link count in the writable grant.
+    let original = File::open(&value)?;
+    cancel::check()?;
+    let result = crate::execute(request);
+    if let Err(err) = cancel::check() {
+        // clean_start required both names absent; the trusted single writer
+        // opens each with O_EXCL. The supervisor has finished before rollback.
+        let result = cancel::finish(Err(err), cancel::remove(&data.join("attempt")));
+        let result = cancel::finish(result, cancel::remove(&data.join("value.tmp")));
+        return cancel::finish(result, restore_value(original, &value, &backup));
+    }
+    result
+}
+
+fn restore_value(mut original: File, value: &Path, backup: &Path) -> io::Result<()> {
+    let before = original.metadata()?;
+    let current = fs::symlink_metadata(value)?;
+    if (before.dev(), before.ino()) == (current.dev(), current.ino()) {
+        return Ok(()); // No rename, including a refused launch.
+    }
+    // Stage only after the writer has exited. Never truncate value or reuse
+    // an occupied scratch name. Keep the copy if publication fails.
+    let mut copy = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(backup)?;
+    if io::copy(&mut original, &mut copy)? != before.len() {
+        return Err(io::Error::other("incomplete original value copy"));
+    }
+    fchown(&copy, Some(before.uid()), Some(before.gid()))?;
+    copy.set_permissions(before.permissions())?;
+    copy.set_modified(before.modified()?)?;
+    fs::rename(backup, value)
 }

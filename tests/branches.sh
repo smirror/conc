@@ -185,3 +185,55 @@ $bb awk -v arch="$($bb uname -m)" -v kernel="$($bb uname -r)" -v fs="$filesystem
         if (saved <= 0 || median["overlay"] >= median["copy"] || p95["overlay"] >= p95["copy"]) exit 1
     }
 ' "$root/samples"
+
+# An already unmounted overlay is discardable, but not a valid empty diff.
+branch create "$base" "$a" >"$root/a.json"
+echo owned >"$a/merged/marker"
+$bb umount "$a/merged"
+reject diff "$a"
+# A legacy marker lacks the identity of the uncovered directory.
+$bb mv "$a/.conc-branch.json" "$root/current-marker"
+$bb sed 's/"mountpoint":\[[0-9]*,[0-9]*\],//' "$root/current-marker" >"$a/.conc-branch.json"
+reject discard "$a"
+$bb mv "$a/.conc-branch.json" "$root/legacy-marker"
+$bb mv "$root/current-marker" "$a/.conc-branch.json"
+for layer in merged upper work; do
+    $bb mv "$a/$layer" "$root/original"
+    $bb mkdir "$a/$layer"
+    reject discard "$a"
+    [ -d "$a/$layer" ]
+    $bb mv "$a/$layer" "$root/replacement-$layer"
+    $bb mv "$root/original" "$a/$layer"
+done
+echo keep >"$a/merged/unrelated"
+reject discard "$a"
+[ "$($bb cat "$a/merged/unrelated")" = keep ]
+[ "$($bb cat "$a/upper/marker")" = owned ]
+$bb mv "$a/merged/unrelated" "$root/unrelated"
+branch discard "$a"
+[ ! -e "$a" ]
+[ "$($bb cat "$root/unrelated")" = keep ]
+
+# The command succeeds, but its changes cannot be represented in JSON.
+# Generate raw bytes inside the guest command, not in the UTF-8 suite.
+for kind in filename symlink; do
+    out=$root/$kind
+    $bb cat >"$root/spec" <<'JSON'
+{"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","sh","-ec","bad=$(/bin/busybox printf '\\377'); if [ $0 = filename ]; then : > /bad-$bad; else /bin/busybox ln -s bad-$bad /link; fi","KIND"],"config":{"timeout_ms":3000},"expect":{"exit":0}}]}
+JSON
+    $bb sed "s/KIND/$kind/" "$root/spec" >"$root/suite"
+    status=0
+    "$conc" scenario test "$base" "$root/suite" "$out" >"$root/out" 2>"$root/err" || status=$?
+    [ "$status" = 125 ]
+    result=$out/0001/result.json
+    $bb grep -Fq "non-UTF-8 $kind" "$root/err"
+    $bb grep -Fq 'branch discarded' "$root/err"
+    $bb grep -Fq '"inspection_error":' "$result"
+    $bb grep -Fq "non-UTF-8 $kind" "$result"
+    $bb grep -Fq '"exit":0' "$result"
+    $bb grep -Fq '"matched":false' "$result"
+    $bb grep -Fq '"cleanup_ok":true' "$result"
+    if $bb grep -qi panic "$root/err" "$out/0001/stderr"; then exit 1; fi
+    [ ! -e "$out/0001/.branch" ]
+    if $bb grep -Fq " $root/" /proc/self/mountinfo; then exit 1; fi
+done

@@ -1,5 +1,6 @@
 //! Bounded input replay for the offline musl count utility, separate from save.
 use crate::artifact::{digest, hex, valid_digest};
+use crate::replay::cancel;
 use crate::Run;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -186,8 +187,7 @@ fn save(path: &Path, trace: &Trace) -> io::Result<()> {
         .mode(0o600)
         .open(path)?;
     if let Err(e) = out.write_all(&data) {
-        fs::remove_file(path)?;
-        return Err(e);
+        return cancel::finish(Err(e), fs::remove_file(path));
     }
     Ok(())
 }
@@ -281,12 +281,21 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     } else {
         check_sources(&root, paths)?;
     }
+    cancel::prepare()?;
     let dir = root.join(".tera-stream");
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     // Only remove scratch after exclusive creation, including on launch failure.
     let result = execute(&root, &dir, &inputs, paths, expected.as_ref());
-    fs::remove_dir_all(dir)?;
-    let (code, log, stdout) = result?;
+    let mut cleanup = if expected.is_some() {
+        cancel::remove(&dir.join("tape"))
+    } else {
+        Ok(())
+    };
+    for file in ["events", "stdout"] {
+        cleanup = cancel::finish(cleanup, cancel::remove(&dir.join(file)));
+    }
+    let cleanup = cancel::finish(cleanup, fs::remove_dir(dir));
+    let (code, log, stdout) = cancel::finish(result, cleanup)?;
     if log.ends_with("limit\n") {
         return Err(io::Error::other("stream exceeds 64 events"));
     }
@@ -338,6 +347,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         "stdout": stdout,
         "replay_match": expected.is_some().then_some(true),
     });
+    cancel::check()?;
     if expected.is_none() {
         save(
             &path,
@@ -383,7 +393,10 @@ fn execute(
         tape.flush()?;
         request.env.push("TERA_REPLAY=1".into());
     }
-    let code = crate::execute(request)?;
+    cancel::check()?;
+    let result = crate::execute(request);
+    cancel::check()?;
+    let code = result?;
     let log = dir.join("events");
     let output = dir.join("stdout");
     regular(&log, MAX_TRACE)?;

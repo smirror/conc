@@ -92,18 +92,52 @@ struct Inputs {
     seconds: u32,
     byte: u8,
 }
-#[derive(Serialize, Deserialize)]
+// Older case.json files serialized absent stdout and fired_count as null.
+// Preserve that distinction until we know whether we're loading a new suite
+// (reject null) or reading a saved case for comparison or replay.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SavedExpect {
+    exit: u8,
+    #[serde(default, deserialize_with = "checks::parse")]
+    stdout: Option<Option<String>>,
+    #[serde(default, deserialize_with = "checks::parse")]
+    fired_count: Option<Option<usize>>,
+    #[serde(default, deserialize_with = "checks::parse")]
+    changes: Option<Vec<checks::Change>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(from = "SavedExpect")]
 struct Expect {
     exit: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stdout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fired_count: Option<usize>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "checks::parse"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     changes: Option<Vec<checks::Change>>,
+    #[serde(skip)]
+    null_field: Option<&'static str>,
+}
+
+impl From<SavedExpect> for Expect {
+    fn from(raw: SavedExpect) -> Self {
+        let null_field = if raw.stdout == Some(None) {
+            Some("stdout")
+        } else if raw.fired_count == Some(None) {
+            Some("fired_count")
+        } else {
+            None
+        };
+        Self {
+            exit: raw.exit,
+            stdout: raw.stdout.flatten(),
+            fired_count: raw.fired_count.flatten(),
+            changes: raw.changes,
+            null_field,
+        }
+    }
 }
 pub(crate) const FORMAT_VERSION: usize = 3;
 
@@ -203,6 +237,12 @@ pub(crate) fn verify_result(
         return Err(invalid("inconsistent recording rule"));
     }
     let expect = &case.expect;
+    // Legacy null placeholders and omission describe the same case.
+    if let Some(fields) = spec["expect"].as_object_mut() {
+        fields.retain(|key, value| {
+            !value.is_null() || !matches!(key.as_str(), "stdout" | "fired_count")
+        });
+    }
     // The case identity is independent of whether the application ran.
     if let Some(changes) = spec["expect"]
         .get_mut("changes")
@@ -310,7 +350,7 @@ pub(crate) fn verify_result(
 
 impl Suite {
     fn load(spec: &str) -> io::Result<Self> {
-        let bytes = fs::read(spec)?;
+        let bytes = fs::read(spec).map_err(|e| invalid(&format!("{spec}: {e}")))?;
         let mut input = serde_json::Deserializer::from_slice(&bytes);
         let suite: Self =
             serde_path_to_error::deserialize(&mut input).map_err(|e| invalid(&e.to_string()))?;
@@ -331,6 +371,11 @@ impl Suite {
                     .is_some_and(|s| !valid_name(s) || !names.insert(s))
             {
                 return Err(invalid(&format!("cases[{i}].name: use unique nonempty names without surrounding whitespace or control characters for all cases or none")));
+            }
+            if let Some(field) = case.expect.null_field {
+                return Err(invalid(&format!(
+                    "cases[{i}].expect.{field}: omit instead of null"
+                )));
             }
             case.validate()
                 .map_err(|e| invalid(&format!("cases[{i}].{e}")))?;

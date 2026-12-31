@@ -54,10 +54,75 @@ fn trial(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Res
     let work = dir.join(".branch");
     branch("create", &[base, &work])?;
     let result = execute(&work, dir, case, replay);
-    crate::branch::cli(vec!["discard".into(), work.into()])?;
-    let report = result?;
+    let cleanup = crate::branch::cli(vec!["discard".into(), work.into()]);
+    let mut report = match result {
+        Ok(report) => report,
+        Err(err) => json!({"trial_error":err.to_string()}),
+    };
+    if report.get("inspection_error").is_some()
+        || report.get("trial_error").is_some()
+        || cleanup.is_err()
+    {
+        report["matched"] = false.into();
+        report["cleanup_ok"] = cleanup.is_ok().into();
+        let mut message = report["inspection_error"]
+            .as_str()
+            .or_else(|| report["trial_error"].as_str())
+            .unwrap_or("trial completed")
+            .to_owned();
+        if let Err(err) = cleanup {
+            report["cleanup_error"] = err.to_string().into();
+            message.push_str(&format!("; branch discard: {err}"));
+        } else {
+            message.push_str("; branch discarded");
+        }
+        if let Err(err) = save(dir.join("result.json"), &report) {
+            message.push_str(&format!("; saving result: {err}"));
+        }
+        return Err(io::Error::other(message));
+    }
     save(dir.join("result.json"), &report)?;
     Ok(report["matched"] == true)
+}
+
+fn inspect(work: &Path, report: &mut Value) -> io::Result<()> {
+    // Capture the diff diagnostic for the trial, not just the coordinator's stderr.
+    let output = Command::new("/proc/self/exe")
+        .args(["branch", "diff"])
+        .arg(work)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "branch diff failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let changes: Value = serde_json::from_slice(&output.stdout)?;
+    // The same path may have changed in two branches but contain different bytes.
+    let mut files = serde_json::Map::new();
+    for (name, kind) in changes
+        .as_object()
+        .ok_or_else(|| invalid("invalid branch diff"))?
+    {
+        if !matches!(kind.as_str(), Some("added" | "modified")) {
+            continue;
+        }
+        let path = work.join("merged").join(name);
+        let file_type = path.symlink_metadata()?.file_type();
+        if file_type.is_file() {
+            files.insert(name.clone(), digest(&path)?.into());
+        } else if file_type.is_symlink() {
+            let target = fs::read_link(path)?;
+            let link = target.to_str().ok_or_else(|| {
+                io::Error::other(format!("non-UTF-8 symlink target for {name:?}"))
+            })?;
+            files.insert(name.clone(), json!({"link":link}));
+        }
+    }
+    report["changes"] = changes;
+    report["contents"] = Value::Object(files);
+    Ok(())
 }
 
 fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<Value> {
@@ -82,6 +147,8 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         if let super::Termination::Kill { after_ms } = effect {
             cmd.arg("--kill-after-ms").arg(after_ms.to_string());
         }
+    } else if mode == "run" {
+        cmd.arg("--observe").arg(dir.join("execution.json"));
     }
     if let Some(input) = &case.record {
         if let Some(from) = replay {
@@ -111,25 +178,11 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         .code()
         .ok_or_else(|| io::Error::other("supervisor killed"))?;
     let mut matched = code == i32::from(case.expect.exit);
-    let changes: Value = serde_json::from_slice(&branch("diff", &[work])?)?;
-    // The same path may have changed in two branches but contain different bytes.
-    let mut files = serde_json::Map::new();
-    for (name, kind) in changes
-        .as_object()
-        .ok_or_else(|| invalid("invalid branch diff"))?
-    {
-        if !matches!(kind.as_str(), Some("added" | "modified")) {
-            continue;
-        }
-        let path = work.join("merged").join(name);
-        let file_type = path.symlink_metadata()?.file_type();
-        if file_type.is_file() {
-            files.insert(name.clone(), digest(&path)?.into());
-        } else if file_type.is_symlink() {
-            files.insert(name.clone(), json!({"link":fs::read_link(path)?}));
-        }
+    let mut report =
+        json!({"exit":code,"stdout_sha256":digest(&stdout)?,"stderr_sha256":digest(&stderr)?});
+    if let Err(err) = inspect(work, &mut report) {
+        report["inspection_error"] = err.to_string().into();
     }
-    let mut report = json!({"exit":code,"changes":changes,"contents":files,"stdout_sha256":digest(&stdout)?,"stderr_sha256":digest(&stderr)?});
     if case.audit {
         // A missing receipt is an incomplete run, never a passing timeout.
         let snapshot = crate::audit::snapshot(dir, &case.config)?;
@@ -141,10 +194,34 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
             return Ok(report);
         }
     }
-    if let Some(effect) = case.termination {
-        let evidence: Value = serde_json::from_reader(File::open(dir.join("observation.json"))?)?;
-        matched &= effect.fired(&evidence, code as u8)?;
-        report["termination"] = evidence;
+    if mode == "run" {
+        // A supervisor status alone is ambiguous, especially 125..127. Only a
+        // successful exec and subsequent reap produce the observation file.
+        let path = if case.termination.is_some() {
+            "observation.json"
+        } else {
+            "execution.json"
+        };
+        let Some(file) = File::open(dir.join(path)).map(Some).or_else(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        })?
+        else {
+            report["trial_error"] =
+                format!("execution not confirmed (supervisor exit {code})").into();
+            return Ok(report);
+        };
+        let evidence: Value = serde_json::from_reader(file)?;
+        if let Some(effect) = case.termination {
+            matched &= effect.fired(&evidence, code as u8)?;
+            report["termination"] = evidence;
+        }
+        if matches!(code, 125..=127) {
+            report["executed"] = true.into();
+        }
     }
     if let Some(n) = case.expect.fired_count {
         // A failed recorder or a mismatch is not a valid application exit.
@@ -170,6 +247,10 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         }
     } else if let Some(want) = &case.expect.stdout {
         matched &= fs::read(&stdout)? == want.as_bytes();
+    }
+    if report.get("inspection_error").is_some() {
+        report["matched"] = false.into();
+        return Ok(report);
     }
     if let Some(expected) = &case.expect.changes {
         let failures = checks::compare(expected, &report)?;

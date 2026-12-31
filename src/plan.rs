@@ -27,7 +27,8 @@ pub(crate) struct Access {
 impl Access {
     pub fn validate(&self, service: Option<&Service>) -> io::Result<()> {
         if service.is_some_and(|s| s.dns && s.dns_expect.is_none()) {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 "access mode supports only the private TCP service, not UDP DNS; use dns_expect for a fixture audit",
             ));
         }
@@ -39,10 +40,10 @@ impl Access {
                     .components()
                     .any(|c| c == std::path::Component::ParentDir)
             {
-                return Err(io::Error::other(format!(
-                    "invalid access directory: {}",
-                    path.display()
-                )));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid access directory: {}", path.display()),
+                ));
             }
         }
         Ok(())
@@ -118,7 +119,14 @@ impl Config {
     }
 
     pub fn load(file: &Path) -> io::Result<Self> {
-        let config: Self = serde_json::from_slice(&fs::read(file)?)?;
+        let invalid = |e: io::Error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: {e}", file.display()),
+            )
+        };
+        let bytes = fs::read(file).map_err(invalid)?;
+        let config: Self = serde_json::from_slice(&bytes).map_err(|e| invalid(e.into()))?;
         config.validated()
     }
 

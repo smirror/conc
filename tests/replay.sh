@@ -218,3 +218,89 @@ sed 's/"code":28/"code":0/' "$trace" >"$tmp/changed"
 expect 4 replay "$root" "$tmp/changed"
 check 'first discrepancy: exit expected 0, got 28'
 echo 'save, scoped ENOSPC, non-fired, 10 matching replays and negative controls: OK'
+
+# A failed exclusive reservation must not clean up anyone else's data.
+for name in .conc-events .conc-original attempt value.tmp; do
+    fresh
+    printf 'keep\n' >"$root/data/$name"
+    got=0
+    "$conc" record "$root" "$tmp/rejected" --time 1 --random 2 >"$log" 2>&1 || got=$?
+    [ "$got" = 125 ]
+    [ "$(cat "$root/data/$name")" = keep ]
+    [ ! -e "$tmp/rejected" ]
+    cmp /replay/data/value "$root/data/value"
+done
+
+fresh
+mv "$root/data/value" "$tmp/original"
+expect 125 record "$root" "$tmp/rejected" --time 1 --random 2
+check 'need clean save fixture'
+[ -z "$(ls -A "$root/data")" ]
+[ ! -e "$tmp/rejected" ]
+
+fresh
+ln -s missing "$root/data/.conc-original"
+expect 125 record "$root" "$tmp/rejected" --time 1 --random 2
+[ -L "$root/data/.conc-original" ] && [ ! -e "$root/data/attempt" ] || exit 1
+[ ! -e "$tmp/rejected" ]
+
+# A real alias must still fail the writable grant check before save runs.
+policy=$tmp/access.json
+echo '{"access":{"write":["/data"],"execute":["/bin","/lib"]}}' >"$policy"
+fresh
+chown 0:0 "$root/data"
+ln "$root/data/value" "$tmp/alias"
+expect 125 record "$root" --config "$policy" --audit "$tmp/refused.audit" "$tmp/rejected" --time 1 --random 2
+check 'hard link in writable grant'
+[ "$(ls -A "$root/data")" = value ]
+[ "$(stat -c %h "$root/data/value")" = 2 ]
+cmp /replay/data/value "$tmp/alias"
+[ ! -e "$tmp/rejected" ]
+
+# The delayed fixture is still running after rename. A signal to the outer
+# recorder must restore the original value and allow the exact same command.
+interrupt_save() {
+    signal=$1
+    shift
+    fresh
+    cp /save-delayed "$root/bin/save"
+    chmod +x "$root/bin/save"
+    chown 0:0 "$root/data"
+    chown 65534:65534 "$root/data/value"
+    chmod 640 "$root/data/value"
+    before=$(stat -c '%u:%g:%a:%y:%h' "$root/data/value")
+    "$conc" "$@" >"$log" 2>&1 &
+    runner=$!
+    i=0
+    until grep -q '^saved ' "$root/data/value"; do
+        [ "$i" -lt 200 ] || { wait "$runner" || :; exit 1; }
+        sleep 0.01
+        i=$((i + 1))
+    done
+    visible=$(ls -1A "$root/data")
+    kill -"$signal" "$runner"
+    got=0
+    wait "$runner" || got=$?
+    [ "$got" = 125 ]
+    check 'interrupted'
+    [ "$visible" = "$(printf '.conc-events\nattempt\nvalue')" ]
+    cmp /replay/data/value "$root/data/value"
+    [ "$(stat -c '%u:%g:%a:%y:%h' "$root/data/value")" = "$before" ]
+    [ "$(ls -A "$root/data")" = value ]
+    [ ! -e "$tmp/$1.audit" ]
+    if [ "$1" = record ]; then
+        [ ! -e "$retry" ]
+    else
+        cmp "$tmp/recorded" "$retry"
+    fi
+    expect 0 "$@"
+    grep -q '"verified":true' "$tmp/$1.audit"
+    cmp "$root/data/attempt" "$tmp/expected"
+}
+retry=$tmp/retry.json
+interrupt_save TERM record "$root" --config "$policy" --audit "$tmp/record.audit" "$retry" --time 1700000000 --random 42
+cp "$retry" "$tmp/recorded"
+interrupt_save INT replay "$root" --config "$policy" --audit "$tmp/replay.audit" "$retry"
+check '"replay_match":true'
+cmp "$tmp/recorded" "$retry"
+echo 'save: interrupted record and replay restored initial data, same invocations succeeded'

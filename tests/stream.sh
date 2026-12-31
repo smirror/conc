@@ -206,3 +206,42 @@ rm "$root/.tera-stream"
 expect 0 replay "$root" "$trace"
 match
 echo 'unsupported inputs, bounds, no clobber, failed launch and scratch cleanup: OK'
+
+# Signal the outer CLI only, after the adapter has opened its scratch files
+# and count has flushed stdout. Reuse the same root and argv without cleanup.
+interrupt_stream() {
+    signal=$1
+    shift
+    "$tera" stream "$@" >"$log" 2>&1 &
+    runner=$!
+    i=0
+    while [ ! -s "$root/.tera-stream/stdout" ]; do
+        [ "$i" -lt 200 ] || { wait "$runner" || :; exit 1; }
+        sleep 0.01
+        i=$((i + 1))
+    done
+    kill -"$signal" "$runner"
+    got=0
+    wait "$runner" || got=$?
+    [ "$got" = 125 ]
+    check 'interrupted'
+    [ ! -e "$root/.tera-stream" ]
+    cmp "$tmp/input" "$root/data/retry"
+    if [ "$1" = record ]; then
+        [ ! -e "$retry" ]
+    else
+        cmp "$tmp/recorded" "$retry"
+    fi
+    expect 0 "$@"
+}
+cp /count-delayed "$root/bin/count"
+chmod +x "$root/bin/count"
+printf 'retry\n' >"$tmp/input"
+cp "$tmp/input" "$root/data/retry"
+retry=$tmp/retry.json
+interrupt_stream TERM record "$root" "$retry" -- /bin/count /data/retry
+cp "$retry" "$tmp/recorded"
+interrupt_stream INT replay "$root" "$retry"
+check '"replay_match":true'
+cmp "$tmp/recorded" "$retry"
+echo 'stream: interrupted record and replay cleaned up, same invocations succeeded'

@@ -19,12 +19,12 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
             net::{UnixListener, UnixStream},
         },
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,13 +54,25 @@ impl Init<'_> {
         let mut parent = self.parent.take().unwrap();
         let result = (|| {
             parent.set_read_timeout(Some(TIMEOUT))?;
+            let mut status = [0];
             parent
-                .read_exact(&mut [0])
+                .read_exact(&mut status)
                 .map_err(|e| io::Error::other(format!("OCI init setup failed: {e}")))?;
+            if status != *b"+" {
+                let mut detail = Vec::new();
+                (&mut parent).take(4096).read_to_end(&mut detail)?;
+                return Err(io::Error::other(format!(
+                    "OCI init setup failed: {}",
+                    String::from_utf8_lossy(&detail)
+                )));
+            }
+            // The root lock hides this record until create finishes. Persist the
+            // identity before any device setup that could need a later retry;
+            // the public PID file and init acknowledgment still come last.
+            State::save(&self.dir, &self.bundle, &self.config, host_pid)?;
             if let Some(resources) = &self.config.linux.resources {
                 resources.restrict(&self.dir, host_pid)?;
             }
-            State::save(&self.dir, &self.bundle, &self.config, host_pid)?;
             if let Some(path) = &self.pid_file {
                 let mut file = File::create_new(path)?;
                 if let Err(e) = write!(file, "{host_pid}") {
@@ -77,17 +89,19 @@ impl Init<'_> {
             }
             Ok(())
         })();
-        if result.is_err() {
-            // SAFETY: no other thread reaps this child. A live unreaped child's PID
-            // cannot be recycled; never target a PID that isn't our own child.
-            unsafe {
-                if libc::waitpid(host_pid, std::ptr::null_mut(), libc::WNOHANG) == 0 {
-                    libc::kill(host_pid, libc::SIGKILL);
-                    libc::waitpid(host_pid, std::ptr::null_mut(), 0);
-                }
-            }
+        if let Err(error) = result {
+            drop(parent);
+            return rollback(error, reap_init(host_pid));
         }
-        result
+        Ok(())
+    }
+
+    // The clone child can fail before it even enters the new root. Report
+    // through create's socket, never by resolving a host log in that root.
+    pub fn setup_failed(&self, err: &io::Error) {
+        if let Some(mut child) = self.child.take() {
+            let _ = write!(child, "!{err}");
+        }
     }
 
     // Child inside the new root. All internal descriptors are CLOEXEC. Keep the
@@ -95,7 +109,20 @@ impl Init<'_> {
     pub fn before_exec(&self) -> io::Result<()> {
         drop(self.lock.take());
         drop(self.parent.take());
+        self.setup()?;
         let mut child = self.child.take().unwrap();
+        child.write_all(b"+")?;
+        child.read_exact(&mut [0])?;
+        drop(child);
+        // Already bound outside the root; no host path lookup after pivot_root.
+        let (mut start, _) = self.listener.accept()?;
+        start.read_exact(&mut [0])?;
+        start.write_all(b"+")?;
+        self.exec_status.set(Some(start));
+        Ok(())
+    }
+
+    fn setup(&self) -> io::Result<()> {
         if self.config.linux.network() {
             // SAFETY: unshare only affects this single-threaded child. Do it
             // before mounting sysfs so /sys/class/net sees the private network.
@@ -120,7 +147,8 @@ impl Init<'_> {
                 return Err(io::Error::last_os_error());
             }
         }
-        std::env::set_current_dir(&self.config.process.cwd)?;
+        std::env::set_current_dir(&self.config.process.cwd)
+            .map_err(|e| io::Error::other(format!("process.cwd: {e}")))?;
         rlimits::apply(&self.config.process.rlimits, &self.listener)?;
         if let Some(mask) = self.config.process.umask() {
             // SAFETY: clone3 does not share CLONE_FS. Change only init's mask,
@@ -135,14 +163,6 @@ impl Init<'_> {
         if let Some(caps) = &self.config.process.capabilities {
             caps.apply()?;
         }
-        child.write_all(b"+")?;
-        child.read_exact(&mut [0])?;
-        drop(child);
-        // Already bound outside the root; no host path lookup after pivot_root.
-        let (mut start, _) = self.listener.accept()?;
-        start.read_exact(&mut [0])?;
-        start.write_all(b"+")?;
-        self.exec_status.set(Some(start));
         Ok(())
     }
 
@@ -181,6 +201,45 @@ impl Init<'_> {
     }
 }
 
+fn rollback(error: io::Error, cleanup: io::Result<()>) -> io::Result<()> {
+    Err(match cleanup {
+        Ok(()) => error,
+        Err(e) => io::Error::other(format!("{error}; OCI cleanup failed: {e}")),
+    })
+}
+
+fn reap_init(pid: libc::pid_t) -> io::Result<()> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut sent = false;
+    loop {
+        // SAFETY: only this parent reaps the child. A positive wait or ECHILD
+        // ends the loop without ever signalling a potentially reused PID.
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        if result == pid {
+            return Ok(());
+        }
+        if result < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        } else if !sent {
+            // SAFETY: the child is still ours and has not been reaped.
+            if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            sent = true;
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "init has not exited",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn create(lock: File, dir: &Path, bundle: &Path, pid_file: Option<PathBuf>) -> io::Result<()> {
     let bundle = bundle.canonicalize()?;
     let (mut config, request) = Config::load(&bundle)?;
@@ -214,18 +273,38 @@ fn create(lock: File, dir: &Path, bundle: &Path, pid_file: Option<PathBuf>) -> i
             code => Err(io::Error::other(format!("create failed: exit {code}"))),
         }
     })();
-    if result.is_err() {
-        devices::cleanup(dir)?;
-        fs::remove_dir_all(dir)?;
+    if let Err(e) = result {
+        return rollback(e, cleanup(dir));
     }
-    result
+    Ok(())
+}
+
+// Never recursively delete an ID directory. Keep the process identity until
+// cgroup cleanup and all other fallible file removals have succeeded.
+fn cleanup(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        match entry.file_name().to_str() {
+            Some("start.sock") if kind.is_socket() => (),
+            Some("devices" | "conc.json") if kind.is_file() => (),
+            _ => return Err(io::Error::other("unexpected OCI state entry")),
+        }
+    }
+    devices::cleanup(dir)?;
+    for name in ["start.sock", "devices", "conc.json"] {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            result => result?,
+        }
+    }
+    fs::remove_dir(dir)
 }
 
 fn start(dir: &Path) -> io::Result<()> {
     let directory = File::open(dir)?;
     let mut stream = UnixStream::connect(socket_path(&directory))?;
     stream.set_read_timeout(Some(TIMEOUT))?;
-    fs::remove_file(dir.join("start.sock"))?;
     stream.write_all(b"+")?;
     stream.read_exact(&mut [0])?;
     // CLOEXEC closes the child's end on successful exec, even for a short-lived command.
@@ -330,6 +409,10 @@ fn lifecycle(root: &Path, command: &str, mut args: impl Iterator<Item = String>)
         }
         return Err(io::Error::other(format!("container {id} does not exist")));
     }
+    let metadata = dir.symlink_metadata()?;
+    if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other("unsafe OCI state directory"));
+    }
     let state = State::load(&dir)?;
     let live = state.live()?;
     let created = dir.join("start.sock").try_exists()?;
@@ -355,7 +438,14 @@ fn lifecycle(root: &Path, command: &str, mut args: impl Iterator<Item = String>)
             );
             Ok(())
         }
-        "start" if created && live.is_some() => start(&dir),
+        "start" if created && live.is_some() => {
+            // Publish running only after the exec handshake. A failed or timed
+            // out launch must not leave a pending start that can run later.
+            match start(&dir).and_then(|()| fs::remove_file(dir.join("start.sock"))) {
+                Ok(()) => Ok(()),
+                Err(e) => rollback(e, live.unwrap().terminate()),
+            }
+        }
         "start" => Err(io::Error::other("container is not created")),
         "kill" => match live {
             Some(process) => process.signal(sig),
@@ -369,8 +459,7 @@ fn lifecycle(root: &Path, command: &str, mut args: impl Iterator<Item = String>)
                 }
                 process.terminate()?;
             }
-            devices::cleanup(&dir)?;
-            fs::remove_dir_all(dir)
+            cleanup(&dir)
         }
         _ => unreachable!(),
     }

@@ -23,7 +23,7 @@ sh /tests/containerd.sh /tera
 
 [ビルドスクリプト](../tests/oci-assets.py) は [containerd v2.2.10](https://github.com/containerd/containerd/tree/v2.2.10) と [opencontainers/runtime-tools bd3b0bd00f44](https://github.com/opencontainers/runtime-tools/tree/bd3b0bd00f44/validation) の Go モジュールの版と `h1:` チェックサムを固定する。依存関係には各モジュールの `go.mod` と `go.sum` を使う。初回はホストからダウンロードし、以後は通常の Go キャッシュを再利用する。キャッシュだけでの再ビルドは `GOPROXY=off` を付けて確認できる。`CGO_ENABLED=0` の Linux/arm64 向けで、CRI、devmapper、ZFS、トレーシングをビルドから外す。Go 1.27.5 で追加分は約 74 MiB。
 
-ゲストには `/tera`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sed`、`stat`（`-c %a`）、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は `head`、`hostname`、`readlink`、`rmdir`、`wc` も必要。
+ゲストには `/tera`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sed`、`stat`（`-c %a`）、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は cgroup v2 の pids・memory コントローラーと `hostname`、`mv`、`readlink`、`rmdir`、`wc` も必要。
 
 `oci` の `process.user.umask` 試験では、`create` のマスクを `0027`、`start` を `0077` に固定する。実行後に新規ファイルとディレクトリのモードを `stat` で照合する。省略時は `0640/0750`、十進数の `0`、`63`、`511` では順に `0666/0777`、`0600/0700`、`0000/0000` を期待する。さらに `umask` システムコールを許可しない seccomp 設定でも、`23` を指定して `mkdirat` が許可されたときに `0750` になることを検査する。`512`、負数、`null`、文字列、小数、重複指定は PID ファイルも状態ディレクトリも残さず拒否することを確認する。
 
@@ -34,6 +34,7 @@ sh /tests/containerd.sh /tera
 - `python3 tests/vm.py oci containerd`：5操作と拒否ケース、下記の入力限定13件、実際の containerd 2.2.10 + shim での比較が通過。単体・shim とも PID 1 を確認し、TERM 後の標準出力が一致、終了値は37、削除後はタスク・コンテナ・ID の残留なし。
 - `python3 tests/vm.py --upstream-defaults containerd`：入力生成も判定も変更しない上流版で4スイート、13件が通過。`90fae83` では `process.capabilities` の拒否で全4スイートが失敗した。旧ログの TAP は `ok` 7件、`not ok` 5件、作成後の ID 確認1件は未到達。`ok` にも意図した条件に達する前のエラーが含まれるため、旧版で7件の仕様を満たしていたという意味ではない。
 - `oci` は独立に、実行後の5種類の Capability、NOFILE、Network Namespace、追加マウントを照合する。同じ `/dev/null` を開く操作と同じ `mkdir` を許可・拒否の両条件で実行し、拒否時の `EPERM` を確認する。未対応設定や作成途中の失敗で ID・PID ファイル・専用 cgroup が残らないことも検査する。
+- `oci` ではさらに、デバイス制約の有無にかかわらず init が呼び出し元の有限の PID・メモリ上限の下にあることと両者の使用量、専用 cgroup を作成できない場合の拒否と再試行、別の所属からの削除、回収失敗後の再試行と無関係なファイルの保護を確認する。`create` と `start` の子側エラーのログ、アプリ準備完了前・一時停止中の `running`、ネットワーク共有時の Namespace の一致、新規作成時の分離と `lo` の `IFF_UP` が未設定であることも照合する。
 
 ## 判定する範囲
 

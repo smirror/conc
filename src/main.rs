@@ -1,5 +1,21 @@
 use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
+// All CLI result writers return io::Result. Propagate write failures (including
+// an early pipe close) instead of panicking, and never mask an existing error
+// when its diagnostic cannot be delivered either.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout().lock(), $($arg)*)?
+    }};
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod artifact;
 mod audit;
 #[cfg(target_os = "linux")]
@@ -172,7 +188,10 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
                 request.rootfs = request.rootfs.canonicalize()?;
                 if parent.starts_with(&request.rootfs) {
-                    return Err(io::Error::other("audit must be outside rootfs"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "audit must be outside rootfs",
+                    ));
                 }
                 if flag == "--audit" {
                     request.audit = Some(parent.join(name));
@@ -222,6 +241,7 @@ use linux::{run, verify};
 
 #[cfg(not(target_os = "linux"))]
 fn run(request: Run) -> io::Result<u8> {
+    request.config.validate_audit(false)?;
     verify(&request, 0, false)
 }
 
@@ -266,7 +286,8 @@ fn execute(request: Run) -> io::Result<u8> {
 fn main() -> ExitCode {
     match cli(env::args_os().skip(1)) {
         Ok(code) => ExitCode::from(code),
-        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+        // A syscall returning EINVAL is a runtime failure, not a CLI usage error.
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput && err.raw_os_error().is_none() => {
             eprintln!("{err}");
             ExitCode::from(2)
         }

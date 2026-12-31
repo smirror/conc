@@ -6,9 +6,18 @@ busybox=${2:-/bin/busybox}
 work=$(mktemp -d)
 bundle=$work/bundle
 root=$bundle/rootfs
+cg=/sys/fs/cgroup
+limited=$cg/oci-fixture-$$
+restore_controllers=
+blocker=
+owns_group=false
 oci() { "$tera" --root "$work/state" --log "$work/log" --log-format json "$@"; }
 cleanup() {
+    if [ -n "$blocker" ]; then rmdir "$blocker" || :; fi
+    if [ -f "$work/state/probe/unrelated" ]; then mv "$work/state/probe/unrelated" "$work/unrelated"; fi
     oci delete --force probe 2>/dev/null || :
+    if $owns_group; then rmdir "$limited"; fi
+    if [ -n "$restore_controllers" ]; then echo "$restore_controllers" >"$cg/cgroup.subtree_control"; fi
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -42,6 +51,7 @@ set -eu
 busybox grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/1/status
 trap 'echo stopped; exit 37' TERM
 echo started
+while [ ! -e release ]; do busybox sleep 0.05; done
 : > ready
 i=0
 while [ "$i" -lt 100 ]; do
@@ -80,6 +90,7 @@ for change in 's/"path":"rootfs"/"path":"rootfs","readonly":true/' \
     [ ! -e "$work/state/probe" ]
 done
 grep -q '"level":"error"' "$work/log"
+grep -q 'OCI init setup failed: process.cwd:' "$work/log"
 cp "$work/good" "$config"
 reject create -b "$bundle" --pid-file "$work/missing/pid" probe
 [ ! -e "$work/state/probe" ]
@@ -87,6 +98,7 @@ oci create --bundle "$bundle" --pid-file "$work/pid" probe </dev/null >"$work/ou
 pid=$(cat "$work/pid")
 [ "$pid" -gt 1 ]
 [ "$root" -ef "/proc/$pid/root" ]
+[ "$(readlink "/proc/$pid/ns/net")" = "$(readlink /proc/self/ns/net)" ]
 oci state probe >"$work/created"
 for field in '"id":"probe"' '"status":"created"' "\"pid\":$pid," "\"bundle\":\"$bundle\"" '"example.org/test":"value"'; do
     grep -Fq "$field" "$work/created"
@@ -98,6 +110,18 @@ reject create -b "$bundle" probe
 echo '{}' >"$config"
 oci start probe
 wait_state running
+# Running describes the OCI lifecycle, not application readiness.
+[ ! -e "$root/work/ready" ]
+oci kill probe STOP
+i=0
+until grep -Eq '^State:[[:space:]]*T' "/proc/$pid/status"; do
+    i=$((i+1))
+    [ "$i" -lt 100 ] || exit 1
+    sleep 0.05
+done
+wait_state running
+: > "$root/work/release"
+oci kill probe CONT
 reject start probe
 reject delete probe
 reject kill --all probe TERM
@@ -122,6 +146,7 @@ reject state probe
 sed 's|/bin/sh|/missing|' "$work/good" >"$config"
 oci create -b "$bundle" probe </dev/null >"$work/out" 2>"$work/exec-error"
 reject start probe
+grep -q '"msg":"execve:' "$work/log"
 wait_state stopped
 oci delete probe
 cp "$work/good" "$config"
@@ -184,6 +209,9 @@ cat >"$work/restricted" <<'EOF_CONFIG'
 EOF_CONFIG
 cat >"$root/inspect" <<'EOF_PROBE'
 set -eu
+read -r actual </proc/1/cgroup
+read -r expected <expected-group
+[ "$actual" = "$expected" ]
 [ "$(ulimit -Sn)" = 123 ] && [ "$(ulimit -Hn)" = 456 ] || exit 1
 busybox grep -Eq '^Max file size[[:space:]]+32768[[:space:]]+65536[[:space:]]+bytes' /proc/1/limits
 busybox grep -Eq '^Max core file size[[:space:]]+0[[:space:]]+0[[:space:]]+bytes' /proc/1/limits
@@ -191,6 +219,8 @@ busybox grep -Eq '^Max locked memory[[:space:]]+4096[[:space:]]+8192[[:space:]]+
 [ -c /dev/null ] && [ -c /dev/ptmx ] || exit 1
 busybox grep -E '^Cap(Inh|Prm|Eff|Bnd|Amb):' /proc/1/status
 busybox grep -E ' /sys sysfs ro,' /proc/mounts
+read -r flags </sys/class/net/lo/flags
+[ "$((flags & 1))" = 0 ]
 busybox grep -E ' /dev/shm tmpfs ' /proc/mounts
 busybox grep -E ' /dev/mqueue mqueue ' /proc/mounts
 if busybox cat /dev/null; then echo 'device allowed'; else echo 'device denied'; fi
@@ -198,14 +228,14 @@ if busybox cat /dev/null; then echo 'device allowed'; else echo 'device denied';
 exec busybox cat /bin/busybox >capped
 EOF_PROBE
 no_group() {
-    for group in /sys/fs/cgroup/conc-oci-*; do [ ! -e "$group" ] || exit 1; done
+    for group in "$cg"/conc-oci-* "$limited"/conc-oci-*; do [ ! -e "$group" ] || exit 1; done
 }
 refuse_policy() {
     reject create -b "$bundle" --pid-file "$work/new-pid" probe
     [ ! -e "$work/new-pid" ]
     [ ! -e "$work/state/probe" ]
     no_group
-    echo "OCI rejected $1: $(head -n 1 "$work/error")"
+    echo "OCI rejected $1"
 }
 cp "$work/restricted" "$config"
 ln -s work "$root/dev"
@@ -231,15 +261,84 @@ done
     sed '/RLIMIT_CORE/s/"hard":0/"hard":1/' "$work/restricted" >"$config"
     refuse_policy 'raise hard core limit'
 )
+# Run create alone under a finite inherited ceiling. Later lifecycle commands
+# deliberately run from the original group, including deletion and retry.
+for controller in pids memory; do
+    if ! grep -qw "$controller" "$cg/cgroup.subtree_control"; then
+        restore_controllers="$restore_controllers -$controller"
+    fi
+done
+echo '+pids +memory' >"$cg/cgroup.subtree_control"
+mkdir "$limited"
+owns_group=true
+echo 16 >"$limited/pids.max"
+echo 134217728 >"$limited/memory.max"
+wait_empty() {
+    i=0
+    until [ "$(cat "$limited/pids.current")" = 0 ]; do
+        i=$((i+1))
+        [ "$i" -lt 100 ] || exit 1
+        sleep 0.05
+    done
+}
+limited_create() {
+    sh -ec 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' sh "$limited" \
+        "$tera" --root "$work/state" --log "$work/log" --log-format json \
+        create -b "$bundle" --pid-file "$1" probe
+}
 cp "$work/restricted" "$config"
-reject create -b "$bundle" --pid-file "$work/missing/pid" probe
+echo 0 >"$limited/cgroup.max.depth"
+if limited_create "$work/new-pid" 2>"$work/error"; then exit 1; fi
+[ ! -e "$work/new-pid" ]
 [ ! -e "$work/state/probe" ]
 no_group
+echo max >"$limited/cgroup.max.depth"
+if limited_create "$work/missing/pid" 2>"$work/error"; then exit 1; fi
+[ ! -e "$work/state/probe" ]
+no_group
+# Hold a fixture-owned child directory so cleanup must preserve its recovery
+# record. Forced deletion must not remove unrelated files or unmarked IDs.
+limited_create "$work/retry-pid"
+for group in "$limited"/conc-oci-*; do
+    mkdir "$group/fixture"
+    blocker=$group/fixture
+done
+reject delete --force probe
+[ -d "$blocker" ]
+[ -s "$work/state/probe/conc.json" ]
+[ -s "$work/state/probe/devices" ]
+wait_state stopped
+rmdir "$blocker"
+blocker=
+: >"$work/state/probe/unrelated"
+reject delete --force probe
+[ -f "$work/state/probe/unrelated" ]
+mv "$work/state/probe/unrelated" "$work/unrelated"
+oci delete --force probe
+[ ! -e "$work/state/probe" ]
+wait_empty
+no_group
+mkdir "$work/state/unmarked"
+: >"$work/state/unmarked/keep"
+reject delete --force unmarked
+[ -f "$work/state/unmarked/keep" ]
 for access in allowed denied; do
     if [ "$access" = allowed ]; then sed '/"resources":/d' "$work/restricted" >"$config"
     else cp "$work/restricted" "$config"; fi
-    oci create -b "$bundle" --pid-file "$work/new-pid" probe >"$work/inspect" 2>"$work/device-error"
+    limited_create "$work/new-pid" >"$work/inspect" 2>"$work/device-error"
     pid=$(cat "$work/new-pid")
+    [ "$(cat "$limited/pids.max")" = 16 ]
+    [ "$(cat "$limited/pids.current")" = 1 ]
+    max=$(cat "$limited/memory.max")
+    current=$(cat "$limited/memory.current")
+    [ "$max" = 134217728 ]
+    [ "$current" -gt 0 ] && [ "$current" -le "$max" ] || exit 1
+    if [ "$access" = denied ]; then
+        grep -qx "$pid" "$limited"/conc-oci-*/cgroup.procs
+    else
+        grep -qx "$pid" "$limited/cgroup.procs"
+    fi
+    cat "/proc/$pid/cgroup" >"$root/work/expected-group"
     net=$(readlink "/proc/$pid/ns/net")
     host_net=$(readlink /proc/self/ns/net)
     [ "$net" != "$host_net" ]
@@ -247,6 +346,7 @@ for access in allowed denied; do
     wait_state stopped
     oci delete probe
     rm "$work/new-pid"
+    wait_empty
     no_group
     [ "$("$busybox" wc -c <"$root/work/capped")" -eq 32768 ]
     rm "$root/work/capped"

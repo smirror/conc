@@ -329,10 +329,13 @@ pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result
 
 // Landlock limits TCP ports, not other socket types. In a private network
 // namespace only the loopback fixture is present. Refuse all other new sockets.
-fn filter_sockets(tcp: bool) -> io::Result<()> {
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => 0xc00000b7,
-        "x86_64" => 0xc000003e,
+const X86_64: u32 = 0xc000003e;
+const AARCH64: u32 = 0xc00000b7;
+
+fn socket_program(tcp: bool, target: &str) -> io::Result<Vec<libc::sock_filter>> {
+    let arch = match target {
+        "aarch64" => AARCH64,
+        "x86_64" => X86_64,
         _ => return Err(io::Error::other("unsupported access profile architecture")),
     };
     let insn = |code: u32, jt, jf, k| libc::sock_filter {
@@ -352,6 +355,14 @@ fn filter_sockets(tcp: bool) -> io::Result<()> {
     let allow = insn(libc::BPF_RET, 0, 0, libc::SECCOMP_RET_ALLOW);
     // seccomp_data: nr at 0, arch at 4, arguments at 16/24 on supported ABIs.
     let mut program = vec![load(4), equal(arch, 1, 0), deny, load(0)];
+    // Only the native 64-bit syscall ABI is supported. The audit architecture
+    // alone does not distinguish x32 from x86-64.
+    if arch == X86_64 {
+        program.extend([
+            insn(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, 0, 1, 1 << 30),
+            deny,
+        ]);
+    }
     for nr in [libc::SYS_io_uring_setup, libc::SYS_setns, libc::SYS_unshare] {
         program.extend([equal(nr as _, 0, 1), deny]);
     }
@@ -368,6 +379,32 @@ fn filter_sockets(tcp: bool) -> io::Result<()> {
         ]);
     }
     program.push(deny);
+    Ok(program)
+}
+
+#[test]
+fn require_native_syscall_abi() -> io::Result<()> {
+    for tcp in [false, true] {
+        let arm = socket_program(tcp, "aarch64")?;
+        let x86 = socket_program(tcp, "x86_64")?;
+        assert!(socket_program(tcp, "unsupported").is_err());
+        for (filter, arch) in [(&arm, AARCH64), (&x86, X86_64)] {
+            assert_eq!(filter[1].k, arch);
+            assert_eq!(filter[2].k, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
+        }
+        assert_eq!(
+            x86[4].code as u32,
+            libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K
+        );
+        assert_eq!((x86[4].k, x86[4].jt, x86[4].jf), (0x4000_0000, 0, 1));
+        assert_eq!(x86[5].k, x86[2].k);
+        assert_eq!(x86[6].k, arm[4].k);
+    }
+    Ok(())
+}
+
+fn filter_sockets(tcp: bool) -> io::Result<()> {
+    let mut program = socket_program(tcp, std::env::consts::ARCH)?;
     let filter = libc::sock_fprog {
         len: program.len() as _,
         filter: program.as_mut_ptr(),

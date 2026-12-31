@@ -69,3 +69,65 @@ grep -qx original "$base/data/value"
 [ -z "$(find /sys/fs/cgroup -name 'conc-*' -type d)" ]
 if grep -Fq "$work/" /proc/self/mountinfo; then exit 1; fi
 echo 'termination: successful peer, cgroup OOM, targeted SIGKILL, deadline, voluntary 137 rejected, base and cleanup: OK'
+
+# A runtime failure and a voluntary app exit can have the same shell status.
+cat > "$work/voluntary" <<'JSON'
+{"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","sh","-c","exit 125"],"config":{"timeout_ms":2000},"expect":{"exit":0}}]}
+JSON
+sed 's/"timeout_ms":2000/"timeout_ms":2000,"access":{"execute":["\/bin"],"read":["\/missing"]}/' "$work/voluntary" > "$work/setup"
+for suffix in a b; do
+    code=0; run test "$base" "$work/setup" "$work/setup-$suffix" > /dev/null 2> "$work/error" || code=$?
+    [ "$code" = 125 ] && [ ! -e "$work/setup-$suffix/summary.json" ] || exit 1
+    grep -Fq 'execution not confirmed (supervisor exit 125)' "$work/setup-$suffix/0001/result.json"
+    grep -q '"cleanup_ok":true' "$work/setup-$suffix/0001/result.json"
+    grep -q 'No such file or directory' "$work/setup-$suffix/0001/stderr"
+    code=0; run test "$base" "$work/voluntary" "$work/app-$suffix" > /dev/null || code=$?
+    [ "$code" = 1 ]
+    grep -q '"executed":true' "$work/app-$suffix/0001/result.json"
+    grep -q '"exit":125' "$work/app-$suffix/0001/result.json"
+done
+code=0; run compare "$work/setup-a" "$work/setup-b" > "$work/diff" 2> "$work/error" || code=$?
+[ "$code" = 2 ] && [ ! -s "$work/diff" ] || exit 1
+run compare "$work/app-a" "$work/app-b" | grep -q '"equal":true'
+sed -i 's/"executed":true/"executed":false/' "$work/app-b/0001/result.json"
+code=0; run compare "$work/app-a" "$work/app-b" > "$work/diff" 2> "$work/error" || code=$?
+[ "$code" = 2 ]
+echo 'termination: setup 125 incomplete, app 125 completed mismatch, altered evidence refused: OK'
+
+# A failed exec cannot become an injected termination, even with the shortest timer.
+printf 'not executable format\n' > "$base/bin/bad"
+chmod +x "$base/bin/bad"
+cat > "$work/fast" <<'JSON'
+{"count":10,"parallel":1,"cases":[{"command":["/bin/busybox","sleep","1"],"config":{"access":{"execute":["/bin"]},"timeout_ms":2000},"termination":{"kind":"kill","after_ms":1},"expect":{"exit":137}}]}
+JSON
+run test "$base" "$work/fast" "$work/fast-out" > /dev/null
+sed 's|/bin/busybox|/bin/bad|' "$work/fast" > "$work/bad"
+code=0; run test "$base" "$work/bad" "$work/failed-exec" > /dev/null 2> "$work/error" || code=$?
+[ "$code" = 125 ] && [ ! -e "$work/failed-exec/0001/observation.json" ] || exit 1
+grep -q 'execution not confirmed (supervisor exit 126)' "$work/failed-exec/0001/result.json"
+echo 'termination: 10 post-exec 1 ms injections and failed exec control: OK'
+
+# A delayed, internal readiness probe keeps the workload behind the launch
+# gate. Wait for its helper instead of guessing how long setup takes.
+cat > "$work/probe" <<'JSON'
+{"timeout_ms":4000,"service":{"port":9000,"delay_ms":1100},"access":{"execute":["/bin"]}}
+JSON
+for sig in TERM INT; do
+    "$tera" run "$base" --config "$work/probe" --audit "$work/audit-$sig" -- /bin/busybox echo unexpected > "$work/stdout" 2> "$work/error" &
+    runner=$!
+    i=0
+    while :; do
+        set -- $(cat "/proc/$runner/task/$runner/children")
+        if [ "$#" = 1 ] && grep -q '[0-9]' "/proc/$1/task/$1/children"; then child=$1; break; fi
+        i=$((i+1)); [ "$i" -lt 100 ] || exit 1
+        sleep 0.005
+    done
+    kill -"$sig" "$runner"
+    code=0; wait "$runner" || code=$?
+    case $sig in TERM) [ "$code" = 143 ];; INT) [ "$code" = 130 ];; esac
+    grep -q 'startup cancelled' "$work/error"
+    [ ! -e "/proc/$child" ] && [ ! -s "$work/stdout" ] && [ ! -s "$work/audit-$sig" ] || exit 1
+    echo "termination: $sig during setup, exit $code, no workload, reaped: OK"
+done
+[ -z "$(find "$work" -name .branch)" ]
+if grep -Fq "$work/" /proc/self/mountinfo; then exit 1; fi
