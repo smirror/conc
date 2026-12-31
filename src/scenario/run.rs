@@ -2,6 +2,7 @@
 //! in this (possibly multithreaded) coordinator: it changes cwd and signals.
 use super::{checks, invalid, Case, Suite};
 use crate::artifact::digest;
+use crate::report::{Execution, TimedTrial, Trial};
 use crate::trials::{defer_signals, uninterrupted};
 mod supervise;
 use serde::Serialize;
@@ -259,10 +260,9 @@ fn inspect_result(
     code: i32,
 ) -> io::Result<Value> {
     let stdout = dir.join("stdout");
-    let stderr = dir.join("stderr");
-    let mut matched = code == i32::from(case.expect.exit);
-    let mut report =
-        json!({"exit":code,"stdout_sha256":digest(&stdout)?,"stderr_sha256":digest(&stderr)?});
+    let mut matched = true;
+    let execution = Execution::collect(dir, code, None)?;
+    let mut report = json!(execution);
     if let Err(err) = inspect(work, &mut report) {
         report["inspection_error"] = err.to_string().into();
     }
@@ -302,7 +302,7 @@ fn inspect_result(
             matched &= effect.fired(&evidence, code as u8)?;
             report["termination"] = evidence;
         }
-        if matches!(code, 125..=127) {
+        if execution.reserved_status() {
             report["executed"] = true.into();
         }
     }
@@ -328,8 +328,8 @@ fn inspect_result(
         if replay.is_none() {
             report["trace_sha256"] = digest(&dir.join("trace.json"))?.into();
         }
-    } else if let Some(want) = &case.expect.stdout {
-        matched &= fs::read(&stdout)? == want.as_bytes();
+    } else {
+        matched &= case.expect.matches_command(code, &stdout)?;
     }
     if report.get("inspection_error").is_some() {
         report["matched"] = false.into();
@@ -397,20 +397,30 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
             batch.push(item.and_then(|(trial, dir, id, i, start, end)| {
                 let case = &suite.cases[i % suite.cases.len()];
                 let matched = finish(trial, &dir, case, None, &sweep)?;
-                let mut row = json!({"id":id,"matched":matched,"start_us":start,"end_us":end});
-                row["origin"] = json!(origins[i % suite.cases.len()]);
-                if case.monitor && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified") {
-                    row["samples_sha256"] = digest(&dir.join("samples.json"))?.into();
-                }
-                if case.audit {
-                    row["audit_sha256"] = digest(&dir.join("audit.json"))?.into();
-                }
-                Ok(row)
+                let sampled =
+                    case.monitor && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified");
+                let trial = Trial {
+                    id,
+                    matched,
+                    origin: Some(origins[i % suite.cases.len()].clone()),
+                    samples_sha256: sampled
+                        .then(|| digest(&dir.join("samples.json")))
+                        .transpose()?,
+                    audit_sha256: case
+                        .audit
+                        .then(|| digest(&dir.join("audit.json")))
+                        .transpose()?,
+                };
+                Ok(TimedTrial {
+                    trial,
+                    start_us: start,
+                    end_us: end,
+                })
             }));
         }
         let batch = batch.into_iter().collect::<io::Result<Vec<_>>>()?;
         uninterrupted()?;
-        ok &= batch.iter().all(|r| r["matched"] == true);
+        ok &= batch.iter().all(|row| row.trial.matched);
         results.extend(batch);
     }
     let summary = json!({"format_version":super::FORMAT_VERSION,"case_count":suite.cases.len(),"matched":ok,"trials":results});

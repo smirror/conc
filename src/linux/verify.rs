@@ -1,4 +1,4 @@
-use crate::Run;
+use crate::{decision::Decision, Run};
 use serde::Serialize;
 use std::{
     fs, io,
@@ -17,17 +17,11 @@ struct Observation {
 
 impl Observation {
     fn new(key: &str, requested: &str, result: io::Result<(String, PathBuf)>) -> Self {
-        let (observed, source, status) = match result {
-            Ok((value, source)) => {
-                let status = if value == requested {
-                    "match"
-                } else {
-                    "different"
-                };
-                (Some(value), source.display().to_string(), status)
-            }
-            Err(e) => (None, e.to_string(), "unknown"),
+        let (observed, source) = match result {
+            Ok((value, source)) => (Some(value), source.display().to_string()),
+            Err(e) => (None, e.to_string()),
         };
+        let status = Decision::compare(requested, observed.as_deref()).audit_status();
         Self {
             property: key.into(),
             requested: requested.into(),
