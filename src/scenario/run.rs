@@ -2,7 +2,8 @@
 //! in this (possibly multithreaded) coordinator: it changes cwd and signals.
 use super::{checks, invalid, Case, Suite};
 use crate::artifact::digest;
-use crate::trials::{branch, defer_signals, uninterrupted};
+use crate::trials::{defer_signals, uninterrupted};
+mod supervise;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -48,31 +49,81 @@ fn load(dir: &Path) -> io::Result<Value> {
         dir.join("result.json"),
     )?)?)
 }
-fn trial(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<bool> {
+struct Pending {
+    outcome: io::Result<supervise::Outcome>,
+}
+
+impl Pending {
+    fn failed(&self) -> bool {
+        !self.outcome.as_ref().is_ok_and(|o| o.status.is_ok())
+    }
+}
+
+fn launch(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<Pending> {
     save(dir.join("case.json"), case)?;
     save(dir.join("config.json"), &case.config)?;
     let work = dir.join(".branch");
-    branch("create", &[base, &work])?;
-    let result = execute(&work, dir, case, replay);
-    let cleanup = crate::branch::cli(vec!["discard".into(), work.into()]);
+    crate::branch::create_overlay(base, &work)?;
+    // After creation even a launch error must pass through finish().
+    Ok(Pending {
+        outcome: execute(&work, dir, case, replay),
+    })
+}
+
+fn finish(
+    pending: Pending,
+    dir: &Path,
+    case: &Case,
+    replay: Option<&Path>,
+    sweep: &io::Result<bool>,
+) -> io::Result<bool> {
+    let work = dir.join(".branch");
+    let mut cleanup_errors = Vec::new();
+    if let Err(err) = sweep {
+        cleanup_errors.push(format!("batch recovery: {err}"));
+    }
+    let result = pending.outcome.and_then(|outcome| {
+        if let Err(err) = outcome
+            .recovery
+            .and_then(|g| g.map_or(Ok(()), |g| g.remove()))
+        {
+            cleanup_errors.push(format!("supervisor cgroup: {err}"));
+        }
+        let code = outcome.status.map_err(io::Error::other)?;
+        if !cleanup_errors.is_empty() {
+            return Err(io::Error::other("cannot confirm trial cleanup"));
+        }
+        if matches!(sweep, Ok(true)) {
+            return Err(io::Error::other("supervisor left an unexpected child"));
+        }
+        inspect_result(&work, dir, case, replay, code)
+    });
+    if sweep.is_err() {
+        // A child may still be using its own view of this mount. Neither an
+        // unmount in our namespace nor a supervisor exit proves quiescence.
+        cleanup_errors.push("branch retained: child exit unconfirmed".into());
+    } else if let Err(err) = crate::branch::cli(vec!["discard".into(), work.into()]) {
+        cleanup_errors.push(format!("branch discard: {err}"));
+    }
     let mut report = match result {
         Ok(report) => report,
         Err(err) => json!({"trial_error":err.to_string()}),
     };
     if report.get("inspection_error").is_some()
         || report.get("trial_error").is_some()
-        || cleanup.is_err()
+        || !cleanup_errors.is_empty()
     {
         report["matched"] = false.into();
-        report["cleanup_ok"] = cleanup.is_ok().into();
+        report["cleanup_ok"] = cleanup_errors.is_empty().into();
         let mut message = report["inspection_error"]
             .as_str()
             .or_else(|| report["trial_error"].as_str())
             .unwrap_or("trial completed")
             .to_owned();
-        if let Err(err) = cleanup {
-            report["cleanup_error"] = err.to_string().into();
-            message.push_str(&format!("; branch discard: {err}"));
+        if !cleanup_errors.is_empty() {
+            let detail = cleanup_errors.join("; ");
+            message.push_str(&format!("; {detail}"));
+            report["cleanup_error"] = detail.into();
         } else {
             message.push_str("; branch discarded");
         }
@@ -85,20 +136,40 @@ fn trial(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Res
     Ok(report["matched"] == true)
 }
 
+#[test]
+fn failed_batch_recovery_retains_workspace() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("tera-retain-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let work = dir.join(".branch");
+    fs::create_dir(&work)?;
+    let case: Case = serde_json::from_str(
+        r#"{"command":["/test"],"config":{"timeout_ms":100},"expect":{"exit":0}}"#,
+    )?;
+    let pending = Pending {
+        outcome: Ok(supervise::Outcome {
+            status: Err("supervisor stopped".into()),
+            recovery: Ok(None),
+        }),
+    };
+    let sweep = Err(io::Error::other("reap deadline exceeded"));
+    let err = finish(pending, &dir, &case, None, &sweep).unwrap_err();
+    assert!(err.to_string().contains("branch retained"));
+    let report = load(&dir)?;
+    assert_eq!(report["trial_error"], "supervisor stopped");
+    assert_eq!(report["cleanup_ok"], false);
+    assert_eq!(report["matched"], false);
+    let detail = report["cleanup_error"].as_str().unwrap();
+    assert!(detail.contains("reap deadline") && !detail.contains("branch discard"));
+    assert!(work.is_dir() && !dir.join("summary.json").exists());
+    fs::remove_dir(work)?;
+    fs::remove_file(dir.join("result.json"))?;
+    fs::remove_dir(dir)
+}
+
 fn inspect(work: &Path, report: &mut Value) -> io::Result<()> {
     // Capture the diff diagnostic for the trial, not just the coordinator's stderr.
-    let output = Command::new("/proc/self/exe")
-        .args(["branch", "diff"])
-        .arg(work)
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "branch diff failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let changes: Value = serde_json::from_slice(&output.stdout)?;
+    let changes = crate::branch::changes(work)
+        .map_err(|err| io::Error::other(format!("branch diff failed: {err}")))?;
     // The same path may have changed in two branches but contain different bytes.
     let mut files = serde_json::Map::new();
     for (name, kind) in changes
@@ -125,7 +196,12 @@ fn inspect(work: &Path, report: &mut Value) -> io::Result<()> {
     Ok(())
 }
 
-fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<Value> {
+fn execute(
+    work: &Path,
+    dir: &Path,
+    case: &Case,
+    replay: Option<&Path>,
+) -> io::Result<supervise::Outcome> {
     let mut cmd = Command::new("/proc/self/exe");
     let mode = match (case.record.is_some(), replay) {
         (_, Some(_)) => "replay",
@@ -169,14 +245,21 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     }
     let stdout = dir.join("stdout");
     let stderr = dir.join("stderr");
-    let status = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(File::create_new(&stdout)?)
-        .stderr(File::create_new(&stderr)?)
-        .status()?;
-    let code = status
-        .code()
-        .ok_or_else(|| io::Error::other("supervisor killed"))?;
+        .stderr(File::create_new(&stderr)?);
+    supervise::execute(&mut cmd, &case.config, mode != "run")
+}
+
+fn inspect_result(
+    work: &Path,
+    dir: &Path,
+    case: &Case,
+    replay: Option<&Path>,
+    code: i32,
+) -> io::Result<Value> {
+    let stdout = dir.join("stdout");
+    let stderr = dir.join("stderr");
     let mut matched = code == i32::from(case.expect.exit);
     let mut report =
         json!({"exit":code,"stdout_sha256":digest(&stdout)?,"stderr_sha256":digest(&stderr)?});
@@ -194,7 +277,7 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
             return Ok(report);
         }
     }
-    if mode == "run" {
+    if case.record.is_none() && replay.is_none() {
         // A supervisor status alone is ambiguous, especially 125..127. Only a
         // successful exec and subsequent reap produce the observation file.
         let path = if case.termination.is_some() {
@@ -261,51 +344,71 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     Ok(report)
 }
 
+// A stopped supervisor normally leaves waitable children. If every worker
+// instead claimed success, an adopted child contradicts that evidence. Fail
+// the batch even after a successful sweep; don't misreport a cleanup error.
+fn sweep(failed: bool) -> io::Result<bool> {
+    Ok(supervise::finish_batch()? && !failed)
+}
+
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
     let total = suite.count * suite.cases.len();
     let origins =
         crate::provenance::origins(base, suite.cases.iter().map(|c| c.command[0].as_str()))?;
     defer_signals()?;
+    supervise::prepare()?;
     let out = new_report(base, out)?;
     let started = Instant::now();
     let mut results = Vec::new();
     let mut ok = true;
     for first in (0..total).step_by(suite.parallel) {
         uninterrupted()?;
-        let batch = thread::scope(|scope| -> io::Result<Vec<_>> {
+        let pending = thread::scope(|scope| {
             let mut workers = Vec::new();
             for i in first..total.min(first + suite.parallel) {
                 let id = format!("{:04}", i + 1);
                 let case = &suite.cases[i % suite.cases.len()];
-                let origin = &origins[i % suite.cases.len()];
                 let dir = out.join(&id);
                 let worker = move || -> io::Result<_> {
                     fs::create_dir(&dir)?;
                     let start = started.elapsed().as_micros();
-                    let matched = trial(base, &dir, case, None)?;
-                    let mut row = json!({"id":id,"matched":matched,"start_us":start,"end_us":started.elapsed().as_micros()});
-                    row["origin"] = json!(origin);
-                    if case.monitor
-                        && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified")
-                    {
-                        row["samples_sha256"] = digest(&dir.join("samples.json"))?.into();
-                    }
-                    if case.audit {
-                        row["audit_sha256"] = digest(&dir.join("audit.json"))?.into();
-                    }
-                    Ok(row)
+                    let trial = launch(base, &dir, case, None)?;
+                    Ok((trial, dir, id, i, start, started.elapsed().as_micros()))
                 };
-                workers.push(thread::Builder::new().spawn_scoped(scope, worker)?);
+                workers.push(thread::Builder::new().spawn_scoped(scope, worker));
             }
             workers
                 .into_iter()
                 .map(|w| {
-                    w.join()
+                    w?.join()
                         .map_err(|_| io::Error::other("trial worker panic"))?
                 })
-                .collect()
-        })?;
+                .collect::<Vec<_>>()
+        });
+        let failed = pending.iter().any(|item| match item {
+            Ok((trial, ..)) => trial.failed(),
+            Err(_) => true,
+        });
+        let sweep = sweep(failed);
+        // Finish every owned branch even if a peer failed or could not start.
+        let mut batch = Vec::new();
+        for item in pending {
+            batch.push(item.and_then(|(trial, dir, id, i, start, end)| {
+                let case = &suite.cases[i % suite.cases.len()];
+                let matched = finish(trial, &dir, case, None, &sweep)?;
+                let mut row = json!({"id":id,"matched":matched,"start_us":start,"end_us":end});
+                row["origin"] = json!(origins[i % suite.cases.len()]);
+                if case.monitor && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified") {
+                    row["samples_sha256"] = digest(&dir.join("samples.json"))?.into();
+                }
+                if case.audit {
+                    row["audit_sha256"] = digest(&dir.join("audit.json"))?.into();
+                }
+                Ok(row)
+            }));
+        }
+        let batch = batch.into_iter().collect::<io::Result<Vec<_>>>()?;
         uninterrupted()?;
         ok &= batch.iter().all(|r| r["matched"] == true);
         results.extend(batch);
@@ -338,8 +441,11 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
             }
             let base = fs::canonicalize(base)?;
             defer_signals()?;
+            supervise::prepare()?;
             let dest = new_report(&base, out)?;
-            let matched = trial(&base, &dest, &case, Some(&from))?;
+            let pending = launch(&base, &dest, &case, Some(&from))?;
+            let sweep = sweep(pending.failed());
+            let matched = finish(pending, &dest, &case, Some(&from), &sweep)?;
             uninterrupted()?;
             println!("{}", load(&dest)?);
             Ok(u8::from(!matched))

@@ -2,7 +2,7 @@ use crate::plan::Limits;
 use std::{
     fs::{self, File},
     io,
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -77,7 +77,9 @@ fn delegated_limits_stay_under_caller() {
     ));
 }
 
-pub(super) struct Group(pub(super) PathBuf);
+// Retain a directory reference throughout setup and teardown, not just
+// across clone. A supervising coordinator can pin the same identity.
+pub(super) struct Group(pub(super) PathBuf, File);
 
 impl Group {
     pub fn create(limits: &Limits) -> io::Result<Option<Self>> {
@@ -91,7 +93,10 @@ impl Group {
         let path = parent.join(format!("conc-{}", std::process::id()));
         fs::create_dir(&path)
             .map_err(|e| io::Error::other(format!("create {}: {e}", path.display())))?;
-        let group = Self(path);
+        let dir = File::open(&path).inspect_err(|_| {
+            let _ = fs::remove_dir(&path);
+        })?;
+        let group = Self(path, dir);
         for (key, value) in limits.controls() {
             let line = if key == "cpu.max" {
                 format!("{value} 100000")
@@ -124,7 +129,7 @@ impl Group {
     // would leave a window where the workload could run without its limits.
     pub fn attach(&self, args: &mut libc::clone_args) -> io::Result<File> {
         const CLONE_INTO_CGROUP: u64 = 1 << 33;
-        let dir = File::open(&self.0)?;
+        let dir = self.1.try_clone()?;
         verify_parent(&dir, &self.0)?;
         args.flags |= CLONE_INTO_CGROUP;
         args.cgroup = dir.as_raw_fd() as u64;
@@ -134,7 +139,15 @@ impl Group {
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_dir(&self.0) {
+        let remove = || {
+            let owned = self.1.metadata()?;
+            let current = self.0.symlink_metadata()?;
+            if (current.dev(), current.ino()) != (owned.dev(), owned.ino()) {
+                return Err(io::Error::other("cgroup identity changed"));
+            }
+            fs::remove_dir(&self.0)
+        };
+        if let Err(e) = remove() {
             eprintln!("conc: remove {}: {e}", self.0.display());
         }
     }

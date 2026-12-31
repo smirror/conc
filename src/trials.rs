@@ -9,7 +9,6 @@ use std::{
     fs, io,
     os::unix::fs::{chown, DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
-    process::{Command, Stdio},
     time::Instant,
 };
 
@@ -62,6 +61,13 @@ pub(super) fn defer_signals() -> io::Result<()> {
         if libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) == -1 {
             return Err(io::Error::last_os_error());
         }
+        // Background jobs may inherit ignored INT/QUIT. Reset dispositions
+        // while blocked, before starting any coordinator worker threads.
+        for signal in SIGNALS {
+            if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+        }
     }
     Ok(())
 }
@@ -83,19 +89,6 @@ pub(super) fn uninterrupted() -> io::Result<()> {
     Ok(())
 }
 
-// Capture the branch CLI's JSON without redirecting this process's stdout.
-pub(super) fn branch(op: &str, args: &[&Path]) -> io::Result<Vec<u8>> {
-    let output = Command::new("/proc/self/exe")
-        .args(["branch", op])
-        .args(args)
-        .stderr(Stdio::inherit())
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!("branch {op} failed")));
-    }
-    Ok(output.stdout)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Task {
     Save,
@@ -108,7 +101,7 @@ fn suite(base: &Path, out: &Path) -> io::Result<()> {
     let trial = |task| {
         uninterrupted()?;
         let work = out.join(".work");
-        branch("create", &[base, &work])?;
+        crate::branch::create_overlay(base, &work)?;
         let result = run(task, &work, out);
         // Discard has no output and must not depend on spawning another process.
         crate::branch::cli(vec!["discard".into(), work.into()])?;
@@ -215,7 +208,7 @@ fn run(task: Task, work: &Path, out: &Path) -> io::Result<Value> {
             "unverified or unexpected {outcome} result (exit {code})"
         )));
     }
-    let diff: Value = serde_json::from_slice(&branch("diff", &[work])?)?;
+    let diff = crate::branch::changes(work)?;
     let want = match task {
         Task::Save => json!({"data/attempt":"added", "data/value":"modified"}),
         Task::Fail | Task::Replay => json!({"data/attempt":"added"}),

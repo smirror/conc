@@ -17,16 +17,13 @@ const STATE: &str = ".conc-branch.json";
 
 pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
     match args.as_slice() {
-        [op, base, dir] if op == "create" => create(base, dir, false)?,
-        [op, flag, base, dir] if op == "create" && flag == "--copy" => create(base, dir, true)?,
-        [op, dir] if op == "diff" || op == "discard" => {
+        [op, base, dir] if op == "create" => create_cli(base, dir, false)?,
+        [op, flag, base, dir] if op == "create" && flag == "--copy" => create_cli(base, dir, true)?,
+        [op, dir] if op == "diff" => println!("{}", serde_json::to_string(&diff(dir)?)?),
+        [op, dir] if op == "discard" => {
             let dir = workspace(dir)?;
-            let (branch, mounted) = Branch::open(&dir, op == "discard")?;
-            if op == "diff" {
-                branch.diff(&dir)?;
-            } else {
-                branch.discard(&dir, mounted)?;
-            }
+            let (branch, mounted) = Branch::open(&dir, true)?;
+            branch.discard(&dir, mounted)?;
         }
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
         _ => {
@@ -99,8 +96,29 @@ struct Overlay {
     work: Id,
 }
 
-fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<()> {
+pub(crate) fn create_overlay(base: &Path, work: &Path) -> io::Result<()> {
+    create(base.as_os_str(), work.as_os_str(), false).map(|_| ())
+}
+
+pub(crate) fn changes(work: &Path) -> io::Result<serde_json::Value> {
+    Ok(serde_json::to_value(diff(work.as_os_str())?)?)
+}
+
+fn diff(work: &OsStr) -> io::Result<BTreeMap<PathBuf, &'static str>> {
+    let dir = workspace(work)?;
+    let (branch, _) = Branch::open(&dir, false)?;
+    branch.diff(&dir)
+}
+
+fn create_cli(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<()> {
     let start = Instant::now();
+    let merged = create(base, arg, copy)?;
+    let prepare_ns = start.elapsed().as_nanos() as u64;
+    println!("{}", json!({"merged": merged, "prepare_ns": prepare_ns}));
+    Ok(())
+}
+
+fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<PathBuf> {
     let base = fs::canonicalize(base)?;
     let lower = directory(&base)?;
     mount_path(&base)?;
@@ -156,9 +174,7 @@ fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<()> {
         fs::remove_dir_all(&dir)?;
         return Err(err);
     }
-    let prepare_ns = start.elapsed().as_nanos() as u64;
-    println!("{}", json!({"merged": merged, "prepare_ns": prepare_ns}));
-    Ok(())
+    Ok(merged)
 }
 
 fn mount(base: &Path, dir: &Path) -> io::Result<()> {
@@ -301,7 +317,7 @@ impl Branch {
         fs::remove_dir(dir)
     }
 
-    fn diff(&self, dir: &Path) -> io::Result<()> {
+    fn diff(&self, dir: &Path) -> io::Result<BTreeMap<PathBuf, &'static str>> {
         if directory(&self.base)? != self.lower {
             return Err(io::Error::other("base changed"));
         }
@@ -332,8 +348,7 @@ impl Branch {
         if changes.keys().any(|path| path.to_str().is_none()) {
             return Err(io::Error::other("non-UTF-8 filename in branch diff"));
         }
-        println!("{}", serde_json::to_string(&changes)?);
-        Ok(())
+        Ok(changes)
     }
 }
 

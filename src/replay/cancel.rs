@@ -4,13 +4,6 @@ use std::{fs, io, path::Path};
 
 pub(crate) fn prepare() -> io::Result<()> {
     crate::trials::defer_signals()?;
-    // A non-interactive shell may start background jobs with INT/QUIT ignored.
-    // SAFETY: the signals are blocked and the CLI owns their dispositions.
-    for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
-        if unsafe { libc::signal(signal, libc::SIG_DFL) } == libc::SIG_ERR {
-            return Err(io::Error::last_os_error());
-        }
-    }
     check()
 }
 
