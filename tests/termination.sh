@@ -153,7 +153,7 @@ cat > "$work/single" <<'JSON'
 JSON
 sed 's/"count":1,"parallel":1/"count":2,"parallel":2/;s/"sh","-c"/"setsid","\/bin\/busybox","sh","-c"/' "$work/single" > "$work/pair"
 # The uninterrupted single-worker retry confirms a voluntary target exit 127.
-sed -i 's/sleep 0.5"/sleep 0.5; exit 127"/;s/"exit":0/"exit":127/' "$work/single"
+sed -i 's/sleep 0.5"/sleep 0.5; exit 127"/' "$work/single"
 stop_confirmed() {
     kill -STOP "$1"
     i=0
@@ -223,6 +223,17 @@ stopped_trial() (
     if [ "$sig" = STOP ]; then
         grep -q '"matched":true' "$out/0002/result.json"
         grep -q '"exit":0' "$out/0002/result.json"
+        journal "$out" 1 false
+        for artifact in stdout stderr config.json; do
+            cp -a "$out" "$work/damaged-$artifact"
+            printf x >> "$work/damaged-$artifact/0002/$artifact"
+            for action in inspect export; do
+                set -- "$action" "$work/damaged-$artifact"
+                if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
+                code=0; "$tera" "$@" > "$work/partial" 2> "$work/error" || code=$?
+                [ "$code" = 2 ] && [ ! -s "$work/partial" ] || exit 1
+            done
+        done
     else
         grep -q '"trial_error":"[^"]*trials interrupted' "$result"
         journal "$out" 1 false
@@ -239,7 +250,8 @@ for sig in STOP TERM INT; do
     out=$work/stopped-$sig
     stopped_trial
     retry=$work/retry-$sig
-    run test "$base" "$suite" "$retry" > /dev/null
+    code=0; run test "$base" "$suite" "$retry" > /dev/null || code=$?
+    if [ "$sig" = STOP ]; then [ "$code" = 0 ]; else [ "$code" = 1 ]; fi
     run compare "$retry" "$retry" | grep -q '"equal":true'
     scenario_clean "$retry"
 done

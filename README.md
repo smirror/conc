@@ -31,6 +31,8 @@ cargo build --locked
 
 ### 3. 結果を比較する
 
+1 回の実行を調べるには `tera inspect REPORT`、同じイベントを 1 行ずつ取り出すには `tera export REPORT --format jsonl` を使います。[実行記録の読み方と終了値](docs/execution-records.md)を参照してください。
+
 | 調べたいこと | コマンド |
 |---|---|
 | 実行中に親の制約などで CPU・メモリ・PID の上限が要求値と異なっていなかったか | [tera scenario limits REPORT](docs/scenarios.md#実行中の実効上限を検査するm26) |

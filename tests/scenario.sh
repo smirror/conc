@@ -600,18 +600,19 @@ journal_hashes() (
 )
 journal_hashes > "$work/journal-before"
 "$conc" inspect "$journal" > "$work/view" 2> "$work/view-err"
-"$conc" export "$journal" --format jsonl > "$work/events" 2> "$work/export-err"
+jsonl=$work/journal.jsonl
+"$conc" export "$journal" --format jsonl > "$jsonl" 2> "$work/export-err"
 [ ! -s "$work/view-err" ] && [ ! -s "$work/export-err" ] || exit 1
-if grep -Fq tera-journal-canary-46 "$work/view" "$work/events"; then exit 1; fi
+if grep -Fq tera-journal-canary-46 "$work/view" "$jsonl"; then exit 1; fi
 [ "$(wc -l < "$work/view")" -eq 1 ]
 grep -Fq '"format_version":1' "$work/view"
 sed 's/"events":\[.*\]//g' "$work/view" | grep -Fq "\"run_id\":\"$run_id\""
 grep -Fq '"complete":true' "$work/view"
-[ "$(wc -l < "$work/events")" -eq 8 ]
+[ "$(wc -l < "$jsonl")" -eq 8 ]
 seq=0; events=''
 for stage in prepare enforce observe execute stop check record cleanup; do
     seq=$((seq + 1))
-    event=$(sed -n "${seq}p" "$work/events")
+    event=$(sed -n "${seq}p" "$jsonl")
     echo "$event" | grep -Eq "\"seq\":$seq[,}]"
     echo "$event" | grep -Fq "\"stage\":\"$stage\""
     echo "$event" | grep -Fq '"trial_id":"0001"'
@@ -625,9 +626,15 @@ journal_hashes | cmp - "$work/journal-before"
 "$conc" export "$work/missed" --format jsonl >/dev/null
 broken=$work/journal-broken
 cp -a "$journal" "$broken"
-for damage in corrupt missing; do
+for damage in swapped corrupt missing; do
     case "$damage" in
-        corrupt) printf x >> "$broken/0001/events.json" ;;
+        swapped)
+            cp "$work/journal-again/summary.json" "$broken/summary.json"
+            # Timing usually differs; ensure a distinct but valid serialization.
+            printf '\n' >> "$broken/summary.json" ;;
+        corrupt)
+            cp "$journal/summary.json" "$broken/summary.json"
+            printf x >> "$broken/0001/events.json" ;;
         missing) rm "$broken/0001/events.json" ;;
     esac
     for action in inspect export; do

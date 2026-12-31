@@ -1,4 +1,4 @@
-//! Host-only inspection and JSONL export of completed scenario reports.
+//! Offline inspection and JSONL export of fixed scenario reports.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
@@ -99,7 +99,7 @@ impl Report {
             assert!(!text.contains("private-"));
             assert!(!text.contains(self.0.file_name().unwrap().to_str().unwrap()));
         }
-        if code == 0 {
+        if code != 2 {
             assert!(stderr.is_empty());
         } else {
             assert!(stdout.is_empty());
@@ -115,12 +115,21 @@ fn completed_legacy_reports_export_the_inspected_events_even_on_mismatch() {
     for version in [None, Some(1), Some(2), Some(3)] {
         for matched in [true, false] {
             let report = Report::new("completed", version, matched);
+            if version == Some(1) {
+                let path = report.0.join("0001/case.json");
+                let mut case: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                case["expect"]["fired_count"] = Value::Null;
+                fs::write(path, case.to_string()).unwrap();
+            }
             let view: Value = serde_json::from_str(&report.read("inspect", 0)).unwrap();
             assert_eq!(view["format_version"], 1);
             assert_eq!(view.get("run_id"), Some(&Value::Null));
             assert_eq!(view["complete"], true);
             let events = view["events"].as_array().unwrap();
-            assert!(!events.is_empty());
+            assert_eq!(events.len(), 8);
+            assert_eq!(events[3]["outcome"], "unknown");
+            assert_eq!(events[5]["outcome"], if matched { "ok" } else { "failed" });
+            assert_eq!(events[7]["missing"], "legacy_or_missing");
             for (i, event) in events.iter().enumerate() {
                 assert_eq!(event["seq"], i + 1);
                 assert_eq!(event.get("run_id"), Some(&Value::Null));
@@ -141,9 +150,125 @@ fn completed_legacy_reports_export_the_inspected_events_even_on_mismatch() {
     }
 }
 
+// Build an independent wire fixture, not a round-trip through the producer.
+const RUN: &str = "000102030405060708090a0b0c0d0e0f";
+
+fn fixed(report: &Report, damage: &str) {
+    let root = &report.0;
+    let dir = root.join("0001");
+    let mut header = json!({"format_version":1,"run_id":RUN,"trial_count":1});
+    let mut rows: Vec<_> = [
+        ("prepare","environment","supervisor","trial"),
+        ("enforce","enforcement","supervisor","launch_audit"),
+        ("observe","observer","target","resource_samples"),
+        ("execute","scenario","target","execution"),
+        ("stop","scenario","target","termination"),
+        ("check","checker","supervisor","expectations"),
+        ("record","scenario","supervisor","trial_result"),
+    ].into_iter().enumerate().map(|(i,(stage,source,subject,coverage))| {
+        let mut row=json!({"format_version":1,"run_id":RUN,"seq":i+1,"trial_id":"0001","stage":stage,"source":source,"subject":subject,"coverage":coverage,"outcome":"ok","missing":null});
+        if i==1 || i==2 {row["outcome"]="not_requested".into();row["missing"]="not_requested".into();}
+        if i==4 {row["exit"]=0.into();}
+        row
+    }).collect();
+    let mut end = json!({"format_version":1,"run_id":RUN,"complete":true,"trials":[{"trial_id":"0001","matched":true,"cleanup_ok":true}]});
+    let mut stop = json!({"signal":null,"timed_out":false,"oom_kill":null,"injected":false});
+    match damage {
+        "none" | "truncated" => (),
+        "version" => header["format_version"] = 2.into(),
+        "seq" => rows[3]["seq"] = 3.into(),
+        "order" => rows.swap(0, 1),
+        "client" => rows[3]["subject"] = "test_client".into(),
+        "extra" => rows[2]["private-secret"] = "private-response".into(),
+        "other_run" => rows[0]["run_id"] = "a".repeat(32).into(),
+        "different_exit" => rows[4]["exit"] = 1.into(),
+        "stop" => stop["signal"] = 9.into(),
+        "cleanup" => {
+            fs::remove_file(root.join("summary.json")).unwrap();
+            end["complete"] = false.into();
+            end["trials"][0]["cleanup_ok"] = false.into();
+            let path = dir.join("result.json");
+            let mut result: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            result["cleanup_ok"] = false.into();
+            result["matched"] = false.into();
+            result["cleanup_error"] = "private-path".into();
+            fs::write(path, result.to_string()).unwrap();
+        }
+        _ => unreachable!(),
+    }
+    fs::write(root.join("run.json"), header.to_string()).unwrap();
+    fs::write(dir.join("execution.json"), stop.to_string()).unwrap();
+    fs::write(dir.join("events.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+    // Recompute digests even for semantic corruption. A matching checksum
+    // alone must not allow a reordered or fabricated fact to be displayed.
+    for name in ["case", "result", "events"] {
+        end["trials"][0][format!("{name}_sha256")] =
+            hash(&fs::read_to_string(dir.join(format!("{name}.json"))).unwrap()).into();
+    }
+    end["summary_sha256"] = if damage == "cleanup" {
+        Value::Null
+    } else {
+        hash(&fs::read_to_string(root.join("summary.json")).unwrap()).into()
+    };
+    let mut text = end.to_string();
+    if damage == "truncated" {
+        text.pop();
+    }
+    fs::write(root.join("run-end.json"), text).unwrap();
+}
+
+#[test]
+fn current_views_preserve_facts_on_cleanup_failure_and_reject_invalid_transitions() {
+    for damage in [
+        "none",
+        "cleanup",
+        "version",
+        "seq",
+        "order",
+        "client",
+        "extra",
+        "other_run",
+        "different_exit",
+        "stop",
+        "truncated",
+    ] {
+        let report = Report::new("fixed", Some(3), true);
+        fixed(&report, damage);
+        let code = match damage {
+            "none" => 0,
+            "cleanup" => 1,
+            _ => 2,
+        };
+        let inspected = report.read("inspect", code);
+        let lines = report.read("export", code);
+        if code == 2 {
+            continue;
+        }
+        let view: Value = serde_json::from_str(&inspected).unwrap();
+        let events: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(view["events"], json!(events));
+        assert_eq!(view["complete"], code == 0);
+        assert_eq!(events.len(), 8);
+        assert_eq!(events[4]["exit"], 0);
+        assert_eq!(events[5]["outcome"], "ok");
+        assert_eq!(events[7]["outcome"], if code == 0 { "ok" } else { "error" });
+    }
+}
+
 #[test]
 fn invalid_reports_emit_no_partial_journal_or_private_details() {
-    for problem in ["unknown", "malformed", "inconsistent", "missing"] {
+    for problem in [
+        "unknown",
+        "malformed",
+        "inconsistent",
+        "missing",
+        "trial_error",
+        "inspection_error",
+        "cleanup_ok",
+    ] {
         let report = Report::new(problem, Some(3), true);
         let path = report.0.join("summary.json");
         let mut summary: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -152,6 +277,16 @@ fn invalid_reports_emit_no_partial_journal_or_private_details() {
             "malformed" => fs::write(report.0.join("0001/case.json"), "{").unwrap(),
             "inconsistent" => summary["matched"] = false.into(),
             "missing" => fs::remove_file(report.0.join("0001/result.json")).unwrap(),
+            "trial_error" | "inspection_error" | "cleanup_ok" => {
+                let file = report.0.join("0001/result.json");
+                let mut result: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                result[problem] = if problem == "cleanup_ok" {
+                    false.into()
+                } else {
+                    "private-message".into()
+                };
+                fs::write(file, result.to_string()).unwrap();
+            }
             _ => unreachable!(),
         }
         fs::write(path, summary.to_string()).unwrap();

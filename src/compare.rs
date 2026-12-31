@@ -36,9 +36,25 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err(invalid("expected a real trial directory"));
     }
+    let result = read_json(&dir.join("result.json"))?;
+    validate_trial(dir, trial, base, result)
+}
+
+// Revalidate a finalized peer even when another trial prevented publication
+// of summary.json. The journal supplies its pre-cleanup verdict, not an Origin.
+pub(crate) fn journal_peer(dir: &Path, trial: &Trial, result: Value) -> io::Result<(Value, Value)> {
+    let entry = validate_trial(dir, trial, &mut ReportBase::default(), result)?;
+    Ok((entry.case, entry.result))
+}
+
+fn validate_trial(
+    dir: &Path,
+    trial: &Trial,
+    base: &mut ReportBase,
+    mut result: Value,
+) -> io::Result<Entry> {
     let read = |name: &str| read_json::<Value>(&dir.join(name));
     let mut case = read("case.json")?;
-    let mut result = read("result.json")?;
     if !case["command"]
         .as_array()
         .is_some_and(|args| !args.is_empty() && args.iter().all(Value::is_string))

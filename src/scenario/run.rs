@@ -382,7 +382,7 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let out = new_report(base, out)?;
     let mut journal = Journal::start(&out, total)?;
     let result = run_suite(base, &suite, &out, &origins, &mut journal);
-    let sealed = journal.finish(&out, result.is_ok());
+    let sealed = journal.finish(&out, result.as_ref().ok().map(|(summary, _)| summary));
     let (summary, ok) = match (result, sealed) {
         (Ok(summary), Ok(())) => summary,
         (Err(primary), Err(extra)) => {

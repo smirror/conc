@@ -51,22 +51,37 @@ impl Journal {
             events_sha256,
             cleanup_ok,
             matched,
+            samples_sha256: None,
+            audit_sha256: None,
             case_sha256: String::new(),
             result_sha256: String::new(),
         });
     }
 
-    pub(crate) fn finish(mut self, root: &Path, complete: bool) -> io::Result<()> {
+    pub(crate) fn finish(mut self, root: &Path, summary: Option<&Value>) -> io::Result<()> {
+        let complete = summary.is_some();
         // Bind the final artifacts even for failed batches without a summary.
         for receipt in &mut self.trials {
             let dir = root.join(&receipt.trial_id);
             receipt.case_sha256 = digest(&dir.join("case.json"))?;
             receipt.result_sha256 = digest(&dir.join("result.json"))?;
+            if !complete {
+                receipt.samples_sha256 = super::optional_digest(&dir.join("samples.json"))?;
+                receipt.audit_sha256 = super::optional_digest(&dir.join("audit.json"))?;
+            }
         }
         let end = End {
             format_version: VERSION,
             run_id: self.header.run_id.clone(),
             complete,
+            summary_sha256: summary
+                .map(|value| {
+                    use sha2::{Digest, Sha256};
+                    Ok::<_, io::Error>(crate::artifact::hex(&Sha256::digest(serde_json::to_vec(
+                        value,
+                    )?)))
+                })
+                .transpose()?,
             trials: self.trials,
         };
         // No finalized trials (e.g. cancellation before launch) leaves only a

@@ -21,9 +21,21 @@ struct Sample {
 }
 
 #[derive(Deserialize)]
-struct History {
-    samples: Vec<Sample>,
+struct History<S = Sample> {
+    samples: Vec<S>,
     truncated: bool,
+}
+
+// Only journal readers validate usage. The sampler records pids.max as a
+// requested ceiling, not as a process-count usage counter.
+#[derive(Deserialize)]
+struct JournalSample {
+    #[serde(flatten)]
+    sample: Sample,
+    cpu_usage_us: Option<u64>,
+    memory_bytes: Option<u64>,
+    rchar_bytes: Option<u64>,
+    wchar_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -155,8 +167,18 @@ pub(crate) fn journal_gap(
     }
     let config: Config = serde_json::from_value(case["config"].clone())
         .map_err(|_| invalid("invalid monitor configuration"))?;
-    let history: History = read_json(&dir.join("samples.json"))
+    let saved: History<JournalSample> = read_json(&dir.join("samples.json"))
         .map_err(|_| invalid("invalid resource sample history"))?;
+    let missing_usage = saved.samples.iter().any(|s| {
+        s.cpu_usage_us.is_none()
+            || s.memory_bytes.is_none()
+            || s.rchar_bytes.is_none()
+            || s.wchar_bytes.is_none()
+    });
+    let history = History {
+        samples: saved.samples.into_iter().map(|s| s.sample).collect(),
+        truncated: saved.truncated,
+    };
     let coverage = history.coverage()?;
     let mut missing = false;
     // Validate every requested ceiling even if a gap is already known.
@@ -169,6 +191,8 @@ pub(crate) fn journal_gap(
         Some("insufficient_samples")
     } else if missing {
         Some("missing_readings")
+    } else if missing_usage {
+        Some("missing_usage")
     } else {
         None
     })
@@ -245,10 +269,22 @@ mod tests {
             {"elapsed_us":0,"ceilings":{"pids.max":{"effective":"3","ancestor":true}}},
             {"elapsed_us":1,"ceilings":{"pids.max":{"effective":"4","ancestor":false}}}
         ]});
+        assert_eq!(check(&usage, &history)?, Some("missing_usage"));
+        for field in ["cpu_usage_us", "memory_bytes", "rchar_bytes", "wchar_bytes"] {
+            for sample in history["samples"].as_array_mut().unwrap() {
+                sample[field] = json!(0);
+            }
+        }
         assert_eq!(check(&case, &history)?, None);
+        assert_eq!(check(&usage, &history)?, None);
+        history["samples"][1]["wchar_bytes"] = json!("0");
+        assert!(check(&usage, &history).is_err());
+        // Comparison-only readers still ignore usage fields.
+        serde_json::from_value::<History>(history.clone())?;
+        history["samples"][1]["wchar_bytes"] = json!(null);
+        assert_eq!(check(&usage, &history)?, Some("missing_usage"));
         history["samples"][1]["ceilings"] = json!(null);
         assert_eq!(check(&case, &history)?, Some("missing_readings"));
-        assert_eq!(check(&usage, &history)?, None);
         history["samples"][1]["elapsed_us"] = json!(0);
         assert!(check(&usage, &history).is_err());
         history["samples"].as_array_mut().unwrap().pop();

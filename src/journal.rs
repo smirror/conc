@@ -32,6 +32,9 @@ struct Receipt {
     events_sha256: String,
     case_sha256: String,
     result_sha256: String,
+    // Failed batches cannot use the usual summary digests for these files.
+    audit_sha256: Option<String>,
+    samples_sha256: Option<String>,
     matched: bool,
     cleanup_ok: bool,
 }
@@ -42,6 +45,8 @@ struct End {
     format_version: u8,
     run_id: String,
     complete: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    summary_sha256: Option<String>,
     trials: Vec<Receipt>,
 }
 
@@ -60,6 +65,21 @@ fn invalid() -> io::Error {
     )
 }
 
+fn optional_digest(path: &Path) -> io::Result<Option<String>> {
+    present(path)?.then(|| digest(path)).transpose()
+}
+
+fn failure_marker(result: &Value) -> bool {
+    [
+        "trial_error",
+        "inspection_error",
+        "cleanup_error",
+        "cleanup_ok",
+    ]
+    .iter()
+    .any(|key| result.get(*key).is_some())
+}
+
 impl Header {
     fn validate(&self, end: &End) -> io::Result<()> {
         if self.format_version != VERSION
@@ -73,13 +93,17 @@ impl Header {
             || !(1..=256).contains(&self.trial_count)
             || end.trials.len() > self.trial_count
             || end.trials.is_empty()
+            || end.complete != end.summary_sha256.is_some()
             || (end.complete && end.trials.len() != self.trial_count)
         {
             return Err(invalid());
         }
         for (index, receipt) in end.trials.iter().enumerate() {
             if receipt.trial_id != format!("{:04}", index + 1)
-                || (end.complete && !receipt.cleanup_ok)
+                || (end.complete
+                    && (!receipt.cleanup_ok
+                        || receipt.samples_sha256.is_some()
+                        || receipt.audit_sha256.is_some()))
             {
                 return Err(invalid());
             }
@@ -95,7 +119,9 @@ fn legacy(root: &Path) -> io::Result<View> {
         .into_iter()
         .enumerate()
     {
-        if present(&root.join(format!("{:04}", index + 1)).join("events.json"))? {
+        if failure_marker(&result)
+            || present(&root.join(format!("{:04}", index + 1)).join("events.json"))?
+        {
             return Err(invalid());
         }
         let dir = root.join(format!("{:04}", index + 1));
@@ -119,7 +145,7 @@ fn read(root: &Path) -> io::Result<View> {
     let header: Header = store::load(&root.join("run.json"))?;
     let end: End = store::load(&root.join("run-end.json"))?;
     header.validate(&end)?;
-    if present(&root.join("summary.json"))? != end.complete {
+    if optional_digest(&root.join("summary.json"))? != end.summary_sha256 {
         return Err(invalid());
     }
     let mut completed = if end.complete {
@@ -146,20 +172,28 @@ fn read(root: &Path) -> io::Result<View> {
         {
             return Err(invalid());
         }
-        let (case, mut result) = if let Some(iter) = &mut completed {
+        let (mut case, mut result) = if let Some(iter) = &mut completed {
             iter.next().ok_or_else(invalid)?
         } else {
             // Failed batches have no comparable summary. They may still
             // contain a finalized prefix, including earlier successful peers.
             let case: Value = read_json(&dir.join("case.json"))?;
             let result: Value = read_json(&dir.join("result.json"))?;
+            let diagnostic = result
+                .get("trial_error")
+                .or_else(|| result.get("inspection_error"));
             if !case.is_object()
-                || !result.is_object()
                 || !result["matched"].is_boolean()
+                || optional_digest(&dir.join("samples.json"))? != receipt.samples_sha256
+                || optional_digest(&dir.join("audit.json"))? != receipt.audit_sha256
+                || diagnostic.is_some_and(|e| !e.is_string())
+                || (diagnostic.is_some() || !receipt.cleanup_ok)
+                    != result.get("cleanup_ok").is_some()
                 || result
                     .get("cleanup_ok")
                     .is_some_and(|ok| *ok != receipt.cleanup_ok)
-                || (!receipt.cleanup_ok && result["cleanup_ok"] != false)
+                || result.get("cleanup_error").is_some() == receipt.cleanup_ok
+                || (!receipt.cleanup_ok && !result["cleanup_error"].is_string())
             {
                 return Err(invalid());
             }
@@ -171,11 +205,21 @@ fn read(root: &Path) -> io::Result<View> {
             result.get("trial_error").is_some() || result.get("inspection_error").is_some();
         if result["matched"] != (receipt.matched && receipt.cleanup_ok)
             || (failed && (receipt.matched || end.complete))
-            || (end.complete && result.get("cleanup_ok").is_some())
+            || (end.complete && failure_marker(&result))
         {
             return Err(invalid());
         }
         result["matched"] = receipt.matched.into();
+        if !end.complete && !failed {
+            let trial = crate::report::Trial {
+                id: receipt.trial_id.clone(),
+                matched: receipt.matched,
+                origin: None,
+                audit_sha256: receipt.audit_sha256.clone(),
+                samples_sha256: receipt.samples_sha256.clone(),
+            };
+            (case, result) = crate::compare::journal_peer(&dir, &trial, result)?;
+        }
         let cleanup = if receipt.cleanup_ok {
             Outcome::Ok
         } else {
@@ -229,12 +273,15 @@ mod tests {
             case_sha256: "0".repeat(64),
             result_sha256: "0".repeat(64),
             matched: true,
+            audit_sha256: None,
+            samples_sha256: None,
             cleanup_ok: true,
         };
         let mut end = End {
             format_version: VERSION,
             run_id: header.run_id.clone(),
             complete: true,
+            summary_sha256: Some("0".repeat(64)),
             trials: vec![receipt(1), receipt(2)],
         };
         header.validate(&end).unwrap();
