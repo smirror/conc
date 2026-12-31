@@ -17,6 +17,7 @@ mod access;
 mod group;
 mod mounts;
 mod preflight;
+mod reap;
 mod sampling;
 mod service;
 mod startup;
@@ -158,34 +159,24 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         if let Err(err) = result {
             let timed_out = expired(deadline);
             drop(parent);
-            // SAFETY: only this supervisor reaps the child. Wait before the
-            // group guard removes its directory, even on an interrupted wait.
-            unsafe {
-                libc::kill(pid as _, libc::SIGKILL);
-                while libc::waitpid(pid as _, ptr::null_mut(), 0) == -1 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::Interrupted {
-                        return Err(e);
-                    }
-                }
+            let phase = if request.audit.is_some() {
+                "audit"
+            } else {
+                "startup"
+            };
+            let (code, diagnostic) = reap::startup_failure(
+                err,
+                startup.cancelled,
+                timed_out.then_some(phase),
+                pid as _,
+                reap::stop(pid as _),
+                evidence,
+            );
+            if let Some(code) = code {
+                eprintln!("tera: {diagnostic}");
+                return Ok(code);
             }
-            if let Some(file) = evidence {
-                file.set_len(0)?;
-            }
-            if let Some(signal) = startup.cancelled {
-                eprintln!("tera: startup cancelled by signal {signal}; reaped child {pid}");
-                return Ok(128 + signal as u8);
-            }
-            if timed_out {
-                let phase = if request.audit.is_some() {
-                    "audit"
-                } else {
-                    "startup"
-                };
-                eprintln!("tera: deadline exceeded during {phase}; reaped child {pid}");
-                return Ok(124);
-            }
-            return Err(err);
+            return Err(diagnostic);
         }
         result?
     };
@@ -456,28 +447,17 @@ fn supervise(
     pid: libc::pid_t,
     pidfd: &OwnedFd,
     signals: &libc::sigset_t,
-    mut deadline: Option<Instant>,
+    deadline: Option<Instant>,
     observation: &mut Observation,
     mut samples: Option<&mut sampling::Sampler<'_>>,
 ) -> io::Result<u8> {
-    loop {
+    let status = loop {
         let mut status = 0;
         // SAFETY: pid identifies our only child and status is writable.
         let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         check(result as _, "waitpid")?;
-        if result == pid {
-            if libc::WIFSIGNALED(status) {
-                observation.signal = Some(libc::WTERMSIG(status));
-            }
-            if observation.timed_out {
-                eprintln!("tera: deadline exceeded");
-                return Ok(124);
-            }
-            return Ok(if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status) as u8
-            } else {
-                128 + libc::WTERMSIG(status) as u8
-            });
+        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            break status;
         }
         let mut injecting = false;
         let sample_at = samples.as_mut().and_then(|s| s.tick(pid));
@@ -510,7 +490,6 @@ fn supervise(
                 Some(libc::EAGAIN) if wake.is_some() => {
                     if expired(deadline) {
                         observation.timed_out = true;
-                        deadline = None;
                     } else if expired(observation.kill_at) {
                         injecting = true;
                     } else {
@@ -538,5 +517,27 @@ fn supervise(
         if sent == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
             check(sent, "pidfd_send_signal")?;
         }
+        if signal == libc::SIGKILL {
+            let cause = if observation.timed_out {
+                "deadline exceeded"
+            } else {
+                "SIGKILL"
+            };
+            break reap::wait(pid, Instant::now() + reap::BUDGET).map_err(|err| {
+                io::Error::other(format!("{cause}; child {pid} cleanup failed: {err}"))
+            })?;
+        }
+    };
+    if libc::WIFSIGNALED(status) {
+        observation.signal = Some(libc::WTERMSIG(status));
     }
+    if observation.timed_out {
+        eprintln!("tera: deadline exceeded");
+        return Ok(124);
+    }
+    Ok(if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status) as u8
+    } else {
+        128 + libc::WTERMSIG(status) as u8
+    })
 }
