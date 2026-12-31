@@ -421,9 +421,8 @@ fn execute(
         request.env.push("TERA_REPLAY=1".into());
     }
     cancel::check()?;
-    let result = crate::execute(request);
+    let code = crate::execute(request)?;
     cancel::check()?;
-    let code = result?;
     let log = dir.join("events");
     let output = dir.join("stdout");
     regular(&log, MAX_TRACE)?;

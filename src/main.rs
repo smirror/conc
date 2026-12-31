@@ -22,6 +22,8 @@ mod audit;
 mod branch;
 #[cfg(target_os = "linux")]
 mod checkpoint;
+#[cfg(target_os = "linux")]
+mod children;
 mod compare;
 mod fault;
 #[cfg(target_os = "linux")]
@@ -237,7 +239,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
 }
 
 #[cfg(target_os = "linux")]
-use linux::{run, verify};
+use linux::{execute, run, verify};
 
 #[cfg(not(target_os = "linux"))]
 fn run(request: Run) -> io::Result<u8> {
@@ -251,36 +253,6 @@ fn verify(_: &Run, _: u32, _: bool) -> io::Result<u8> {
         io::ErrorKind::Unsupported,
         "Linux namespaces are required; run inside a Linux VM",
     ))
-}
-
-// The supervisor changes cwd and signal masks. Keep the recorder outside it.
-#[cfg(target_os = "linux")]
-fn execute(request: Run) -> io::Result<u8> {
-    // SAFETY: this CLI is single-threaded; the child never returns to the caller.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if pid == 0 {
-        let code = run(request).unwrap_or_else(|e| {
-            eprintln!("tera: {e}");
-            RUNTIME_ERROR
-        });
-        // SAFETY: exit only the forked supervisor, without flushing inherited streams.
-        unsafe { libc::_exit(code.into()) }
-    }
-    let mut status = 0;
-    // SAFETY: status is writable; pid is the supervisor we just created.
-    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
-    if !libc::WIFEXITED(status) {
-        return Err(io::Error::other("supervisor terminated by signal"));
-    }
-    Ok(libc::WEXITSTATUS(status) as u8)
 }
 
 fn main() -> ExitCode {

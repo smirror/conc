@@ -62,6 +62,8 @@ def stage(root, suites, upstream):
     stage_executables(root, result.stdout.splitlines())
     for suite in suites:
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
+    if {'stream', 'replay'}.intersection(suites):
+        shutil.copy(TESTS / 'stop-supervisor.inc', root / 'tests')
     if 'termination' in suites:
         shutil.copy(REPO / 'examples/termination.json', root / 'tests')
     if 'audit' in suites:

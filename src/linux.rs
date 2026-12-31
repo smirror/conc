@@ -18,10 +18,12 @@ mod group;
 mod mounts;
 mod preflight;
 mod reap;
+mod record;
 mod sampling;
 mod service;
 mod startup;
 mod verify;
+pub(crate) use record::execute;
 pub(crate) use verify::verify;
 
 fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
@@ -34,14 +36,18 @@ fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
 
 // This CLI stays single-threaded from startup through clone3 and exec.
 pub(super) fn run(request: Run) -> io::Result<u8> {
-    launch(request, None)
+    launch(request, None, None)
 }
 
 pub(crate) fn run_oci(request: Run, init: &crate::oci::Init<'_>) -> io::Result<u8> {
-    launch(request, Some(init))
+    launch(request, Some(init), None)
 }
 
-fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
+fn launch(
+    request: Run,
+    init: Option<&crate::oci::Init<'_>>,
+    recorder_group: Option<&group::Group>,
+) -> io::Result<u8> {
     request.config.validate_audit(request.audit.is_some())?;
     // Validate the directory we entered, not a second lookup of the CLI path.
     env::set_current_dir(&request.rootfs).map_err(|err| {
@@ -89,8 +95,13 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     }
     args.pidfd = (&mut fd as *mut libc::c_int) as u64;
     args.exit_signal = libc::SIGCHLD as u64;
-    let group = group::Group::create(&request.config.limits)?;
-    let _group_fd = group.as_ref().map(|g| g.attach(&mut args)).transpose()?;
+    let owned_group = if recorder_group.is_none() {
+        group::Group::create(&request.config.limits)?
+    } else {
+        None
+    };
+    let group = recorder_group.or(owned_group.as_ref());
+    let _group_fd = group.map(|g| g.attach(&mut args)).transpose()?;
     // The supervisor and child share one monotonic deadline, including setup
     // and the audit exchange. Neither side can restart the clock at exec.
     let started = Instant::now();
@@ -156,6 +167,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
             authorize(&mut parent, deadline)?;
             startup.executed(&mut parent, pid as _, deadline)
         })();
+        let result = startup.resolve(result);
         if let Err(err) = result {
             let timed_out = expired(deadline);
             drop(parent);
@@ -184,7 +196,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     let mut samples = request
         .samples
         .as_ref()
-        .map(|_| sampling::Sampler::new(group.as_ref(), &request.config.limits));
+        .map(|_| sampling::Sampler::new(group, &request.config.limits));
     let code = supervise(
         pid as libc::pid_t,
         &pidfd,
@@ -204,7 +216,7 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     if let Some(path) = request.observe {
         // Read counters before the per-run cgroup guard is dropped.
         let evidence = serde_json::json!({"signal":observation.signal,"injected":observation.injected,
-            "timed_out":observation.timed_out,"oom_kill":group.as_ref().and_then(group::Group::oom_kills)});
+            "timed_out":observation.timed_out,"oom_kill":group.and_then(group::Group::oom_kills)});
         serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
     }
     Ok(code)

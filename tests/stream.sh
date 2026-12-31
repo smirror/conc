@@ -207,11 +207,13 @@ expect 0 replay "$root" "$trace"
 match
 echo 'unsupported inputs, bounds, no clobber, failed launch and scratch cleanup: OK'
 
-# Signal the outer CLI only, after the adapter has opened its scratch files
-# and count has flushed stdout. Reuse the same root and argv without cleanup.
+. /tests/stop-supervisor.inc
+
+# Interrupt only after count has flushed stdout. Retry without cleanup.
 interrupt_stream() {
     signal=$1
     shift
+    published=$(ls -1A "$out")
     "$tera" stream "$@" >"$log" 2>&1 &
     runner=$!
     i=0
@@ -220,17 +222,22 @@ interrupt_stream() {
         sleep 0.01
         i=$((i + 1))
     done
-    kill -"$signal" "$runner"
+    if [ "$signal" = STOP ]; then
+        stop_supervisor "$1"
+    else
+        kill -"$signal" "$runner"
+    fi
     got=0
     wait "$runner" || got=$?
     [ "$got" = 125 ]
     check 'interrupted'
+    [ "$(ls -1A "$out")" = "$published" ]
     [ ! -e "$root/.tera-stream" ]
     cmp "$tmp/input" "$root/data/retry"
     if [ "$1" = record ]; then
         [ ! -e "$retry" ]
     else
-        cmp "$tmp/recorded" "$retry"
+        cmp "$out/recorded" "$retry"
     fi
     expect 0 "$@"
 }
@@ -238,10 +245,18 @@ cp /count-delayed "$root/bin/count"
 chmod +x "$root/bin/count"
 printf 'retry\n' >"$tmp/input"
 cp "$tmp/input" "$root/data/retry"
-retry=$tmp/retry.json
-interrupt_stream TERM record "$root" "$retry" -- /bin/count /data/retry
-cp "$retry" "$tmp/recorded"
-interrupt_stream INT replay "$root" "$retry"
-check '"replay_match":true'
-cmp "$tmp/recorded" "$retry"
+for study in outer stopped; do
+    out=$tmp/$study
+    mkdir "$out"
+    retry=$out/retry.json
+    case $study in
+        outer) record_signal=TERM; replay_signal=INT ;;
+        stopped) record_signal=STOP; replay_signal=STOP ;;
+    esac
+    interrupt_stream "$record_signal" record "$root" "$retry" -- /bin/count /data/retry
+    cp "$retry" "$out/recorded"
+    interrupt_stream "$replay_signal" replay "$root" "$retry"
+    check '"replay_match":true'
+    cmp "$out/recorded" "$retry"
+done
 echo 'stream: interrupted record and replay cleaned up, same invocations succeeded'

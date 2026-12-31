@@ -421,14 +421,23 @@ fn run_fixture(
         });
         // Publication boundary, including mismatches and failed launches.
         // Until here both the original value and any staged audit are private.
-        if let Err(err) = before_publish(&result) {
+        // The outer signal can still be pending, but a stopped or lost
+        // supervisor also requires rollback without a signal to the CLI.
+        let publication = before_publish(&result);
+        let rejection = match result {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => err,
+            other => match publication {
+                Ok(()) => return other,
+                Err(err) => err,
+            },
+        };
+        {
             // clean_start required both names absent; the trusted single writer
             // opens each with O_EXCL. The supervisor has finished before rollback.
-            let result = cancel::finish(Err(err), cancel::remove(&data.join("attempt")));
+            let result = cancel::finish(Err(rejection), cancel::remove(&data.join("attempt")));
             let result = cancel::finish(result, cancel::remove(&data.join("value.tmp")));
-            return cancel::finish(result, restore_value(original, &value, &backup));
+            cancel::finish(result, restore_value(original, &value, &backup))
         }
-        result
     });
     match cancel::finish(result, fs::remove_file(path))? {
         Prepared::Mismatch(detail) => mismatch(detail),

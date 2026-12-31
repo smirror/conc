@@ -269,11 +269,13 @@ check 'hard link in writable grant'
 cmp /replay/data/value "$tmp/alias"
 [ ! -e "$tmp/rejected" ]
 
-# The delayed fixture is still running after rename. A signal to the outer
-# recorder must restore the original value and allow the exact same command.
+. /tests/stop-supervisor.inc
+
+# Interrupt only after rename. Retry without cleanup.
 interrupt_save() {
     signal=$1
     shift
+    published=$(ls -1A "$out")
     fresh
     cp /save-delayed "$root/bin/save"
     chmod +x "$root/bin/save"
@@ -290,33 +292,44 @@ interrupt_save() {
         i=$((i + 1))
     done
     visible=$(ls -1A "$root/data")
-    kill -"$signal" "$runner"
+    if [ "$signal" = STOP ]; then
+        stop_supervisor "$1"
+    else
+        kill -"$signal" "$runner"
+    fi
     got=0
     wait "$runner" || got=$?
     [ "$got" = 125 ]
     check 'interrupted'
+    [ "$(ls -1A "$out")" = "$published" ]
     [ "$visible" = "$(printf '.conc-events\nattempt\nvalue')" ]
     cmp /replay/data/value "$root/data/value"
     [ "$(stat -c '%u:%g:%a:%y:%h' "$root/data/value")" = "$before" ]
     [ "$(ls -A "$root/data")" = value ]
-    [ ! -e "$tmp/$1.audit" ]
+    [ ! -e "$out/$1.audit" ]
     if [ "$1" = record ]; then
         [ ! -e "$retry" ]
     else
-        cmp "$tmp/recorded" "$retry"
+        cmp "$out/recorded" "$retry"
     fi
     expect 0 "$@"
-    grep -q '"verified":true' "$tmp/$1.audit"
+    grep -q '"verified":true' "$out/$1.audit"
     cmp "$root/data/attempt" "$tmp/expected"
 }
-retry=$tmp/retry.json
 # The supervisor changes cwd before verifying the selected rootfs.
-(
-    cd "$tmp"
-    interrupt_save TERM record ./root --config "$policy" --audit "$tmp/record.audit" "$retry" --time 1700000000 --random 42
-    cp "$retry" "$tmp/recorded"
-    interrupt_save INT replay ./root --config "$policy" --audit "$tmp/replay.audit" "$retry"
-)
-check '"replay_match":true'
-cmp "$tmp/recorded" "$retry"
+cd "$tmp"
+for study in outer stopped; do
+    out=$tmp/$study
+    mkdir "$out"
+    retry=$out/retry.json
+    case $study in
+        outer) record_signal=TERM; replay_signal=INT ;;
+        stopped) record_signal=STOP; replay_signal=STOP ;;
+    esac
+    interrupt_save "$record_signal" record ./root --config "$policy" --audit "$out/record.audit" "$retry" --time 1700000000 --random 42
+    cp "$retry" "$out/recorded"
+    interrupt_save "$replay_signal" replay ./root --config "$policy" --audit "$out/replay.audit" "$retry"
+    check '"replay_match":true'
+    cmp "$out/recorded" "$retry"
+done
 echo 'save: interrupted record and replay restored initial data, same invocations succeeded'

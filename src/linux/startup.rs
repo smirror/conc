@@ -83,14 +83,26 @@ impl Startup {
             }
             check(n as _, "poll startup")?;
             if fds[1].revents != 0 {
-                // Once exec has closed the fd, leave concurrent signals pending
-                // for normal application supervision instead of aborting setup.
+                // Give a queued exec a chance to prove itself. Gate readiness
+                // alone is not success; resolve pending signals on failure.
                 return Ok(());
             }
             if fds[0].revents != 0 {
                 self.check_cancel()?;
             }
         }
+    }
+
+    pub fn resolve(&mut self, result: io::Result<bool>) -> io::Result<bool> {
+        // Only confirmed exec transfers pending signals to supervision. For a
+        // returning execve, preserve 126/127 unless cancellation is pending.
+        if matches!(result, Ok(true)) || self.cancelled.is_some() {
+            return result;
+        }
+        let pending = self.check_cancel();
+        // Keep the original setup error even if reading the signal failed.
+        // startup_failure uses the recorded signal before checking the deadline.
+        result.and_then(|executed| pending.map(|()| executed))
     }
 
     pub fn check_cancel(&mut self) -> io::Result<()> {
@@ -146,18 +158,97 @@ fn distinguish_exec_from_child_death() -> io::Result<()> {
 }
 
 #[test]
-fn consume_queued_exec_before_cancellation_or_deadline() -> io::Result<()> {
+fn resolve_queued_gate_before_startup_failure() -> io::Result<()> {
+    use super::{read_receipt, reap};
     use std::io::Write;
-    let (signal, mut sender) = UnixStream::pair()?;
-    let mut wait = Startup {
-        signals: signal.into(),
-        cancelled: None,
+
+    struct Restore(libc::sigset_t, libc::sigset_t);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: drain the single thread-directed test signal even on panic
+            // before restoring this thread's original mask. Never wait for one.
+            unsafe {
+                let zero = std::mem::zeroed();
+                libc::sigtimedwait(&self.0, std::ptr::null_mut(), &zero);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &self.1, std::ptr::null_mut());
+            }
+        }
+    }
+    // SAFETY: initialize both masks and only block on this test thread.
+    let masks = unsafe {
+        let mut set = std::mem::zeroed();
+        let mut old = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old), 0);
+        Restore(set, old)
     };
-    let (mut parent, mut child) = UnixStream::pair()?;
-    child.write_all(b"+")?;
-    drop(child);
-    sender.write_all(b"pending")?;
-    assert!(wait.executed(&mut parent, std::process::id() as _, Some(Instant::now()))?);
-    assert!(wait.cancelled.is_none());
+    let pid = std::process::id() as libc::pid_t;
+    for (signal, expected) in [
+        (libc::SIGTERM, Some(143)),
+        (libc::SIGINT, Some(130)),
+        (0, None),
+    ] {
+        for (bytes, task, expired) in [
+            (&b""[..], pid, false), // setup EOF
+            (b"", pid, true),
+            (b"?", pid, false), // invalid release acknowledgement
+            (b"+", -1, true),   // EOF without a verifiable exec transition
+            (b"+?", pid, false),
+            (b"+!", pid, false),
+            (b"+", pid, true), // confirmed exec, even after the deadline
+        ] {
+            let mut startup = Startup::new(masks.0)?;
+            let (mut parent, mut child) = UnixStream::pair()?;
+            child.write_all(bytes)?;
+            drop(child);
+            if signal != 0 {
+                // SAFETY: raise targets this thread, where the signal is blocked.
+                assert_eq!(unsafe { libc::raise(signal) }, 0);
+            }
+            let deadline = expired.then(Instant::now);
+            let result = if bytes.is_empty() {
+                read_receipt(&mut parent, &mut startup, deadline).map(|_| false)
+            } else {
+                startup.executed(&mut parent, task, deadline)
+            };
+            let result = startup.resolve(result);
+            if bytes == b"+" && task == pid {
+                assert!(result?);
+                assert_eq!(startup.cancelled, None);
+                // The normal supervisor must still be able to consume it.
+                assert_eq!(startup.check_cancel().is_err(), signal != 0);
+                assert_eq!(startup.cancelled, (signal != 0).then_some(signal));
+            } else if bytes == b"+!" && signal == 0 {
+                assert!(!result?);
+            } else {
+                let primary = result.unwrap_err();
+                if bytes.is_empty() {
+                    assert_eq!(primary.kind(), io::ErrorKind::UnexpectedEof);
+                }
+                let (code, diagnostic) = reap::startup_failure(
+                    primary,
+                    startup.cancelled,
+                    expired.then_some("startup"),
+                    task,
+                    Ok(0),
+                    None,
+                );
+                assert_eq!(code, expected.or(expired.then_some(124)));
+                let message = diagnostic.to_string();
+                assert!(message.contains("reaped child"));
+                if signal != 0 {
+                    assert!(message.contains(&format!("cancelled by signal {signal}")));
+                } else if expired {
+                    assert!(message.contains("deadline exceeded during startup"));
+                } else if bytes == b"?" {
+                    assert!(message.contains("missing launch acknowledgement"));
+                } else if bytes == b"+?" {
+                    assert!(message.contains("invalid exec status"));
+                }
+            }
+        }
+    }
     Ok(())
 }

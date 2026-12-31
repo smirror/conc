@@ -22,7 +22,7 @@ mod durable;
 const USAGE: &str = "Usage: tera checkpoint [save|restore] BASE OUT -- /absolute/program [ARG ...]";
 // Reserve the end of the ten-second session for reaping, even on timeout.
 const REAP_BUDGET: Duration = Duration::from_millis(250);
-const CHILDREN: &str = "/proc/thread-self/children";
+use crate::children::CHILDREN;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn interrupt(_: i32) {
@@ -217,11 +217,11 @@ fn finish<T>(result: io::Result<T>, group: i32, deadline: Instant) -> io::Result
         }
     };
     let mut changed = false;
-    let cleanup = terminate(
-        group,
-        deadline.min(Instant::now()) + REAP_BUDGET,
-        &mut changed,
-    );
+    let cleanup = crate::children::terminate(deadline.min(Instant::now()) + REAP_BUDGET, |pid| {
+        // SAFETY: terminate supplies a verified direct child.
+        let pgid = unsafe { libc::getpgid(pid) };
+        changed |= pgid > 0 && pgid != group;
+    });
     if changed {
         error = diagnostic(error, "child changed process group".into());
     }
@@ -229,53 +229,6 @@ fn finish<T>(result: io::Result<T>, group: i32, deadline: Instant) -> io::Result
         error = diagnostic(error, format!("child cleanup incomplete: {reason}"));
     }
     Err(error)
-}
-
-fn terminate(group: i32, deadline: Instant, changed: &mut bool) -> io::Result<()> {
-    // Killing the original group alone can miss adopted workers. Signal only
-    // verified direct children, then rescan as their descendants are adopted.
-    loop {
-        // SAFETY: no status is needed on rollback. Never block, even after KILL.
-        let reaped = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
-        if reaped == -1 {
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::ECHILD) => return Ok(()),
-                Some(libc::EINTR) => (),
-                _ => return Err(error),
-            }
-        }
-        if reaped == 0 {
-            let children = fs::read_to_string(CHILDREN)?;
-            for child in children.split_whitespace() {
-                let pid = child.parse::<i32>().map_err(io::Error::other)?;
-                // SAFETY: only a positive, live, waitable child. No other
-                // thread can reap it and allow PID reuse before the signal.
-                if pid <= 0
-                    || unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } != 0
-                {
-                    continue;
-                }
-                // SAFETY: the PID remains pinned even if the child exits.
-                unsafe {
-                    let pgid = libc::getpgid(pid);
-                    *changed |= pgid > 0 && pgid != group;
-                    if libc::kill(pid, libc::SIGKILL) == -1 {
-                        let error = io::Error::last_os_error();
-                        if error.raw_os_error() != Some(libc::ESRCH) {
-                            return Err(error);
-                        }
-                    }
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::other("reap deadline exceeded"));
-        }
-        if reaped == 0 {
-            pause(deadline);
-        }
-    }
 }
 
 fn pause(deadline: Instant) {
