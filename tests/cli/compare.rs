@@ -32,7 +32,7 @@ fn write_trial(dir: &Path, case: Value, mut result: Value, stdout: &str) {
     fs::write(dir.join("stderr"), b"").unwrap();
 }
 
-fn write_save(dir: &Path, initial: Value) {
+pub(super) fn write_save(dir: &Path, initial: Value) {
     // Successful save: only the initial evidence varies. Serialize the same
     // trace into both artifacts and digest the exact bytes written to disk.
     let sample = "7 sample=01\n";

@@ -77,6 +77,19 @@ pub(super) fn events(
     result: &Value,
     cleanup: Outcome,
 ) -> io::Result<Vec<Event>> {
+    // Serde also accepts positional arrays for a struct, but the wire
+    // contract here uses a named recording object. Never confuse the
+    // recorder's status with the target's exit, even on checker failure.
+    let recorded = !case["record"].is_null();
+    let refused = case["audit"] == true
+        && result.get("audit").is_some()
+        && result["audit"]["outcome"] != "verified";
+    if (recorded && !case["record"].is_object())
+        || ((refused || recorded || !case["termination"].is_null())
+            && present(&dir.join("execution.json"))?)
+    {
+        return Err(super::invalid());
+    }
     let mut evidence = Evidence::default();
     let failed = result.get("trial_error").is_some();
     if case["monitor"] == true && result["preparation_failed"] != true {

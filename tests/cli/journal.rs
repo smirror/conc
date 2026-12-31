@@ -150,6 +150,43 @@ fn completed_legacy_reports_export_the_inspected_events_even_on_mismatch() {
     }
 }
 
+// Unfired rule: recorder exit 3, application exit 0. Preserve this distinction
+// even when the checker could not obtain a branch diff.
+fn recorded_diagnostic(dir: &std::path::Path, array: bool) {
+    super::compare::write_save(
+        dir,
+        json!({
+            "/bin/save":hash("save"), "/lib/conc-test.so":hash("adapter"),
+            "/lib/ld-musl-aarch64.so.1":hash("loader"), "/data/value":hash("old"),
+            "/data/attempt":null, "/data/value.tmp":null
+        }),
+    );
+    let read =
+        |name: &str| serde_json::from_slice::<Value>(&fs::read(dir.join(name)).unwrap()).unwrap();
+    let mut case = read("case.json");
+    let mut output = read("stdout");
+    let mut result = read("result.json");
+    let rule = json!({"target":"/data/value.tmp","nth_write":3,"count":1,"fault":"ENOSPC"});
+    case["fault"] = rule.clone();
+    if array {
+        case["record"] = json!([7, 1]);
+    }
+    output["trace"]["scenario"] = rule.clone();
+    output["injection"] = "not-fired".into();
+    result["exit"] = 3.into();
+    result["stdout_sha256"] = hash(&output.to_string()).into();
+    result["trace_sha256"] = hash(&output["trace"].to_string()).into();
+    for (name, value) in [
+        ("case.json", &case),
+        ("stdout", &output),
+        ("result.json", &result),
+        ("trace.json", &output["trace"]),
+        ("rule.json", &rule),
+    ] {
+        fs::write(dir.join(name), value.to_string()).unwrap();
+    }
+}
+
 // Build an independent wire fixture, not a round-trip through the producer.
 const RUN: &str = "000102030405060708090a0b0c0d0e0f";
 
@@ -185,7 +222,10 @@ fn fixed(report: &Report, damage: &str) {
         "stop" => stop["signal"] = 9.into(),
         "injected" => stop["injected"] = true.into(),
         "diagnostic" | "command_diagnostic" | "application_exit" | "files" | "fired_count"
-        | "trace_sha256" => {
+        | "trace_sha256" | "recorder" | "record_array" => {
+            if matches!(damage, "recorder" | "record_array") {
+                recorded_diagnostic(&dir, damage == "record_array");
+            }
             fs::remove_file(root.join("summary.json")).unwrap();
             end["complete"] = false.into();
             end["trials"][0]["matched"] = false.into();
@@ -205,7 +245,8 @@ fn fixed(report: &Report, damage: &str) {
                     result["termination"] = stop.clone();
                     fs::write(dir.join("observation.json"), stop.to_string()).unwrap();
                 }
-                "command_diagnostic" => (),
+                "command_diagnostic" | "recorder" => (),
+                "record_array" => rows[4]["exit"] = 3.into(),
                 "application_exit" => {
                     // The event agrees with the forgery, not the command's exit (0).
                     result["application_exit"] = 42.into();
@@ -236,7 +277,7 @@ fn fixed(report: &Report, damage: &str) {
         _ => unreachable!(),
     }
     fs::write(root.join("run.json"), header.to_string()).unwrap();
-    if damage != "diagnostic" {
+    if !matches!(damage, "diagnostic" | "recorder" | "record_array") {
         fs::write(dir.join("execution.json"), stop.to_string()).unwrap();
     }
     fs::write(dir.join("events.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
@@ -309,6 +350,22 @@ fn diagnostic_claims_still_require_their_observation() {
     fs::remove_file(report.0.join("0001/observation.json")).unwrap();
     report.read("inspect", 2);
     report.read("export", 2);
+}
+
+#[test]
+fn diagnostic_recording_cannot_substitute_the_recorder_status() {
+    for (damage, code) in [("recorder", 1), ("record_array", 2)] {
+        let report = Report::new(damage, Some(3), true);
+        fixed(&report, damage);
+        let view = report.read("inspect", code);
+        report.read("export", code);
+        if code == 1 {
+            assert_eq!(
+                serde_json::from_str::<Value>(&view).unwrap()["events"][4]["exit"],
+                0
+            );
+        }
+    }
 }
 
 #[test]
