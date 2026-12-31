@@ -126,7 +126,7 @@ def wait_for_check(proc, cancelled):
             wait_until_exit(proc.pid, lambda: time.monotonic() >= deadline)
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
-            pass
+            pass  # The group exited before signalling; still reap the leader below.
         except PermissionError:
             # Darwin returns EPERM, not ESRCH, for a group containing only
             # the unreaped leader. Only accept it after confirming exit.
