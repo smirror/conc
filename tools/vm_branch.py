@@ -112,6 +112,22 @@ def _launch(args, directory, monitor, uart):
             process.wait()
 
 
+def _shutdown(qmp, process, deadline):
+    """Verify normal exit within the trial budget. _launch reaps on failure."""
+    quit_error = None
+    try:
+        qmp.command('quit')
+    except (BrokenPipeError, ConnectionResetError, ChannelClosed) as error:
+        # Poweroff after DONE can beat the reply.
+        quit_error = error
+    # A QMP acknowledgement does not imply that file-backed RAM has flushed.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('VM shutdown deadline exceeded')
+    if process.wait(timeout=remaining):
+        raise RuntimeError('VM did not exit cleanly') from quit_error
+
+
 @contextmanager
 def _machine(base, directory, deadline, restore, *, cow=False):
     control, monitor = socket.socketpair()
@@ -139,20 +155,7 @@ def _machine(base, directory, deadline, restore, *, cow=False):
                 qmp.command('migrate-incoming', uri='file:state')
                 qmp.command('cont')
             yield qmp, Channel(serial, deadline)
-            quit_error = None
-            try:
-                qmp.command('quit')
-            except (BrokenPipeError, ConnectionResetError, ChannelClosed) as error:
-                # Poweroff after DONE can beat the reply.
-                quit_error = error
-            # A QMP acknowledgement does not imply that flushing a file-backed
-            # RAM mapping has finished. Use the remaining trial budget rather
-            # than timing out an otherwise healthy save after a fixed 5 s.
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError('VM shutdown deadline exceeded')
-            if process.wait(timeout=remaining):
-                raise RuntimeError('VM did not exit cleanly') from quit_error
+            _shutdown(qmp, process, deadline)
 
 
 class _Snapshot:
@@ -322,9 +325,24 @@ def handle_cancellation():
         signal.signal(sig, interrupt)
 
 
-def main(kernel, image, path):
+def _run_cli(verb, success, trial):
+    """The host owns cancellation and publishes only a complete trial verdict."""
     handle_cancellation()
     try:
+        result = trial()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        if verb == 'vm-branch' and isinstance(error, InvalidPlan):
+            print('tera vm-branch: invalid plan', file=sys.stderr)
+            return 2
+        print(f'tera {verb}:', type(error).__name__, file=sys.stderr)
+        print(json.dumps(dict(status='incomplete')))
+        return 125
+    print(json.dumps(result))
+    return 0 if result['status'] == success else 1
+
+
+def main(kernel, image, path):
+    def trial():
         try:
             plan = _plan(path)
         except (ValueError, RecursionError) as error:
@@ -332,16 +350,9 @@ def main(kernel, image, path):
         before, results = branch(kernel, image, **plan)
         if len(results) != len(plan['tails']):
             raise ValueError('incomplete branch results')
-        result = compare(before, results)
-    except InvalidPlan:
-        print('tera vm-branch: invalid plan', file=sys.stderr)
-        return 2
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-        print('tera vm-branch:', type(error).__name__, file=sys.stderr)
-        print(json.dumps(dict(status='incomplete')))
-        return 125
-    print(json.dumps(result))
-    return 0 if result['status'] == 'same' else 1
+        return compare(before, results)
+
+    return _run_cli('vm-branch', 'same', trial)
 
 
 if __name__ == '__main__' and sys.argv[0] != '-c':

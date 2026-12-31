@@ -180,13 +180,16 @@ fn legacy_reports_compare_with_format_three_without_claiming_known_inputs() {
     report(&failing, case(), 7, None);
     for version in [None, Some(1), Some(2)] {
         let old = tmp.0.join(format!("legacy-{version:?}"));
-        report(&old, case(), 0, None);
+        let mut saved = case();
+        saved["expect"] = json!({"exit":0,"stdout":null,"fired_count":null});
+        report(&old, saved, 0, None);
         let mut summary = json!({"matched":true,"trials":[{"id":"0001","matched":true}]});
         if let Some(v) = version {
             summary["format_version"] = v.into();
         }
         if version == Some(2) {
             summary["case_count"] = 1.into();
+            summary["trials"][0]["origin"] = Value::Null;
         }
         fs::write(old.join("summary.json"), summary.to_string()).unwrap();
         let mut expected = diff(json!([]), 0);
@@ -205,6 +208,36 @@ fn legacy_reports_compare_with_format_three_without_claiming_known_inputs() {
         regression["provenance"] = expected["provenance"].clone();
         compare(&old, &failing, true, 1, regression);
     }
+}
+
+#[test]
+fn summary_layout_must_match_the_saved_version() {
+    let tmp = scratch("layout");
+    let root = &tmp.0;
+    report(root, case(), 0, None);
+    let path = root.join("summary.json");
+    let mut summary: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let reject = |summary: &Value, reason: &str| {
+        fs::write(&path, summary.to_string()).unwrap();
+        compare(
+            root,
+            root,
+            false,
+            2,
+            json!(format!("{}: {reason}", root.display())),
+        );
+    };
+    for (version, width) in [(1, 1), (2, 0), (3, 2)] {
+        summary["format_version"] = version.into();
+        summary["case_count"] = width.into();
+        reject(&summary, "unsupported format_version or invalid case_count");
+    }
+    summary["case_count"] = 1.into();
+    summary["format_version"] = 2.into();
+    reject(&summary, "missing or invalid origin");
+    summary["format_version"] = 3.into();
+    summary["trials"][0]["origin"] = Value::Null;
+    reject(&summary, "missing or invalid origin");
 }
 
 #[test]

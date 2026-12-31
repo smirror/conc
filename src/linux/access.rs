@@ -1,6 +1,6 @@
 //! Opt-in capability profile. Requires Landlock ABI 4, including TCP controls.
-use super::check;
-use crate::plan::{Access, Service};
+use super::{check, network::RestrictedTcp};
+use crate::plan::Access;
 use std::{
     fs, io,
     os::{
@@ -34,7 +34,6 @@ const READ: u64 = (1 << 2) | (1 << 3);
 const WRITE: u64 =
     (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 13) | (1 << 14);
 const HANDLED_FS: u64 = (1 << 15) - 1;
-const TCP_CONNECT: u64 = 2;
 
 #[repr(C)]
 struct Ruleset {
@@ -50,6 +49,24 @@ struct Beneath {
 struct Port {
     allowed: u64,
     port: u64,
+}
+
+fn tcp_grant(tcp: &RestrictedTcp) -> Option<Port> {
+    tcp.connect.map(|port| Port {
+        allowed: RestrictedTcp::CONNECT,
+        port: port.into(),
+    })
+}
+
+#[test]
+fn landlock_handles_bind_but_grants_only_connect() {
+    assert_eq!(RestrictedTcp::HANDLED, 3);
+    assert!(tcp_grant(&RestrictedTcp { connect: None }).is_none());
+    let rule = tcp_grant(&RestrictedTcp {
+        connect: Some(9000),
+    })
+    .unwrap();
+    assert_eq!((rule.allowed, rule.port), (2, 9000));
 }
 
 pub(super) fn available() -> io::Result<()> {
@@ -237,12 +254,12 @@ impl Receipt {
     }
 }
 
-pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result<Receipt> {
+pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receipt> {
     mounts::protect(access)?;
     let mut installed = Receipt::default();
     let attr = Ruleset {
         fs: HANDLED_FS,
-        net: 3,
+        net: RestrictedTcp::HANDLED,
     };
     // SAFETY: create_ruleset receives an ABI-4 attribute of exactly this size.
     let fd = unsafe {
@@ -273,11 +290,7 @@ pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result
             grants.push(path.clone());
         }
     }
-    if let Some(service) = service {
-        let rule = Port {
-            allowed: TCP_CONNECT,
-            port: service.port.into(),
-        };
+    if let Some(rule) = tcp_grant(&tcp) {
         // SAFETY: NET_PORT accepts a pair of u64s, port in host byte order.
         unsafe {
             check(
@@ -323,7 +336,7 @@ pub(super) fn restrict(access: &Access, service: Option<&Service>) -> io::Result
             "apply Landlock",
         )?;
     }
-    filter_sockets(service.is_some())?;
+    filter_sockets(tcp.connect.is_some())?;
     Ok(installed)
 }
 

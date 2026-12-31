@@ -25,6 +25,7 @@ mod checkpoint;
 #[cfg(target_os = "linux")]
 mod children;
 mod compare;
+mod decision;
 mod fault;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -34,6 +35,7 @@ mod plan;
 mod provenance;
 #[cfg(target_os = "linux")]
 mod replay;
+mod report;
 mod save_trace;
 mod scenario;
 #[cfg(target_os = "linux")]

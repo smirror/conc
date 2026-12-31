@@ -1,5 +1,5 @@
 //! Stable view of run --audit. Keep host PIDs and evidence paths in audit.json only.
-use crate::{artifact::input, plan::Config};
+use crate::{artifact::input, decision::Decision, plan::Config};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io, path::Path};
@@ -162,19 +162,14 @@ pub(crate) fn snapshot(dir: &Path, config: &Config) -> io::Result<Value> {
     let mut properties = serde_json::Map::new();
     let mut outcome = "verified";
     for check in audit.checks {
-        let status = match check.observed.as_ref() {
-            None => {
-                outcome = "unknown";
-                "unknown"
-            }
-            Some(value) if value == &check.requested => "match",
-            Some(_) => {
-                if outcome == "verified" {
-                    outcome = "different";
-                }
-                "different"
-            }
-        };
+        let decision = Decision::compare(&check.requested, check.observed.as_deref());
+        // Unlike sampled limits, unreadable audit evidence takes precedence.
+        match decision {
+            Decision::MissingEvidence => outcome = "unknown",
+            Decision::ValueMismatch if outcome == "verified" => outcome = "different",
+            Decision::Match | Decision::ValueMismatch => {}
+        }
+        let status = decision.audit_status();
         if check.status != status
             || check.source.is_empty()
             || properties.contains_key(&check.property)

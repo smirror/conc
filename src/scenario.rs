@@ -121,6 +121,18 @@ struct Expect {
     null_field: Option<&'static str>,
 }
 
+impl Expect {
+    // Both the live and offline paths call this after confirming execution.
+    // An exit mismatch must not mask unreadable evidence for an asserted stream.
+    fn matches_command(&self, exit: i32, stdout: &Path) -> io::Result<bool> {
+        let output_matches = match &self.stdout {
+            Some(want) => fs::read(stdout)? == want.as_bytes(),
+            None => true,
+        };
+        Ok(exit == i32::from(self.exit) && output_matches)
+    }
+}
+
 impl From<SavedExpect> for Expect {
     fn from(raw: SavedExpect) -> Self {
         let null_field = if raw.stdout == Some(None) {
@@ -139,7 +151,8 @@ impl From<SavedExpect> for Expect {
         }
     }
 }
-pub(crate) const FORMAT_VERSION: usize = 3;
+#[cfg(target_os = "linux")]
+const FORMAT_VERSION: usize = 3;
 
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
@@ -323,10 +336,8 @@ pub(crate) fn verify_result(
         {
             return Err(invalid("unexpected recording"));
         }
-        matched &= result["exit"] == expect.exit;
-        if let Some(want) = &expect.stdout {
-            matched &= fs::read(dir.join("stdout"))? == want.as_bytes();
-        }
+        matched &=
+            expect.matches_command(i32::deserialize(&result["exit"])?, &dir.join("stdout"))?;
     }
     if let Some(changes) = &expect.changes {
         let mut failures = checks::compare(changes, result)?;

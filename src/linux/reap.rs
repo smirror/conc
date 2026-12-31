@@ -1,6 +1,7 @@
 //! A forced stop gets its own finite cleanup budget, even when the launch
 //! deadline is already spent. Never advertise a reap without a wait status.
 use std::{
+    fmt,
     fs::File,
     io,
     time::{Duration, Instant},
@@ -8,7 +9,7 @@ use std::{
 
 pub(super) const BUDGET: Duration = Duration::from_secs(1);
 
-pub(super) fn wait(pid: libc::pid_t, until: Instant) -> io::Result<i32> {
+fn wait(pid: libc::pid_t, until: Instant) -> io::Result<i32> {
     loop {
         let mut status = 0;
         // SAFETY: only the supervisor waits on this child; status is writable.
@@ -33,6 +34,18 @@ pub(super) fn wait(pid: libc::pid_t, until: Instant) -> io::Result<i32> {
     }
 }
 
+// Supervision has already sent SIGKILL by pidfd. Do not send a second
+// signal or start another cleanup budget if this wait fails.
+pub(super) fn after_kill(pid: libc::pid_t, timed_out: bool) -> io::Result<i32> {
+    let cause = if timed_out {
+        "deadline exceeded"
+    } else {
+        "SIGKILL"
+    };
+    wait(pid, Instant::now() + BUDGET)
+        .map_err(|err| io::Error::other(format!("{cause}; child {pid} cleanup failed: {err}")))
+}
+
 pub(super) fn stop(pid: libc::pid_t) -> io::Result<i32> {
     let until = Instant::now() + BUDGET;
     // SAFETY: this is our unreaped child; the PID cannot be reused yet.
@@ -43,6 +56,40 @@ pub(super) fn stop(pid: libc::pid_t) -> io::Result<i32> {
         }
     }
     wait(pid, until)
+}
+
+// Cancellation or expiry can take precedence in the CLI diagnostic without
+// replacing the original error or conflating either recovery operation with it.
+#[derive(Debug)]
+struct StartupFailure {
+    primary: io::Error,
+    reason: Option<String>,
+    pid: libc::pid_t,
+    reap_error: Option<io::Error>,
+    invalidation_error: Option<io::Error>,
+}
+
+impl fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.reason {
+            Some(reason) => write!(f, "{reason}")?,
+            None => write!(f, "{}", self.primary)?,
+        }
+        match &self.reap_error {
+            Some(err) => write!(f, "; child {} cleanup failed: {err}", self.pid)?,
+            None => write!(f, "; reaped child {}", self.pid)?,
+        }
+        if let Some(err) = &self.invalidation_error {
+            write!(f, "; audit invalidation failed: {err}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StartupFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.primary)
+    }
 }
 
 // Keep the primary exit decision independent of both cleanup results. In
@@ -58,23 +105,21 @@ pub(super) fn startup_failure(
     let (code, reason) = if let Some(signal) = cancelled {
         (
             Some(128 + signal as u8),
-            format!("startup cancelled by signal {signal}"),
+            Some(format!("startup cancelled by signal {signal}")),
         )
     } else if let Some(phase) = timeout_phase {
-        (Some(124), format!("deadline exceeded during {phase}"))
+        (Some(124), Some(format!("deadline exceeded during {phase}")))
     } else {
-        (None, primary.to_string())
+        (None, None)
     };
-    let mut diagnostic = match reaped {
-        Ok(_) => format!("{reason}; reaped child {pid}"),
-        Err(err) => format!("{reason}; child {pid} cleanup failed: {err}"),
+    let failure = StartupFailure {
+        primary,
+        reason,
+        pid,
+        reap_error: reaped.err(),
+        invalidation_error: evidence.and_then(|file| file.set_len(0).err()),
     };
-    if let Some(file) = evidence {
-        if let Err(err) = file.set_len(0) {
-            diagnostic.push_str(&format!("; audit invalidation failed: {err}"));
-        }
-    }
-    (code, io::Error::new(primary.kind(), diagnostic))
+    (code, io::Error::new(failure.primary.kind(), failure))
 }
 
 #[cfg(test)]
@@ -136,6 +181,13 @@ mod tests {
                 Some(readonly.try_clone()?),
             );
             assert_eq!(code, expected);
+            let failure = err
+                .get_ref()
+                .unwrap()
+                .downcast_ref::<StartupFailure>()
+                .unwrap();
+            assert_eq!(failure.primary.to_string(), "original setup error");
+            assert!(failure.reap_error.is_some() && failure.invalidation_error.is_some());
             let message = err.to_string();
             assert!(message.contains(reason) && message.contains("reap deadline exceeded"));
             assert!(

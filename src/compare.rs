@@ -1,39 +1,17 @@
 //! Offline comparison of completed `scenario test` reports. Never run a command
 //! from a report, or resolve any path described by the workload itself.
+mod formats;
 pub(crate) mod limits;
 
-use crate::artifact::{digest, input, present};
+use crate::artifact::{digest, present, read_json};
 use crate::provenance::{InputEvidence, ReportBase};
-use serde::Deserialize;
+use crate::report::{Execution, Trial};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::Path,
 };
-
-#[derive(Deserialize)]
-struct Summary {
-    #[serde(default = "legacy_version")]
-    format_version: usize,
-    #[serde(default)]
-    case_count: usize,
-    matched: bool,
-    trials: Vec<Trial>,
-}
-
-#[derive(Deserialize)]
-struct Trial {
-    id: String,
-    matched: bool,
-    audit_sha256: Option<String>,
-    samples_sha256: Option<String>,
-    origin: Option<crate::provenance::Origin>,
-}
-
-fn legacy_version() -> usize {
-    1
-}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -58,8 +36,7 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err(invalid("expected a real trial directory"));
     }
-    let read =
-        |name: &str| -> io::Result<Value> { Ok(serde_json::from_reader(input(&dir.join(name))?)?) };
+    let read = |name: &str| read_json::<Value>(&dir.join(name));
     let mut case = read("case.json")?;
     let mut result = read("result.json")?;
     if !case["command"]
@@ -68,16 +45,11 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
         || !case["config"].is_object()
         || case["config"] != read("config.json")?
         || !case["expect"]["exit"].as_u64().is_some_and(|n| n <= 255)
-        || !result["exit"].as_u64().is_some_and(|n| n <= 255)
         || result["matched"] != trial.matched
     {
         return Err(invalid("incomplete or inconsistent case/result"));
     }
-    for name in ["stdout", "stderr"] {
-        if result[format!("{name}_sha256")] != digest(&dir.join(name))? {
-            return Err(invalid(&format!("{name} digest mismatch")));
-        }
-    }
+    let execution = Execution::verify(dir, &result)?;
     match case.get("audit") {
         Some(Value::Bool(true)) => {
             if trial.audit_sha256.as_ref() != Some(&digest(&dir.join("audit.json"))?) {
@@ -100,7 +72,7 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
     let blocked = case["audit"] == true && result["audit"]["outcome"] != "verified";
     // Older reports with a reserved status do not distinguish application
     // exit from setup failure. Do not infer equal behavior from two failures.
-    if !blocked && case["record"].is_null() && matches!(result["exit"].as_u64(), Some(125..=127)) {
+    if !blocked && case["record"].is_null() && execution.reserved_status() {
         let name = if case["termination"].is_null() {
             "execution.json"
         } else {
@@ -144,58 +116,11 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
 }
 
 fn read_report(root: &Path) -> io::Result<(Report, InputEvidence)> {
-    let mut summary: Summary = serde_json::from_reader(input(&root.join("summary.json"))?)?;
-    let count = summary.trials.len();
-    if !(1..=256).contains(&count) || summary.matched != summary.trials.iter().all(|t| t.matched) {
-        return Err(invalid("inconsistent scenario summary"));
-    }
-    use crate::scenario::{valid_name, FORMAT_VERSION};
-    let width = match (summary.format_version, summary.case_count) {
-        (1, 0) => count,
-        (2 | FORMAT_VERSION, n) if n > 0 && count.is_multiple_of(n) => n,
-        _ => return Err(invalid("unsupported format_version or invalid case_count")),
-    };
-    // Trial directories always use the numeric id, never a user-provided name.
-    summary.trials.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut entries = Report::new();
+    let summary = read_json(&root.join("summary.json"))?;
     let mut base = ReportBase::default();
-    let mut first = Vec::new();
-    let mut named = None;
-    for (i, trial) in summary.trials.into_iter().enumerate() {
-        if (summary.format_version == FORMAT_VERSION) != trial.origin.is_some()
-            || trial.origin.as_ref().is_some_and(|o| !o.validate())
-        {
-            return Err(invalid("missing or invalid origin"));
-        }
-        let id = &trial.id;
-        if *id != format!("{:04}", i + 1) {
-            return Err(invalid("expected unique consecutive four-digit trial IDs"));
-        }
-        let entry = load(&root.join(id), &trial, &mut base)
-            .map_err(|e| invalid(&format!("trial {id}: {e}")))?;
-        let name = entry.case.get("name");
-        if named
-            .replace(name.is_some())
-            .is_some_and(|prev| prev != name.is_some())
-        {
-            return Err(invalid("mixed named and unnamed cases"));
-        }
-        let key = match name {
-            None => Key::Position(id.clone()),
-            Some(Value::String(s)) if summary.format_version >= 2 && valid_name(s) => {
-                Key::Named(s.clone(), i / width + 1)
-            }
-            _ => return Err(invalid("invalid or unversioned case name")),
-        };
-        if i < width {
-            first.push(entry.case.clone());
-        } else if first[i % width] != entry.case {
-            return Err(invalid("inconsistent repeated case"));
-        }
-        if entries.insert(key, entry).is_some() {
-            return Err(invalid("duplicate case name and repetition"));
-        }
-    }
+    let entries = formats::normalize(summary, |trial| {
+        load(&root.join(&trial.id), trial, &mut base)
+    })?;
     Ok((entries, base.finish().map_err(invalid)?))
 }
 

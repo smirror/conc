@@ -26,6 +26,12 @@ pub(super) fn input(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
+// serde_json pulls bytes incrementally. Buffer the checked file rather than
+// issuing one read per byte or keeping a second full copy of a large report.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    Ok(serde_json::from_reader(BufReader::new(input(path)?))?)
+}
+
 pub(crate) fn valid_digest(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
