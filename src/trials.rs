@@ -97,15 +97,47 @@ enum Task {
     Sleep,
 }
 
+fn finish_trial<T>(result: io::Result<T>, work: &Path) -> io::Result<T> {
+    if replay::cancel::unreaped(&result) {
+        return result;
+    }
+    // Discard has no output and must not depend on spawning another process.
+    replay::cancel::finish(
+        result,
+        crate::branch::cli(vec!["discard".into(), work.into()]).map(|_| ()),
+    )
+}
+
+#[test]
+fn retain_work_when_trial_reaping_fails() -> io::Result<()> {
+    let work = std::env::temp_dir().join(format!("tera-unreaped-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&work)?;
+    // A discard attempt on this unmarked workspace would add a cleanup error.
+    for recovered in [false, true] {
+        let cleanup = if recovered {
+            Ok(())
+        } else {
+            Err(io::Error::other("reap deadline exceeded"))
+        };
+        let err =
+            replay::cancel::supervisor_failure(io::Error::other("supervisor stopped"), cleanup);
+        let result = finish_trial::<()>(Err(err), &work);
+        assert_eq!(replay::cancel::unreaped(&result), !recovered);
+        let diagnostic = result.unwrap_err().to_string();
+        assert!(diagnostic.contains("supervisor stopped"));
+        assert_eq!(diagnostic.contains("; cleanup:"), recovered);
+        assert_eq!(diagnostic.contains("workspace retained"), !recovered);
+        assert!(work.is_dir());
+    }
+    fs::remove_dir(work)
+}
+
 fn suite(base: &Path, out: &Path) -> io::Result<()> {
     let trial = |task| {
         uninterrupted()?;
         let work = out.join(".work");
         crate::branch::create_overlay(base, &work)?;
-        let result = run(task, &work, out);
-        // Discard has no output and must not depend on spawning another process.
-        crate::branch::cli(vec!["discard".into(), work.into()])?;
-        result
+        finish_trial(run(task, &work, out), &work)
     };
     let mut failure = trial(Task::Fail)?;
     failure["replay"] = trial(Task::Replay)?;

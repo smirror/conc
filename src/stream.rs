@@ -312,6 +312,9 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     // Only remove scratch after exclusive creation, including on launch failure.
     let result = execute(&root, &dir, &inputs, paths, expected.as_ref());
+    if cancel::unreaped(&result) {
+        return result.map(|(code, _, _)| code);
+    }
     let mut cleanup = if expected.is_some() {
         cancel::remove(&dir.join("tape"))
     } else {

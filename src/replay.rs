@@ -419,6 +419,9 @@ fn run_fixture(
             let log = fs::read_to_string(&path)?;
             prepare_result(&root, initial, scenario, mode, code, &log)
         });
+        if cancel::unreaped(&result) {
+            return result;
+        }
         // Publication boundary, including mismatches and failed launches.
         // Until here both the original value and any staged audit are private.
         // The outer signal can still be pending, but a stopped or lost
@@ -439,7 +442,12 @@ fn run_fixture(
             cancel::finish(result, restore_value(original, &value, &backup))
         }
     });
-    match cancel::finish(result, fs::remove_file(path))? {
+    let result = if cancel::unreaped(&result) {
+        result
+    } else {
+        cancel::finish(result, fs::remove_file(path))
+    };
+    match result? {
         Prepared::Mismatch(detail) => mismatch(detail),
         Prepared::Report {
             trace,
@@ -469,6 +477,9 @@ fn with_audit<T>(mut request: Run, run_save: impl FnOnce(Run) -> io::Result<T>) 
     let staged = dir.join("audit");
     request.audit = Some(staged.clone());
     let result = run_save(request);
+    if cancel::unreaped(&result) {
+        return result;
+    }
     let publish = if result
         .as_ref()
         .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)

@@ -35,19 +35,12 @@ pub(crate) fn execute(request: Run) -> io::Result<u8> {
         // SAFETY: exit only this child, without flushing inherited streams.
         unsafe { libc::_exit(code.into()) }
     }
-    match wait(pid, end) {
-        Ok(code) => Ok(code),
-        Err(err) => {
-            let interrupted = io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!("supervision interrupted: {err}"),
-            );
-            cancel::finish(
-                Err(interrupted),
-                children::terminate(Instant::now() + reap::BUDGET, |_| {}),
-            )
-        }
-    }
+    wait(pid, end).map_err(|err| {
+        cancel::supervisor_failure(
+            err,
+            children::terminate(Instant::now() + reap::BUDGET, |_| {}),
+        )
+    })
 }
 
 fn wait(pid: libc::pid_t, end: Instant) -> io::Result<u8> {
