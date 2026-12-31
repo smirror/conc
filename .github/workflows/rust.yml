@@ -9,6 +9,8 @@ on:
       - 'tests/**'
       - 'tools/check_docs.py'
       - 'tools/verify.py'
+      - 'tools/vm_branch.py'
+      - 'tools/vm_faults.py'
       - '**/*.md'
       - 'examples/**'
       - '.github/workflows/rust.yml'
