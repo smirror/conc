@@ -4,7 +4,7 @@ use crate::plan::Service;
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, UdpSocket},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -26,11 +26,14 @@ fn loopback() -> io::Result<()> {
 
 // Workers share no memory with the workload and are reaped by the kernel when
 // the namespace's PID 1 exits. Bind in the parent to avoid a readiness race.
-fn worker(serve: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn worker(gate: &mut Option<UnixStream>, serve: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     // SAFETY: the runtime is single-threaded here, before exec.
     let pid = unsafe { libc::fork() };
     check(pid as _, "create service fixture")?;
     if pid == 0 {
+        // The supervisor must see EOF at the workload's exec, not at the
+        // eventual exit of this auxiliary service.
+        drop(gate.take());
         let _ = serve();
         // SAFETY: never return to the launch path in this worker.
         unsafe { libc::_exit(1) }
@@ -44,11 +47,11 @@ fn worker(serve: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
 // inherits the reader too, so an unaudited exec cannot cause a broken pipe.
 pub(super) static DELAY_PROBE: OnceLock<(Duration, io::PipeReader)> = OnceLock::new();
 
-pub(super) fn start(spec: &Service) -> io::Result<()> {
+pub(super) fn start(spec: &Service, gate: &mut Option<UnixStream>) -> io::Result<()> {
     loopback()?;
     if spec.dns {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 53))?;
-        worker(move || dns(socket))?;
+        worker(gate, move || dns(socket))?;
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, spec.port))?;
     let delay = Duration::from_millis(spec.delay_ms.into());
@@ -61,7 +64,7 @@ pub(super) fn start(spec: &Service) -> io::Result<()> {
             .map_err(|_| io::Error::other("duplicate HTTP fixture"))?;
         Some(writer)
     };
-    worker(move || {
+    worker(gate, move || {
         for stream in listener.incoming() {
             let mut stream = stream?;
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;

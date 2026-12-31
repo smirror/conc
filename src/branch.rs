@@ -17,16 +17,13 @@ const STATE: &str = ".conc-branch.json";
 
 pub fn cli(args: Vec<OsString>) -> io::Result<u8> {
     match args.as_slice() {
-        [op, base, dir] if op == "create" => create(base, dir, false)?,
-        [op, flag, base, dir] if op == "create" && flag == "--copy" => create(base, dir, true)?,
-        [op, dir] if op == "diff" || op == "discard" => {
+        [op, base, dir] if op == "create" => create_cli(base, dir, false)?,
+        [op, flag, base, dir] if op == "create" && flag == "--copy" => create_cli(base, dir, true)?,
+        [op, dir] if op == "diff" => println!("{}", serde_json::to_string(&diff(dir)?)?),
+        [op, dir] if op == "discard" => {
             let dir = workspace(dir)?;
-            let branch = Branch::open(&dir)?;
-            if op == "diff" {
-                branch.diff(&dir)?;
-            } else {
-                branch.discard(&dir)?;
-            }
+            let (branch, mounted) = Branch::open(&dir, true)?;
+            branch.discard(&dir, mounted)?;
         }
         [flag] if flag == "--help" || flag == "-h" => println!("{USAGE}"),
         _ => {
@@ -93,12 +90,35 @@ struct Branch {
 #[derive(Serialize, Deserialize)]
 struct Overlay {
     mount: u64,
+    // Older markers can only prove ownership while the overlay is mounted.
+    mountpoint: Option<Id>,
     upper: Id,
     work: Id,
 }
 
-fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<()> {
+pub(crate) fn create_overlay(base: &Path, work: &Path) -> io::Result<()> {
+    create(base.as_os_str(), work.as_os_str(), false).map(|_| ())
+}
+
+pub(crate) fn changes(work: &Path) -> io::Result<serde_json::Value> {
+    Ok(serde_json::to_value(diff(work.as_os_str())?)?)
+}
+
+fn diff(work: &OsStr) -> io::Result<BTreeMap<PathBuf, &'static str>> {
+    let dir = workspace(work)?;
+    let (branch, _) = Branch::open(&dir, false)?;
+    branch.diff(&dir)
+}
+
+fn create_cli(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<()> {
     let start = Instant::now();
+    let merged = create(base, arg, copy)?;
+    let prepare_ns = start.elapsed().as_nanos() as u64;
+    println!("{}", json!({"merged": merged, "prepare_ns": prepare_ns}));
+    Ok(())
+}
+
+fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<PathBuf> {
     let base = fs::canonicalize(base)?;
     let lower = directory(&base)?;
     mount_path(&base)?;
@@ -127,9 +147,11 @@ fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<()> {
             for name in ["upper", "work", "merged"] {
                 fs::create_dir(dir.join(name))?;
             }
+            let mountpoint = directory(&merged)?;
             mount(&base, &dir)?;
             mounted = true;
             Some(Overlay {
+                mountpoint: Some(mountpoint),
                 mount: overlay_mount(&dir)?
                     .ok_or_else(|| io::Error::other("missing overlay mount"))?,
                 upper: directory(&dir.join("upper"))?,
@@ -152,9 +174,7 @@ fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<()> {
         fs::remove_dir_all(&dir)?;
         return Err(err);
     }
-    let prepare_ns = start.elapsed().as_nanos() as u64;
-    println!("{}", json!({"merged": merged, "prepare_ns": prepare_ns}));
-    Ok(())
+    Ok(merged)
 }
 
 fn mount(base: &Path, dir: &Path) -> io::Result<()> {
@@ -233,7 +253,7 @@ fn overlay_mount(dir: &Path) -> io::Result<Option<u64>> {
 }
 
 impl Branch {
-    fn open(dir: &Path) -> io::Result<Self> {
+    fn open(dir: &Path, discard: bool) -> io::Result<(Self, bool)> {
         let m = fs::symlink_metadata(dir)?;
         // SAFETY: geteuid has no preconditions.
         if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
@@ -254,10 +274,15 @@ impl Branch {
                 return Err(io::Error::other("unexpected workspace entry"));
             }
         }
-        if branch.workspace != directory(dir)?
-            || branch.merged != directory(&dir.join("merged"))?
-            || overlay_mount(dir)? != branch.overlay.as_ref().map(|o| o.mount)
-        {
+        let mount = overlay_mount(dir)?;
+        let merged = directory(&dir.join("merged"))?;
+        let identity_matches = match (&branch.overlay, mount) {
+            (Some(o), None) => discard && o.mountpoint == Some(merged),
+            (Some(o), Some(id)) => o.mount == id && branch.merged == merged,
+            (None, None) => branch.merged == merged,
+            (None, Some(_)) => false,
+        };
+        if branch.workspace != directory(dir)? || !identity_matches {
             return Err(io::Error::other("branch identity or mount changed"));
         }
         if let Some(o) = &branch.overlay {
@@ -266,14 +291,23 @@ impl Branch {
                 return Err(io::Error::other("branch layers changed"));
             }
         }
-        Ok(branch)
+        Ok((branch, mount.is_some()))
     }
 
-    fn discard(&self, dir: &Path) -> io::Result<()> {
+    fn discard(&self, dir: &Path, mounted: bool) -> io::Result<()> {
         // Only remove known entries, never paths read from the state file.
-        if self.overlay.is_some() {
-            unmount(&dir.join("merged"))?;
-            fs::remove_dir(dir.join("merged"))?;
+        if let Some(overlay) = &self.overlay {
+            let merged = dir.join("merged");
+            if mounted {
+                unmount(&merged)?;
+                if let Some(id) = overlay.mountpoint {
+                    if directory(&merged)? != id {
+                        return Err(io::Error::other("branch mountpoint changed"));
+                    }
+                }
+            }
+            // Even a recognized mountpoint may contain unrelated data.
+            fs::remove_dir(merged)?;
             fs::remove_dir_all(dir.join("upper"))?;
             fs::remove_dir_all(dir.join("work"))?;
         } else {
@@ -283,7 +317,7 @@ impl Branch {
         fs::remove_dir(dir)
     }
 
-    fn diff(&self, dir: &Path) -> io::Result<()> {
+    fn diff(&self, dir: &Path) -> io::Result<BTreeMap<PathBuf, &'static str>> {
         if directory(&self.base)? != self.lower {
             return Err(io::Error::other("base changed"));
         }
@@ -311,8 +345,10 @@ impl Branch {
             }
         }
         changes.extend(after.into_keys().map(|p| (p, "added")));
-        println!("{}", serde_json::to_string(&changes)?);
-        Ok(())
+        if changes.keys().any(|path| path.to_str().is_none()) {
+            return Err(io::Error::other("non-UTF-8 filename in branch diff"));
+        }
+        Ok(changes)
     }
 }
 

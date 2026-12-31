@@ -23,6 +23,37 @@ fn help_requires_no_privileges() {
 }
 
 #[test]
+fn closed_pipes_do_not_panic_or_mask_usage_errors() {
+    let root = std::env::temp_dir().join(format!("tera-pipe-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let tmp = Scratch(root);
+    let path = tmp.0.join("suite.json");
+    std::fs::write(&path, include_bytes!("../examples/scratch.json")).unwrap();
+    for args in [
+        &["--help"][..],
+        &["plan", "rootfs", "--", "/app"],
+        &["scenario", "check", path.to_str().unwrap()],
+    ] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = Command::new(env!("CARGO_BIN_EXE_tera"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(125), "{result:?}");
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("panicked"));
+    }
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_tera"))
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+}
+
+#[test]
 fn planning_does_not_require_a_live_rootfs() {
     let output = tera(&["plan", "/does/not/exist", "--", "/app"]);
     assert!(output.status.success());
@@ -58,6 +89,41 @@ impl Drop for Scratch {
 }
 
 #[test]
+fn configuration_errors_are_not_runtime_failures() {
+    let root = std::env::temp_dir().join(format!("tera-config-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let tmp = Scratch(root);
+    let path = tmp.0.join("config.json");
+    let file = path.to_str().unwrap();
+    assert_eq!(tera(&["scenario", "check", file]).status.code(), Some(2));
+    for config in [
+        None,
+        Some("{"),
+        Some(r#"{"timeout_ms":"1"}"#),
+        Some(r#"{"timeout_ms":0}"#),
+        Some(r#"{"access":{"read":["relative"]}}"#),
+        Some(r#"{"access":{},"service":{"port":80,"dns":true}}"#),
+    ] {
+        if let Some(text) = config {
+            std::fs::write(&path, text).unwrap();
+        }
+        for verb in ["plan", "explain", "run"] {
+            let result = tera(&[verb, "/", "--config", file, "--", "/app"]);
+            assert_eq!(result.status.code(), Some(2), "{config:?} {result:?}");
+            assert!(result.stdout.is_empty());
+        }
+    }
+    std::fs::write(
+        &path,
+        r#"{"access":{},"service":{"port":80,"dns":true,"dns_expect":"127.0.0.1"}}"#,
+    )
+    .unwrap();
+    let missing_audit = tera(&["run", "/", "--config", file, "--", "/app"]);
+    assert_eq!(missing_audit.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_audit.stderr).contains("dns_expect requires audit"));
+}
+
+#[test]
 fn check_only_validates_spec() {
     use serde_json::{json, Value};
     use std::fs;
@@ -80,7 +146,27 @@ fn check_only_validates_spec() {
     assert_eq!(info["runtime_checked"], false);
     assert_eq!(info["trials"], 2);
     assert_eq!(fs::read_to_string(&file).unwrap(), spec);
+    let mut empty: Value = serde_json::from_str(spec).unwrap();
+    empty["cases"][1]["expect"]["stdout"] = json!("");
+    fs::write(&file, empty.to_string()).unwrap();
+    assert!(run().status.success());
     for (field, value, reason) in [
+        ("expect", json!({"exit":125}), "expect.exit"),
+        ("expect", json!({"exit":126}), "expect.exit"),
+        ("expect", json!({"exit":127}), "expect.exit"),
+        ("expect", json!({"exit":1,"stdout":null}), "expect.stdout"),
+        ("expect", json!({"exit":1,"stdout":false}), "expect.stdout"),
+        (
+            "expect",
+            json!({"exit":1,"fired_count":null}),
+            "expect.fired_count",
+        ),
+        ("expect", json!({"exit":1,"changes":null}), "expect.changes"),
+        (
+            "expect",
+            json!({"exit":1,"changes":[{"path":"x","kind":"added","sha256":null}]}),
+            "sha256",
+        ),
         ("parallel", json!(17), "parallel"),
         ("config", json!({}), "timeout_ms"),
         ("fault", json!({"fault":"unknown"}), "fault"),
@@ -177,8 +263,12 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
         let dir = root.join("0001");
         fs::create_dir_all(&dir).unwrap();
         let summary = json!({"matched":true,"trials":[{"id":"0001","matched":true,"start_us":0,"end_us":time}]});
-        let case =
+        let mut case =
             json!({"command":["/nonexistent/app"],"config":{"timeout_ms":100},"expect":{"exit":0}});
+        if root == &before {
+            // Historical case.json placeholders are equivalent to omission.
+            case["expect"] = json!({"exit":0,"stdout":null,"fired_count":null});
+        }
         fs::write(root.join("summary.json"), summary.to_string()).unwrap();
         fs::write(dir.join("case.json"), case.to_string()).unwrap();
         fs::write(dir.join("config.json"), case["config"].to_string()).unwrap();

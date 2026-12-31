@@ -17,9 +17,13 @@ mod access;
 mod group;
 mod mounts;
 mod preflight;
+mod reap;
+mod record;
 mod sampling;
 mod service;
+mod startup;
 mod verify;
+pub(crate) use record::execute;
 pub(crate) use verify::verify;
 
 fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
@@ -32,14 +36,18 @@ fn check(result: libc::c_long, operation: &str) -> io::Result<()> {
 
 // This CLI stays single-threaded from startup through clone3 and exec.
 pub(super) fn run(request: Run) -> io::Result<u8> {
-    launch(request, None)
+    launch(request, None, None)
 }
 
 pub(crate) fn run_oci(request: Run, init: &crate::oci::Init<'_>) -> io::Result<u8> {
-    launch(request, Some(init))
+    launch(request, Some(init), None)
 }
 
-fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
+fn launch(
+    request: Run,
+    init: Option<&crate::oci::Init<'_>>,
+    recorder_group: Option<&group::Group>,
+) -> io::Result<u8> {
     request.config.validate_audit(request.audit.is_some())?;
     // Validate the directory we entered, not a second lookup of the CLI path.
     env::set_current_dir(&request.rootfs).map_err(|err| {
@@ -64,10 +72,12 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     }
     let mapping = rootless.then(access::Mapping::caller);
     let signals = block_signals()?;
-    let audit = request
-        .audit
-        .as_ref()
-        .map(|_| UnixStream::pair())
+    // Every regular launch needs a positive handoff, not just audited runs.
+    // OCI has its own create/start protocol and separate exec status socket.
+    let gate = init.is_none().then(UnixStream::pair).transpose()?;
+    let startup = init
+        .is_none()
+        .then(|| startup::Startup::new(signals))
         .transpose()?;
     let mut fd: libc::c_int = -1;
     // SAFETY: all-zero fields select fork-like behavior, without shared memory or stack.
@@ -85,8 +95,13 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     }
     args.pidfd = (&mut fd as *mut libc::c_int) as u64;
     args.exit_signal = libc::SIGCHLD as u64;
-    let group = group::Group::create(&request.config.limits)?;
-    let _group_fd = group.as_ref().map(|g| g.attach(&mut args)).transpose()?;
+    let owned_group = if recorder_group.is_none() {
+        group::Group::create(&request.config.limits)?
+    } else {
+        None
+    };
+    let group = recorder_group.or(owned_group.as_ref());
+    let _group_fd = group.map(|g| g.attach(&mut args)).transpose()?;
     // The supervisor and child share one monotonic deadline, including setup
     // and the audit exchange. Neither side can restart the clock at exec.
     let started = Instant::now();
@@ -102,10 +117,16 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         "clone3 (requires Linux namespace support and CAP_SYS_ADMIN)",
     )?;
     if pid == 0 {
-        let child = audit.map(|(_parent, child)| child);
-        let code = match start(&request, mapping, init, child, deadline) {
+        drop(startup);
+        // Own the gate through the error diagnostic. EOF must not let the
+        // supervisor reap us before the original setup failure is reported.
+        let mut child = gate.map(|(_parent, child)| child);
+        let code = match start(&request, mapping, init, &mut child, deadline) {
             Ok(code) => code,
             Err(err) => {
+                if let Some(init) = init {
+                    init.setup_failed(&err);
+                }
                 eprintln!("tera: {err}");
                 RUNTIME_ERROR
             }
@@ -119,53 +140,63 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         init.created(pid as libc::pid_t)?;
         return Ok(0);
     }
-    // Keep short-lived trial workloads at the exec boundary while reading the
-    // actual child state. EOF on either end aborts the launch, never bypasses it.
-    let mut pending_audit = None;
-    if let Some((mut parent, child)) = audit {
+    let executed = {
+        let (mut parent, child) = gate.unwrap();
         drop(child);
+        let mut startup = startup.unwrap();
+        let mut evidence = None;
         let result = (|| {
-            let receipt = read_receipt(
-                &mut parent,
-                deadline.unwrap_or(started + Duration::from_secs(5)),
-            )?;
-            let evidence = verify::audit(
-                &request,
-                pid as u32,
-                request.audit.as_ref().unwrap(),
-                receipt.as_ref(),
-                budget,
-            )?;
-            authorize(&mut parent, &evidence, deadline)?;
-            Ok::<_, io::Error>(evidence)
+            let setup_end = deadline.or_else(|| {
+                request
+                    .audit
+                    .as_ref()
+                    .map(|_| started + Duration::from_secs(5))
+            });
+            let receipt = read_receipt(&mut parent, &mut startup, setup_end)?;
+            startup::verify_phase(pid as _, true)?;
+            if let Some(path) = &request.audit {
+                evidence = Some(verify::audit(
+                    &request,
+                    pid as u32,
+                    path,
+                    receipt.as_ref(),
+                    budget,
+                )?);
+            }
+            startup.check_cancel()?;
+            authorize(&mut parent, deadline)?;
+            startup.executed(&mut parent, pid as _, deadline)
         })();
+        let result = startup.resolve(result);
         if let Err(err) = result {
             let timed_out = expired(deadline);
             drop(parent);
-            // SAFETY: only this supervisor reaps the child. Wait before the
-            // group guard removes its directory, even on an interrupted wait.
-            unsafe {
-                libc::kill(pid as _, libc::SIGKILL);
-                while libc::waitpid(pid as _, ptr::null_mut(), 0) == -1 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() != io::ErrorKind::Interrupted {
-                        return Err(e);
-                    }
-                }
+            let phase = if request.audit.is_some() {
+                "audit"
+            } else {
+                "startup"
+            };
+            let (code, diagnostic) = reap::startup_failure(
+                err,
+                startup.cancelled,
+                timed_out.then_some(phase),
+                pid as _,
+                reap::stop(pid as _),
+                evidence,
+            );
+            if let Some(code) = code {
+                eprintln!("tera: {diagnostic}");
+                return Ok(code);
             }
-            if timed_out {
-                eprintln!("tera: deadline exceeded during audit; reaped child {pid}");
-                return Ok(124);
-            }
-            return Err(err);
+            return Err(diagnostic);
         }
-        pending_audit = Some((parent, result?));
-    }
-    let mut observation = Observation::new(request.kill_after_ms);
+        result?
+    };
+    let mut observation = Observation::new(request.kill_after_ms.filter(|_| executed));
     let mut samples = request
         .samples
         .as_ref()
-        .map(|_| sampling::Sampler::new(group.as_ref(), &request.config.limits));
+        .map(|_| sampling::Sampler::new(group, &request.config.limits));
     let code = supervise(
         pid as libc::pid_t,
         &pidfd,
@@ -174,13 +205,10 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
         &mut observation,
         samples.as_mut(),
     )?;
-    // The child might not have consumed the token before its own deadline.
-    // Check its acknowledgement after reaping, never holding up supervision.
-    if let Some((mut parent, file)) = pending_audit {
-        if !confirm_release(&mut parent, &file, code)? {
-            eprintln!("tera: deadline exceeded during audit; reaped child {pid}");
-            return Ok(124);
-        }
+    if !executed {
+        // Preserve direct run's 126/127 contract, but never publish this as
+        // an observed application exit or an injected termination.
+        return Ok(code);
     }
     if let (Some(samples), Some(path)) = (samples, request.samples) {
         samples.save(&path)?;
@@ -188,42 +216,17 @@ fn launch(request: Run, init: Option<&crate::oci::Init<'_>>) -> io::Result<u8> {
     if let Some(path) = request.observe {
         // Read counters before the per-run cgroup guard is dropped.
         let evidence = serde_json::json!({"signal":observation.signal,"injected":observation.injected,
-            "timed_out":observation.timed_out,"oom_kill":group.as_ref().and_then(group::Group::oom_kills)});
+            "timed_out":observation.timed_out,"oom_kill":group.and_then(group::Group::oom_kills)});
         serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
     }
     Ok(code)
 }
 
-// A verified receipt without a release must not be mistaken for an app
-// timeout. Invalidate only the newly created file, never reopen its path.
-fn authorize(
-    parent: &mut UnixStream,
-    evidence: &fs::File,
-    deadline: Option<Instant>,
-) -> io::Result<()> {
-    let release = if expired(deadline) {
-        Err(io::ErrorKind::TimedOut.into())
-    } else {
-        parent.write_all(b"+")
-    };
-    if release.is_err() {
-        evidence.set_len(0)?;
+fn authorize(parent: &mut UnixStream, deadline: Option<Instant>) -> io::Result<()> {
+    if expired(deadline) {
+        return Err(io::ErrorKind::TimedOut.into());
     }
-    release
-}
-
-// False denotes an expired launch (124), not a workload timeout with evidence.
-fn confirm_release(parent: &mut UnixStream, evidence: &fs::File, code: u8) -> io::Result<bool> {
-    parent.set_nonblocking(true)?;
-    let mut ack = [0];
-    if parent.read_exact(&mut ack).is_err() || ack != *b"+" {
-        evidence.set_len(0)?;
-        if code == 124 {
-            return Ok(false);
-        }
-        return Err(io::Error::other("child did not confirm audit release"));
-    }
-    Ok(true)
+    parent.write_all(b"+")
 }
 
 fn accept_release(child: &mut UnixStream, deadline: Option<Instant>) -> io::Result<bool> {
@@ -238,26 +241,17 @@ fn accept_release(child: &mut UnixStream, deadline: Option<Instant>) -> io::Resu
 
 #[test]
 fn expired_after_audit_cannot_leave_a_passing_receipt() -> io::Result<()> {
-    let path = std::env::temp_dir().join(format!("tera-receipt-{}", std::process::id()));
-    let file = fs::File::create_new(&path)?;
-    fs::remove_file(&path)?;
-    serde_json::to_writer(&file, &serde_json::json!({"verified":true}))?;
     let (mut parent, mut child) = UnixStream::pair()?;
-    let error = authorize(&mut parent, &file, Some(Instant::now())).unwrap_err();
+    let error = authorize(&mut parent, Some(Instant::now())).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     drop(parent);
     assert_eq!(child.read(&mut [0])?, 0);
-    assert_eq!(file.metadata()?.len(), 0);
-
     // Model a token written on time but consumed after expiry, without sleeps.
     let (mut parent, mut child) = UnixStream::pair()?;
-    file.set_len(32)?;
-    authorize(&mut parent, &file, None)?;
+    authorize(&mut parent, None)?;
     assert!(!accept_release(&mut child, Some(Instant::now()))?);
     drop(child);
-    assert!(!confirm_release(&mut parent, &file, 124)?);
-    assert!(confirm_release(&mut parent, &file, 0).is_err());
-    assert_eq!(file.metadata()?.len(), 0);
+    assert_eq!(parent.read(&mut [0])?, 0);
     Ok(())
 }
 
@@ -265,17 +259,15 @@ fn expired(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|end| Instant::now() >= end)
 }
 
-// A per-read socket timeout alone is not an end-to-end budget. Recompute the
-// remainder after every partial read, including an interrupted syscall.
-fn read_receipt(stream: &mut UnixStream, end: Instant) -> io::Result<Option<access::Receipt>> {
+fn read_receipt(
+    stream: &mut UnixStream,
+    startup: &mut startup::Startup,
+    deadline: Option<Instant>,
+) -> io::Result<Option<access::Receipt>> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let remaining = end.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(remaining))?;
+        startup.wait(stream, deadline)?;
         match stream.read(&mut chunk) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
@@ -306,7 +298,7 @@ fn start(
     request: &Run,
     mapping: Option<access::Mapping>,
     init: Option<&crate::oci::Init<'_>>,
-    audit: Option<UnixStream>,
+    gate: &mut Option<UnixStream>,
     deadline: Option<Instant>,
 ) -> io::Result<u8> {
     if let Some(mapping) = mapping {
@@ -322,11 +314,7 @@ fn start(
                 "prctl",
             )?;
         }
-        let flags = if init.is_some() || audit.is_some() {
-            libc::CLOSE_RANGE_CLOEXEC
-        } else {
-            0
-        };
+        let flags = libc::CLOSE_RANGE_CLOEXEC;
         check(
             libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, flags),
             "close_range",
@@ -338,7 +326,7 @@ fn start(
     }
     let mut dns_answer = None;
     if let Some(service) = &request.config.service {
-        service::start(service)?;
+        service::start(service, gate)?;
         // Only the trusted launch child may use UDP, before the socket filter.
         // A missing or malformed reply leaves this check unknown, not HTTP.
         if service.dns_expect.is_some() {
@@ -382,16 +370,19 @@ fn start(
     if let Some(init) = init {
         init.before_exec()?;
     }
-    if let Some(mut child) = audit {
+    if let Some(child) = gate.as_mut() {
+        if request.audit.is_none() {
+            receipt = None;
+        }
         if let Some(receipt) = &mut receipt {
             receipt.dns_answer = dns_answer;
             if let Err(err) = receipt.probe(&request.command) {
                 receipt.probe_error = Some(err.to_string());
             }
         }
-        serde_json::to_writer(&child, &receipt)?;
+        serde_json::to_writer(&*child, &receipt)?;
         child.write_all(b"\n")?;
-        if !accept_release(&mut child, deadline)? {
+        if !accept_release(child, deadline)? {
             eprintln!("tera: deadline exceeded before exec");
             return Ok(124);
         }
@@ -408,6 +399,9 @@ fn start(
         Some(init) => init.exec(&args[0], exec),
         None => exec(&args[0]),
     };
+    if let Some(child) = gate {
+        child.write_all(b"!")?;
+    }
     if let Some(init) = init {
         init.exec_failed(&err);
     }
@@ -465,28 +459,17 @@ fn supervise(
     pid: libc::pid_t,
     pidfd: &OwnedFd,
     signals: &libc::sigset_t,
-    mut deadline: Option<Instant>,
+    deadline: Option<Instant>,
     observation: &mut Observation,
     mut samples: Option<&mut sampling::Sampler<'_>>,
 ) -> io::Result<u8> {
-    loop {
+    let status = loop {
         let mut status = 0;
         // SAFETY: pid identifies our only child and status is writable.
         let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
         check(result as _, "waitpid")?;
-        if result == pid {
-            if libc::WIFSIGNALED(status) {
-                observation.signal = Some(libc::WTERMSIG(status));
-            }
-            if observation.timed_out {
-                eprintln!("tera: deadline exceeded");
-                return Ok(124);
-            }
-            return Ok(if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status) as u8
-            } else {
-                128 + libc::WTERMSIG(status) as u8
-            });
+        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+            break status;
         }
         let mut injecting = false;
         let sample_at = samples.as_mut().and_then(|s| s.tick(pid));
@@ -519,7 +502,6 @@ fn supervise(
                 Some(libc::EAGAIN) if wake.is_some() => {
                     if expired(deadline) {
                         observation.timed_out = true;
-                        deadline = None;
                     } else if expired(observation.kill_at) {
                         injecting = true;
                     } else {
@@ -547,5 +529,27 @@ fn supervise(
         if sent == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
             check(sent, "pidfd_send_signal")?;
         }
+        if signal == libc::SIGKILL {
+            let cause = if observation.timed_out {
+                "deadline exceeded"
+            } else {
+                "SIGKILL"
+            };
+            break reap::wait(pid, Instant::now() + reap::BUDGET).map_err(|err| {
+                io::Error::other(format!("{cause}; child {pid} cleanup failed: {err}"))
+            })?;
+        }
+    };
+    if libc::WIFSIGNALED(status) {
+        observation.signal = Some(libc::WTERMSIG(status));
     }
+    if observation.timed_out {
+        eprintln!("tera: deadline exceeded");
+        return Ok(124);
+    }
+    Ok(if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status) as u8
+    } else {
+        128 + libc::WTERMSIG(status) as u8
+    })
 }

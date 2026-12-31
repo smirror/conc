@@ -8,7 +8,7 @@
 tera scenario check examples/scratch.json
 ```
 
-macOS / Linux 共通。`test` と同じ形式・値・組み合わせの検査を行い、成功なら終了0で `trials` と `parallel` を表示する。形式違反は終了2。`cases[1]` は2番目のケースを指す。ファイルを作らず、実行ファイル・権限・カーネル・マウントの可否は検査しない（`runtime_checked: false`）。
+macOS / Linux 共通。`test` と同じ形式・値・組み合わせの検査を行い、成功なら終了0で `trials` と `parallel` を表示する。指定した設定ファイルを読めない場合や形式・値が不正な場合は終了2。実行基盤の準備失敗や、パイプの読み手が先に終了して結果を書き出せない場合は終了125。`cases[1]` は2番目のケースを指す。ファイルを作らず、実行ファイル・権限・カーネル・マウントの可否は検査しない（`runtime_checked: false`）。
 
 ## ケースを定義して実行する
 
@@ -36,7 +36,9 @@ tera scenario replay BASE REPORT 0002 REPLAY_REPORT
 }
 ```
 
-- 一般コマンドは `{"command":["/bin/busybox","echo","ok"],"config":{"timeout_ms":500},"expect":{"exit":0,"stdout":"ok\n"}}` のように指定する。シェル展開はしない。`config` は `run` と同じで、期限は必須。`stdout` は任意の完全一致。125〜127 は起動エラー用に予約。通常のコマンドには `record` を付けない。
+- 一般コマンドは `{"command":["/bin/busybox","echo","ok"],"config":{"timeout_ms":500},"expect":{"exit":0,"stdout":"ok\n"}}` のように指定する。シェル展開はしない。`config` は `run` と同じで、期限は必須。`expect.stdout` を省略すると標準出力を検査しない。指定すると改行を含めバイト単位で完全一致を要求する。`"stdout":""` は出力が0バイトのときだけ一致し、改行だけでも不一致になる。通常のコマンドには `record` を付けない。
+- `expect.exit` の 125〜127 は予約値で、指定すると終了2。一般コマンドの実行開始（exec 成功）を確認した後、アプリ自身が 125〜127 を返した場合は、完了した不合格の試行として記録する。起動前の監査で拒否された場合を除き、実行開始を確認できなければ実行は未完了となる。両側で準備に失敗しても、終了値が同じというだけでアプリの結果が一致したとは扱わない。
+- `expect.stdout`、`expect.fired_count`、`expect.changes`、各変更の `sha256` に `null` は指定できない。`check` と `test` は試行開始前に終了2で拒否する。旧レポートの `case.json` に省略時の値として保存された `stdout:null` と `fired_count:null` は、比較・再生時に限り省略と同じ扱いにする。
 - `record` と `fault` は [保存アダプター](replay.md) の対象専用。`expect.exit` はアプリの値、`fired_count` は実発火回数で、規則が発火しない対照も指定できる。`diff` は結果と差分パス・変更ファイルのハッシュなどを比較する。`replay` は記録済み ID のみ対象とし、記録のダイジェスト、イベント、初期・終了状態を照合する。ダイジェストは署名ではない。レポートは信頼できる場所で保持する。
 - 合計 1〜256 試行、並列度 1〜16。`summary.json` に単調時計での開始終了時刻と成否、各 ID に設定、標準出力・エラー、`result.json`、記録時は `trace.json` を残す。`test` と `replay` は期待一致なら 0、不一致なら 1。不正な設定は起動前に拒否。障害や割り込み時も実行中のバッチを回収し、診断用の部分ログは残す。出力容量に余裕のある VM を使い、未信頼のプログラム・入力は与えない。
 
@@ -49,6 +51,12 @@ tera scenario replay BASE REPORT 0002 REPLAY_REPORT
 - 不一致は `result.json` の `change_mismatches` にパス・判定項目・期待値・観測値を残し、試行と全体の `matched` が `false`、コマンドの終了値が1になる。差分の欠落と余分な変更は、それぞれ観測値または期待値が `null` になる。不正な指定は終了2。
 
 検証: `python3 tests/vm.py scenario`。正常、障害、同じ・異なる結果、記録改変、期待外れ、不正設定、分岐破棄と元ファイルの保持を確認する。
+
+### 監督プロセスが応答しない場合
+
+`test` とシナリオの `replay` は、試行内の `timeout_ms` に加えて外側にも待ち時間の上限を設ける。起動と回収の余裕は通常コマンドで 2 秒、記録・再生で 4 秒。監督プロセスの停止を検出したら期限を待たずにその試行を中断する。コーディネーターに取消が届いた場合、進行中の試行が監査結果や測定値を残すための猶予は最長 1 秒とする。
+
+並列の別試行を終了させないよう、試行ごとにプロセスグループを分ける。バッチの全監督処理が終わってから、グループを移った子も含めて最長 1 秒回収を待ち、終了を確認できたら各分岐を検査・破棄する。子の終了を確認できない場合はバッチの分岐を保全し、`cleanup_ok:false` と理由を記録する。監督停止はアプリの終了とは扱わない。部分結果の `trial_error` と `cleanup_ok` で中断理由と後始末の成否を確認し、再試行には同じベースと設定、新しい出力先を使う。
 
 ## M16 — 実行前後のレポートを比較する
 
@@ -119,7 +127,7 @@ tera scenario compare --regressions-only --same-inputs before after
 [実行例](../examples/termination.json) は同じ `/load` を通常・メモリ不足・強制終了・期限超過の4条件で試す。`python3 -B tests/vm.py termination` で [負荷処理](../tests/termination.sh) を含めてオフライン VM 内で実行できる。ホストや共有 cgroup では実行しない。
 
 - `"termination":{"kind":"oom"}`：`config.limits.memory_bytes` が必須。負荷を発生させるのはアプリ側。専用 cgroup の `memory.events.local` の `oom_kill` 増加とシグナル9の両方を要求する。
-- `"termination":{"kind":"kill","after_ms":100}`：監督ループ開始後に、専用 pidfd を通じて当該試行の PID 1 にだけ SIGKILL を送る。指定値は正で `timeout_ms` 未満とする。期限は初期化・監査も含み、先に切れた場合は注入成功にしない。
+- `"termination":{"kind":"kill","after_ms":100}`：アプリの exec 成功を確認してから `after_ms` ミリ秒後に、専用 pidfd を通じて当該試行の PID 1 にだけ SIGKILL を送る。指定値は正で `timeout_ms` 未満とする。`timeout_ms` は従来どおり初期化・監査も含む期限で、exec 成功時にリセットしない。期限が先に切れた場合は注入成功にしない。
 - どちらも `expect.exit: 137` の通常コマンド専用。自発的な終了137だけでは不合格。`observation.json` と `result.json` の `termination` に `signal`、`injected`、`timed_out`、`oom_kill` を残す。カウンター不明は `null` で、OOM を立証できないときは正常な試行として扱わない。期限超過は終了124を優先し、それ以外のシグナル終了は128＋シグナル番号と照合する。期待した障害が起きなかった試行は不合格だが、観測と終了値が矛盾するレポートは比較自体を終了2で拒否する。
 
 ### 記録・再生時の監査（M23）

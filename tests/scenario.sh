@@ -534,3 +534,40 @@ grep -q '"matched":false' "$work/missed/summary.json"
 [ ! -e "$base/data/added" ]
 cmp "$base/data/value" "$work/original"
 echo 'scenarios: 6 isolated trials, overlap, same/different IDs, ENOSPC replay, invalid specs and mismatch controls: OK'
+
+# Reject null before creating a report, even in a later case. Empty stdout
+# is an assertion on bytes (a single newline fails); omission is not.
+cat > "$work/stdout-suite" <<'JSON'
+{"count":1,"parallel":1,"cases":[
+ {"command":["/bin/busybox","true"],"config":{"timeout_ms":3000},"expect":{"exit":0,"stdout":""}},
+ {"command":["/bin/busybox","echo"],"config":{"timeout_ms":3000},"expect":{"exit":0,"stdout":""}},
+ {"command":["/bin/busybox","echo"],"config":{"timeout_ms":3000},"expect":{"exit":0}}
+]}
+JSON
+for field in stdout fired_count changes; do
+    sed "s/\"exit\":0}/\"exit\":0,\"$field\":null}/" "$work/stdout-suite" > "$work/null-suite"
+    expect test "$base" "$work/null-suite" "$work/null-report"
+    [ "$code" = 2 ] && [ ! -e "$work/null-report" ] || exit 1
+    grep -Fq "cases[2].expect.$field" "$work/err"
+done
+bytes=$work/stdout-report
+expect test "$base" "$work/stdout-suite" "$bytes"
+[ "$code" = 1 ]
+[ ! -s "$bytes/0001/stdout" ]
+printf '\n' | cmp - "$bytes/0002/stdout"
+cmp "$bytes/0002/stdout" "$bytes/0003/stdout"
+grep -Fq '"matched":true' "$bytes/0001/result.json"
+grep -Fq '"matched":false' "$bytes/0002/result.json"
+grep -Fq '"matched":true' "$bytes/0003/result.json"
+run compare "$bytes" "$bytes" > "$work/result"
+grep -Fq '"equal":true' "$work/result"
+echo 'stdout: omitted, empty, newline mismatch, and null rejection before setup: OK'
+
+# Old record cases always carried stdout:null. Replay reads case.json again
+# after report validation, so cover both readers with the same legacy file.
+legacy=$work/legacy-null
+cp -a "$old" "$legacy"
+sed -i 's/"expect":{/"expect":{"stdout":null,/' "$legacy/0004/case.json"
+grep -Fq '"stdout":null' "$legacy/0004/case.json"
+run replay "$base" "$legacy" 0004 "$work/legacy-null-replay" > "$work/result"
+grep -Fq '"replay_match":true' "$work/legacy-null-replay/stdout"

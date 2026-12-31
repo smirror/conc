@@ -176,3 +176,69 @@ inspect
 kill -KILL "$keeper"
 rollback 'channel closed early'
 echo 'checkpoint: rejected non-cooperation, open file and symlink; failed restore, interruption and keeper loss reaped and rolled back: OK'
+
+# Relocating OUT is outside the contract. Never delete the replacement or
+# follow the relocated directory when rolling back an interrupted restore.
+inspect
+mv "$out" "$tmp/live-moved"
+mkdir "$out"
+echo keep > "$out/unrelated"
+kill -TERM "$runner"
+code=0
+wait "$runner" || code=$?
+runner=
+[ "$code" = 125 ]
+grep -Fq 'checkpoint interrupted; checkpoint cleanup: remove OUT: checkpoint OUT replaced' "$tmp/log"
+[ ! -s "$tmp/result" ]
+[ ! -e "/proc/$keeper" ] && [ ! -e "/proc/$a" ] || exit 1
+[ "$(cat "$out/unrelated")" = keep ]
+[ "$(cat "$tmp/live-moved/snapshot/data/count")" = 41 ]
+
+# A successful durable writer must not publish a manifest in a replacement.
+out=$tmp/save-replaced
+code=0
+"$tera" checkpoint save "$base" "$out" -- /writer relocate > "$tmp/result" 2> "$tmp/log" || code=$?
+[ "$code" = 125 ]
+grep -Fq 'checkpoint OUT replaced' "$tmp/log"
+[ ! -s "$tmp/result" ]
+[ ! -e "$out/manifest.json" ]
+[ "$(cat "$out/unrelated")" = keep ]
+[ "$(cat "$out.moved/snapshot/state")" = synthetic ]
+echo 'checkpoint: interrupted restore and successful writer both preserved replacement OUT'
+out=$tmp/retry
+
+# A writer may exit successfully or fail before its worker. The live case
+# leaves the writer and worker in different groups until the session expires.
+uptime_seconds() { awk '{print $1}' /proc/uptime; }
+changed_group() {
+    mode=$1
+    expected=$2
+    shift 2
+    start=$(uptime_seconds)
+    code=0
+    "$tera" checkpoint "$@" "$base" "$out" -- /writer "$mode" > "$tmp/result" 2> "$tmp/log" || code=$?
+    end=$(uptime_seconds)
+    [ "$code" = 125 ]
+    grep -Fq "$expected; checkpoint cleanup: child changed process group" "$tmp/log" || { cat "$tmp/log"; exit 1; }
+    if grep -q 'cleanup incomplete' "$tmp/log"; then cat "$tmp/log"; exit 1; fi
+    [ ! -s "$tmp/result" ]
+    [ ! -e "$out" ]
+    [ "$(cat "$base/data/count")" = 40 ]
+    for role in writer worker; do
+        pid=$(sed -n "s/^$role=\([0-9]*\)$/\1/p" "$tmp/log")
+        [ -n "$pid" ] && [ ! -e "/proc/$pid" ] || exit 1
+    done
+    awk -v start="$start" -v end="$end" -v mode="$mode" 'BEGIN {
+        elapsed = end - start
+        print "checkpoint: " mode ", changed group reaped in " elapsed "s"
+        exit !(mode == "stall" ? elapsed >= 9 && elapsed < 11 : elapsed < 3)
+    }'
+}
+changed_group normal 'unexpected checkpoint worker' save
+changed_group abnormal 'checkpoint save: exit status: 42' save
+changed_group stall 'checkpoint deadline exceeded'
+# Same output path remains usable after rollback.
+"$tera" checkpoint save "$base" "$out" -- /writer clean > "$tmp/result" 2> "$tmp/log"
+[ "$(cat "$out/snapshot/state")" = synthetic ]
+[ -s "$out/manifest.json" ]
+grep -Fq '"operation":"save"' "$tmp/result"

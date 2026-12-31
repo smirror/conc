@@ -210,11 +210,126 @@ check 'Unexpected'
 # A changed input of the same length must actually be supplied to the app.
 fresh
 sed 's/"byte":42/"byte":43/' "$trace" >"$tmp/changed"
-expect 4 replay "$root" "$tmp/changed"
+expect 4 replay "$root" --audit "$tmp/mismatch.audit" "$tmp/changed"
 check 'first discrepancy: output /data/attempt'
+grep -q '"verified":true' "$tmp/mismatch.audit"
 [ "$(cat "$root/data/attempt")" = '1700000000 sample=2b' ]
 fresh
 sed 's/"code":28/"code":0/' "$trace" >"$tmp/changed"
 expect 4 replay "$root" "$tmp/changed"
 check 'first discrepancy: exit expected 0, got 28'
 echo 'save, scoped ENOSPC, non-fired, 10 matching replays and negative controls: OK'
+
+# A failed exclusive reservation must not clean up anyone else's data.
+for name in .conc-events .conc-original attempt value.tmp; do
+    fresh
+    printf 'keep\n' >"$root/data/$name"
+    got=0
+    "$conc" record "$root" "$tmp/rejected" --time 1 --random 2 >"$log" 2>&1 || got=$?
+    [ "$got" = 125 ]
+    [ "$(cat "$root/data/$name")" = keep ]
+    [ ! -e "$tmp/rejected" ]
+    cmp /replay/data/value "$root/data/value"
+done
+
+fresh
+mv "$root/data/value" "$tmp/original"
+expect 125 record "$root" "$tmp/rejected" --time 1 --random 2
+check 'need clean save fixture'
+[ -z "$(ls -A "$root/data")" ]
+[ ! -e "$tmp/rejected" ]
+
+fresh
+ln -s missing "$root/data/.conc-original"
+expect 125 record "$root" "$tmp/rejected" --time 1 --random 2
+[ -L "$root/data/.conc-original" ] && [ ! -e "$root/data/attempt" ] || exit 1
+[ ! -e "$tmp/rejected" ]
+
+# A missing audit is a caller error, not a failed run or replay mismatch.
+fresh
+echo '{"access":{},"service":{"port":9000,"dns":true,"dns_expect":"127.0.0.1"}}' >"$tmp/dns"
+expect 2 record "$root" --config "$tmp/dns" "$tmp/rejected" --time 1 --random 2
+check 'service.dns_expect requires audit'
+expect 2 replay "$root" --config "$tmp/dns" "$trace"
+check 'service.dns_expect requires audit'
+[ ! -e "$tmp/rejected" ]
+[ "$(ls -A "$root/data")" = value ]
+cmp /replay/data/value "$root/data/value"
+
+# A real alias must still fail the writable grant check before save runs.
+policy=$tmp/access.json
+echo '{"access":{"write":["/data"],"execute":["/bin","/lib"]}}' >"$policy"
+fresh
+chown 0:0 "$root/data"
+ln "$root/data/value" "$tmp/alias"
+expect 125 record "$root" --config "$policy" --audit "$tmp/refused.audit" "$tmp/rejected" --time 1 --random 2
+check 'hard link in writable grant'
+[ "$(ls -A "$root/data")" = value ]
+[ "$(stat -c %h "$root/data/value")" = 2 ]
+cmp /replay/data/value "$tmp/alias"
+[ ! -e "$tmp/rejected" ]
+
+. /tests/stop-supervisor.inc
+
+# Interrupt only after rename. Retry without cleanup.
+interrupt_save() {
+    signal=$1
+    shift
+    published=$(ls -1A "$out")
+    fresh
+    cp /save-delayed "$root/bin/save"
+    chmod +x "$root/bin/save"
+    chown 0:0 "$root/data"
+    chown 65534:65534 "$root/data/value"
+    chmod 640 "$root/data/value"
+    before=$(stat -c '%u:%g:%a:%y:%h' "$root/data/value")
+    "$conc" "$@" >"$log" 2>&1 &
+    runner=$!
+    i=0
+    until grep -q '^saved ' "$root/data/value"; do
+        [ "$i" -lt 200 ] || { wait "$runner" || :; exit 1; }
+        sleep 0.01
+        i=$((i + 1))
+    done
+    visible=$(ls -1A "$root/data")
+    if [ "$signal" = STOP ]; then
+        stop_supervisor "$1"
+    else
+        kill -"$signal" "$runner"
+    fi
+    got=0
+    wait "$runner" || got=$?
+    [ "$got" = 125 ]
+    check 'interrupted'
+    [ "$(ls -1A "$out")" = "$published" ]
+    [ "$visible" = "$(printf '.conc-events\nattempt\nvalue')" ]
+    cmp /replay/data/value "$root/data/value"
+    [ "$(stat -c '%u:%g:%a:%y:%h' "$root/data/value")" = "$before" ]
+    [ "$(ls -A "$root/data")" = value ]
+    [ ! -e "$out/$1.audit" ]
+    if [ "$1" = record ]; then
+        [ ! -e "$retry" ]
+    else
+        cmp "$out/recorded" "$retry"
+    fi
+    expect 0 "$@"
+    grep -q '"verified":true' "$out/$1.audit"
+    cmp "$root/data/attempt" "$tmp/expected"
+}
+# The supervisor changes cwd before verifying the selected rootfs.
+cd "$tmp"
+for study in outer stopped; do
+    out=$tmp/$study
+    mkdir "$out"
+    retry=$out/retry.json
+    case $study in
+        outer) record_signal=TERM; replay_signal=INT ;;
+        stopped) record_signal=STOP; replay_signal=STOP ;;
+    esac
+    interrupt_save "$record_signal" record ./root --config "$policy" --audit "$out/record.audit" "$retry" --time 1700000000 --random 42
+    cp "$retry" "$out/recorded"
+    interrupt_save "$replay_signal" replay ./root --config "$policy" --audit "$out/replay.audit" "$retry"
+    check '"replay_match":true'
+    cmp "$out/recorded" "$retry"
+done
+echo 'save: interrupted record and replay restored initial data, same invocations succeeded'

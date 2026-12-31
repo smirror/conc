@@ -1,5 +1,6 @@
 //! Bounded input replay for the offline musl count utility, separate from save.
 use crate::artifact::{digest, hex, valid_digest};
+use crate::replay::cancel;
 use crate::Run;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -180,16 +181,39 @@ fn load(path: &Path) -> io::Result<Trace> {
 fn save(path: &Path, trace: &Trace) -> io::Result<()> {
     let mut data = serde_json::to_vec(trace)?;
     data.push(b'\n');
+    write_record(path, &data, cancel::check)
+}
+
+fn write_record(
+    path: &Path,
+    data: &[u8],
+    commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    if let Err(e) = out.write_all(&data) {
-        fs::remove_file(path)?;
-        return Err(e);
+    // A cancellation while serializing or writing still owns this output.
+    // Once committed, reporting errors must not undo a completed recording.
+    let result = out.write_all(data).and_then(|()| commit());
+    drop(out);
+    if let Err(e) = result {
+        return cancel::finish(Err(e), fs::remove_file(path));
     }
     Ok(())
+}
+
+#[test]
+fn cancellation_at_stream_commit_permits_retry() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("tera-stream-{}", std::process::id()));
+    let result = write_record(&path, b"first", || {
+        assert_eq!(fs::read(&path)?, b"first");
+        Err(io::ErrorKind::Interrupted.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    write_record(&path, b"retry", || Ok(()))?;
+    fs::remove_file(path)
 }
 
 fn usage() -> io::Error {
@@ -197,6 +221,8 @@ fn usage() -> io::Error {
 }
 
 fn mismatch(detail: impl std::fmt::Display) -> io::Result<u8> {
+    // A mismatch commits a replay result just as a successful comparison does.
+    cancel::check()?;
     eprintln!("first discrepancy: {detail}");
     Ok(4)
 }
@@ -281,12 +307,25 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
     } else {
         check_sources(&root, paths)?;
     }
+    cancel::prepare()?;
     let dir = root.join(".tera-stream");
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     // Only remove scratch after exclusive creation, including on launch failure.
     let result = execute(&root, &dir, &inputs, paths, expected.as_ref());
-    fs::remove_dir_all(dir)?;
-    let (code, log, stdout) = result?;
+    if cancel::unreaped(&result) {
+        return result.map(|(code, _, _)| code);
+    }
+    let mut cleanup = if expected.is_some() {
+        cancel::remove(&dir.join("tape"))
+    } else {
+        Ok(())
+    };
+    for file in ["events", "stdout"] {
+        cleanup = cancel::finish(cleanup, cancel::remove(&dir.join(file)));
+    }
+    let cleanup = cancel::finish(cleanup, fs::remove_dir(dir));
+    let (code, log, stdout) = cancel::finish(result, cleanup)?;
+    cancel::check()?;
     if log.ends_with("limit\n") {
         return Err(io::Error::other("stream exceeds 64 events"));
     }
@@ -338,6 +377,7 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
         "stdout": stdout,
         "replay_match": expected.is_some().then_some(true),
     });
+    cancel::check()?;
     if expected.is_none() {
         save(
             &path,
@@ -383,7 +423,9 @@ fn execute(
         tape.flush()?;
         request.env.push("TERA_REPLAY=1".into());
     }
+    cancel::check()?;
     let code = crate::execute(request)?;
+    cancel::check()?;
     let log = dir.join("events");
     let output = dir.join("stdout");
     regular(&log, MAX_TRACE)?;

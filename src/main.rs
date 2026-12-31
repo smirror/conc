@@ -1,11 +1,29 @@
 use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
+// All CLI result writers return io::Result. Propagate write failures (including
+// an early pipe close) instead of panicking, and never mask an existing error
+// when its diagnostic cannot be delivered either.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        writeln!(std::io::stdout().lock(), $($arg)*)?
+    }};
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod artifact;
 mod audit;
 #[cfg(target_os = "linux")]
 mod branch;
 #[cfg(target_os = "linux")]
 mod checkpoint;
+#[cfg(target_os = "linux")]
+mod children;
 mod compare;
 mod fault;
 #[cfg(target_os = "linux")]
@@ -172,7 +190,10 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 let parent = path.parent().ok_or_else(usage)?.canonicalize()?;
                 request.rootfs = request.rootfs.canonicalize()?;
                 if parent.starts_with(&request.rootfs) {
-                    return Err(io::Error::other("audit must be outside rootfs"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "audit must be outside rootfs",
+                    ));
                 }
                 if flag == "--audit" {
                     request.audit = Some(parent.join(name));
@@ -218,10 +239,11 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
 }
 
 #[cfg(target_os = "linux")]
-use linux::{run, verify};
+use linux::{execute, run, verify};
 
 #[cfg(not(target_os = "linux"))]
 fn run(request: Run) -> io::Result<u8> {
+    request.config.validate_audit(false)?;
     verify(&request, 0, false)
 }
 
@@ -233,40 +255,11 @@ fn verify(_: &Run, _: u32, _: bool) -> io::Result<u8> {
     ))
 }
 
-// The supervisor changes cwd and signal masks. Keep the recorder outside it.
-#[cfg(target_os = "linux")]
-fn execute(request: Run) -> io::Result<u8> {
-    // SAFETY: this CLI is single-threaded; the child never returns to the caller.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if pid == 0 {
-        let code = run(request).unwrap_or_else(|e| {
-            eprintln!("tera: {e}");
-            RUNTIME_ERROR
-        });
-        // SAFETY: exit only the forked supervisor, without flushing inherited streams.
-        unsafe { libc::_exit(code.into()) }
-    }
-    let mut status = 0;
-    // SAFETY: status is writable; pid is the supervisor we just created.
-    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
-    if !libc::WIFEXITED(status) {
-        return Err(io::Error::other("supervisor terminated by signal"));
-    }
-    Ok(libc::WEXITSTATUS(status) as u8)
-}
-
 fn main() -> ExitCode {
     match cli(env::args_os().skip(1)) {
         Ok(code) => ExitCode::from(code),
-        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+        // A syscall returning EINVAL is a runtime failure, not a CLI usage error.
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput && err.raw_os_error().is_none() => {
             eprintln!("{err}");
             ExitCode::from(2)
         }
