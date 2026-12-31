@@ -98,16 +98,29 @@ def main():
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
         stage(d / 'iso', args.suites, args.upstream_defaults)
-        if args.skip_branch_benchmark:
+        skip = args.skip_branch_benchmark and 'branches' in args.suites
+        if skip:
             (d / 'iso/tests/skip-branch-benchmark').touch()
+            # A successful early exit would also produce VM-TEST-PASS. Probe
+            # fallthrough after all checks, even those added after the benchmark.
+            end = 'branches: end of functional checks'
+            with (d / 'iso/tests/branches.sh').open('r+') as script:
+                script.seek(0, os.SEEK_END)
+                script.write(f"\necho '{end}'\n")
         try:
             output = boot(d, args.kernel)
         except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
             print((error.stdout or b'')[-3000:].decode(errors='replace'))
             raise
         print(output)
-        if 'VM-TEST-PASS' not in output.splitlines():
+        lines = output.splitlines()
+        if 'VM-TEST-PASS' not in lines:
             raise SystemExit('guest verification failed')
+        if skip:
+            if 'branches: benchmark skipped' not in lines:
+                raise SystemExit('branches did not confirm benchmark skip')
+            if end not in lines:
+                raise SystemExit('branches exited before the end of functional checks')
     if d.exists():
         raise RuntimeError('temporary VM directory still present')
 

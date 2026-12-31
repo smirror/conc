@@ -2,8 +2,10 @@
 import itertools
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import vm
 
@@ -13,6 +15,27 @@ def message(name, path):
                        'target': {'name': 'cli' if name == 'cli' else 'tera'},
                        'profile': {'test': name != 'tera'},
                        'executable': str(path) if path else None}).encode()
+
+
+class BranchCompletion(unittest.TestCase):
+    def test_skip_requires_fallthrough_not_just_a_successful_guest(self):
+        def stage(root, suites, upstream):
+            (root / 'tests').mkdir(parents=True)
+            (root / 'tests/branches.sh').write_text("echo 'branches: benchmark skipped'\n" + tail)
+
+        def boot(directory, kernel):
+            tests = directory / 'iso/tests'
+            self.assertTrue((tests / 'skip-branch-benchmark').is_file())
+            output = subprocess.check_output(['sh', tests / 'branches.sh'], text=True)
+            return output + 'VM-TEST-PASS\n'
+
+        with patch.object(vm, 'stage', stage), patch.object(vm, 'boot', boot), \
+             patch('sys.argv', ['vm.py', '--skip-branch-benchmark', 'branches']), patch('builtins.print'):
+            tail = 'exit 0\n'
+            with self.assertRaisesRegex(SystemExit, 'before the end'):
+                vm.main()
+            tail = ':'
+            vm.main()
 
 
 class CargoArtifacts(unittest.TestCase):

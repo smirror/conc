@@ -142,7 +142,7 @@ python3 -B tools/verify.py --host-only --logs target/private-host
 | `performance` | 分岐と全コピーの比較、M35〜M37 の TCG/HVF 比較 | `--full --bench`。後者は QEMU と固定 APK、HVF 利用許可も必要 |
 | `model` | エージェント試行、M41〜M42 の Git 試行 | `--full --models`、`TERA_MODEL`。Git 試行は QEMU と固定 APK も必要 |
 
-集約時は `tests/vm.py --skip-branch-benchmark` で分岐の機能試験だけを実行する。`tests/vm.py branches` を直接指定すると従来どおり計測も行う。
+集約時は `tests/vm.py --skip-branch-benchmark` で分岐の計測だけを省く。ゲスト用コピーの末尾に到達確認を追加し、`branches: benchmark skipped` と `branches: end of functional checks` の両方を確認する。途中で終了0を返しただけでは合格にしない。`tests/vm.py branches` を直接指定すると従来どおり計測も行う。
 
 モデル推論と測定の両方を許可された環境でのみ `--full --bench --models` を使う。モデル試験の出力は一時領域に作って破棄する。結果を保管する場合は 4・5 の個別手順を使う。
 

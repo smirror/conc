@@ -114,15 +114,6 @@ branch discard "$b"
 [ ! -e "$base/tag" ]
 [ ! -L "$base/link" ]
 
-if [ -f /tests/skip-branch-benchmark ]; then
-    echo 'branches: functional checks passed; benchmark skipped'
-    exit 0
-fi
-
-# 32 MiB plus BusyBox, two simultaneous preparations, ten rounds per method.
-$bb dd if=/dev/zero of="$base/payload" bs=1048576 count=32 2>"$root/dd.log"
-$bb du -sk "$base" >"$root/size"
-read -r base_kib rest <"$root/size"
 measure() {
     method=$1
     shift
@@ -155,19 +146,35 @@ measure() {
     branch discard "$a"
     branch discard "$b"
 }
-round=0
-while [ "$round" -lt 10 ]; do
-    if [ $((round % 2)) -eq 0 ]; then
-        measure overlay
-        measure copy --copy
-    else
-        measure copy --copy
-        measure overlay
-    fi
-    round=$((round + 1))
-done
 
-$bb awk -v arch="$($bb uname -m)" -v kernel="$($bb uname -r)" -v fs="$filesystem" -v base="$base_kib" '
+# Skip only the measurements, never functional checks later in the suite.
+benchmark() {
+    if [ -f /tests/skip-branch-benchmark ]; then
+        echo 'branches: benchmark skipped'
+        return 0
+    fi
+
+    # 32 MiB plus BusyBox, two simultaneous preparations, ten rounds per method.
+    $bb dd if=/dev/zero of="$base/payload" bs=1048576 count=32 2>"$root/dd.log"
+    $bb du -sk "$base" >"$root/size"
+    read -r base_kib rest <"$root/size"
+    round=0
+    while [ "$round" -lt 10 ]; do
+        if [ $((round % 2)) -eq 0 ]; then
+            measure overlay
+            measure copy --copy
+        else
+            measure copy --copy
+            measure overlay
+        fi
+        round=$((round + 1))
+    done
+
+    # The caller supplies the awk report and its input file.
+    $bb awk -v arch="$($bb uname -m)" -v kernel="$($bb uname -r)" -v fs="$filesystem" -v base="$base_kib" "$@"
+}
+
+benchmark '
     function insert(m, t, i) {
         i = ++n[m]
         while (i > 1 && times[m,i-1] > t) { times[m,i] = times[m,i-1]; i-- }
