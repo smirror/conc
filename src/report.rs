@@ -65,6 +65,37 @@ impl Execution {
         matches!(self.exit, 125..=127)
     }
 
+    // The marker disambiguates only a reserved application exit from a
+    // supervisor failure. A failed branch inspection changes the verdict,
+    // not this protocol. Older reports must not infer success from 125..127.
+    pub fn verify_confirmation(
+        &self,
+        dir: &Path,
+        case: &Value,
+        result: &Value,
+        blocked: bool,
+    ) -> io::Result<()> {
+        let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+        if !blocked && case["record"].is_null() && self.reserved_status() {
+            let name = if case["termination"].is_null() {
+                "execution.json"
+            } else {
+                "observation.json"
+            };
+            let observation: Value = crate::artifact::read_json(&dir.join(name))?;
+            if result["executed"] != true
+                || observation.get("signal") != Some(&Value::Null)
+                || observation["timed_out"] != false
+                || observation["injected"] != false
+            {
+                return Err(invalid("unconfirmed application exit"));
+            }
+        } else if result.get("executed").is_some() {
+            return Err(invalid("unexpected application exit marker"));
+        }
+        Ok(())
+    }
+
     pub fn verify(dir: &Path, result: &Value) -> io::Result<Self> {
         let exit = result["exit"]
             .as_u64()

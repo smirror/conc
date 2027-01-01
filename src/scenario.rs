@@ -78,7 +78,9 @@ impl Observation {
         // Without a signal a process may voluntarily return any byte, even 137.
         if !evidence.is_object()
             || observed.signal.is_some_and(|sig| !(1..=64).contains(&sig))
-            || (observed.timed_out && exit != 124)
+            // The supervisor sends SIGKILL for either a deadline or a
+            // scheduled injection and immediately leaves its wait loop.
+            || (observed.timed_out && (exit != 124 || observed.injected))
             || (!observed.timed_out && observed.signal.is_some_and(|sig| exit != 128 + sig))
         {
             return Err(invalid("inconsistent termination evidence"));
@@ -454,21 +456,31 @@ pub(crate) fn verify_diagnostic(
     if spec["config"] != read_json::<Value>(&dir.join("config.json"))? {
         return Err(invalid("inconsistent diagnostic config"));
     }
-    if ["exit", "stdout_sha256", "stderr_sha256", "inspection_error"]
-        .iter()
-        .any(|key| result.get(*key).is_some())
-    {
-        crate::report::Execution::verify(dir, result)?;
+    // Inspection publishes both maps together or neither, and returns
+    // before evaluating change assertions. Validate any evidence it kept.
+    if result.get("changes").is_some() || result.get("contents").is_some() {
+        checks::verify_diff(result)?;
     }
-    if case.audit_refused(dir, result)? {
-        return Ok(());
+    if result.get("change_mismatches").is_some() {
+        return Err(invalid("unexpected diagnostic verdict"));
     }
+    let blocked = case.audit_refused(dir, result)?;
     if result.get("trial_error").is_some() {
+        if result.get("exit").is_some() {
+            crate::report::Execution::verify(dir, result)?;
+        }
         return verify_failed_attempt(dir, spec, result);
+    }
+    // Only inspection failed: the same launch and recording evidence is
+    // required as for a completed trial, even without a comparable verdict.
+    let execution = crate::report::Execution::verify(dir, result)?;
+    execution.verify_confirmation(dir, spec, result, blocked)?;
+    case.verify_rule(dir)?;
+    if blocked {
+        return Ok(());
     }
     case.verify_termination(dir, result)?;
     if let Some(inputs) = &case.record {
-        case.verify_rule(dir)?;
         if result["trace_sha256"] != digest(&dir.join("trace.json"))? {
             return Err(invalid("inconsistent diagnostic trace"));
         }

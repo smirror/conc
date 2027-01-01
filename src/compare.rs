@@ -86,25 +86,7 @@ fn validate_trial(
         _ => return Err(invalid("inconsistent audit request")),
     }
     let blocked = case["audit"] == true && result["audit"]["outcome"] != "verified";
-    // Older reports with a reserved status do not distinguish application
-    // exit from setup failure. Do not infer equal behavior from two failures.
-    if !blocked && case["record"].is_null() && execution.reserved_status() {
-        let name = if case["termination"].is_null() {
-            "execution.json"
-        } else {
-            "observation.json"
-        };
-        let observation = read(name)?;
-        if result["executed"] != true
-            || observation.get("signal") != Some(&Value::Null)
-            || observation["timed_out"] != false
-            || observation["injected"] != false
-        {
-            return Err(invalid("unconfirmed application exit"));
-        }
-    } else if result.get("executed").is_some() {
-        return Err(invalid("unexpected application exit marker"));
-    }
+    execution.verify_confirmation(dir, &case, &result, blocked)?;
     if !blocked && case["monitor"] == true {
         if trial.samples_sha256.as_ref() != Some(&digest(&dir.join("samples.json"))?) {
             return Err(invalid("missing or inconsistent resource samples"));

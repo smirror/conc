@@ -94,6 +94,7 @@ pub(super) fn events(
         crate::scenario::verify_failed_attempt(dir, case, result)?;
     }
     if (recorded && !case["record"].is_object())
+        || (case["monitor"] != true && present(&dir.join("samples.json"))?)
         || (!failed
             && (recorded || !case["termination"].is_null())
             && present(&dir.join("execution.json"))?)
