@@ -35,6 +35,8 @@ struct Case {
     audit: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     monitor: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    behavior: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -203,6 +205,14 @@ impl Case {
         if matches!(self.expect.exit, 125..=127) {
             return Err(invalid(
                 "expect.exit: 125..127 are reserved for runtime errors",
+            ));
+        }
+        if self.behavior
+            && (self.record.is_some()
+                || (self.config.access.is_none() && self.config.service.is_none()))
+        {
+            return Err(invalid(
+                "behavior requires a regular command with isolated network",
             ));
         }
         if self.monitor && self.record.is_some() {

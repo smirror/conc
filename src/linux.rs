@@ -14,6 +14,7 @@ use std::{
 };
 
 mod access;
+mod activity;
 mod group;
 mod mounts;
 mod network;
@@ -121,7 +122,7 @@ fn launch(
         startup::Handoff::Executed => true,
         startup::Handoff::ExecFailed => false,
     };
-    let mut observation = supervise::Observation::start(&request, group, executed);
+    let mut observation = supervise::Observation::start(&request, group, executed, pid);
     let code = supervise::wait(pid, &pidfd, &signals, clock.deadline, &mut observation)?;
     // A returning execve still needs its direct 126/127 status, not a record.
     if executed {
@@ -132,6 +133,15 @@ fn launch(
 
 fn prepare(request: &Run) -> io::Result<Option<access::Mapping>> {
     request.config.validate_audit(request.audit.is_some())?;
+    if request.behavior.is_some()
+        && (request.config.timeout_ms.is_none()
+            || (request.config.access.is_none() && request.config.service.is_none()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "behavior requires timeout and isolated networking",
+        ));
+    }
     // Validate the directory we entered, not a second lookup of the CLI path.
     env::set_current_dir(&request.rootfs).map_err(|err| {
         io::Error::new(

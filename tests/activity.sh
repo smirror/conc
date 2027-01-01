@@ -1,0 +1,190 @@
+#!/bin/sh
+# Disposable offline Linux guest only. Keep private evidence off the console.
+set -eu
+terra=$1
+work=$(mktemp -d)
+trap 'if [ $? = 0 ]; then rm -rf "$work"; else echo "activity diagnostics: $work" >&2; fi' EXIT
+base=$work/base
+reports=$work/reports
+mkdir -m 700 "$reports"
+mkdir -p "$base/bin" "$base/proc" "$base/input" "$base/out"
+cp "$2" "$base/bin/busybox"
+cp /probe "$base/bin/probe"
+echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+export TERA_MANAGED=$work/settings
+cat > "$TERA_MANAGED" <<JSON
+{"format_version":1,"base":"$base","reports":"$reports","programs":{"demo":"/bin/probe"},
+ "config":{"timeout_ms":5000,"limits":{"memory_bytes":67108864,"pids":32,"cpu_quota_us":50000},
+ "access":{"read":["/input"],"write":["/out"],"execute":["/bin"]},"service":{"port":9000}},
+ "network":{"external":false,"loopback":true}}
+JSON
+chmod 600 "$TERA_MANAGED"
+
+snapshot() {
+    find "$report" -type f -exec sha256sum {} \; | sort
+    find "$report" -type l -exec ls -ld {} \; | sort
+}
+view=$work/view
+read_report() {
+    snapshot > "$work/before"
+    code=0
+    "$terra" behavior "$report" > "$view" 2>> "$work/err" || code=$?
+    [ "$code" = "$1" ]
+    snapshot > "$work/after"
+    cmp "$work/before" "$work/after"
+    if [ "$code" = 2 ]; then [ ! -s "$view" ]; return; fi
+    grep -q '"run_id":"' "$view"
+    grep -q '"trials":\[' "$view"
+    grep -q '"trial_id":"0001"' "$view"
+    grep -q '"behavior":{.*"events":\[' "$view"
+}
+events() {
+    if grep -Eiq 'private-|conc\.test|/bin/probe|argv|pid|payload|GET /' "$1"; then exit 1; fi
+    tr -d '[:space:]' < "$1" | tr '}' '\n' > "$work/events"
+}
+# Match all fields on the same event, independent of field order.
+event() {
+    awk -v fields="$*" 'BEGIN { n=split(fields,f," ") }
+        { for(i=1;i<=n && index($0 ",",f[i] ",");i++); if(i>n) found=1 }
+        END { exit !found }' "$work/events"
+}
+managed() {
+    report=$reports/$1
+    code=0
+    "$terra" run --behavior --report "$report" -- demo "$1" private-argv > "$work/result" 2>> "$work/err" || code=$?
+    [ "$code" = "${2:-0}" ]
+    grep -q '"verified":true' "$report/0001/audit.json"
+    read_report "$code"
+    events "$report/0001/behavior.json"
+    events "$view"
+    if [ "$code" = 0 ]; then
+        grep -q '"status":"PASS"' "$work/result"
+        grep -q '"complete":true' "$view"
+        grep -q '"coverage":"complete"' "$view"
+        event '"kind":"exec" "actor":1'
+        if [ "$1" != exec-thread ]; then event '"kind":"exit" "actor":1'; fi
+    fi
+}
+managed quiet
+if grep -q '"kind":"network"' "$view"; then exit 1; fi
+managed http
+event '"kind":"network" "actor":1 "action":"connect" "protocol":"tcp" "family":"ipv4" "address":"127.0.0.1" "port":9000 "outcome":"ok"'
+managed exec-thread
+event '"kind":"replaced" "actor":1 "by":2'
+event '"kind":"exec" "actor":2'
+event '"kind":"network" "actor":2 "action":"connect" "port":9000 "outcome":"ok"'
+event '"kind":"exit" "actor":2'
+managed child
+event '"kind":"spawn" "actor":1 "child":2'
+event '"kind":"exec" "actor":2'
+event '"kind":"network" "actor":2 "action":"connect" "protocol":"tcp" "address":"192.0.2.2" "port":9001 "outcome":"denied" "basis":"tcp_port"'
+event '"kind":"exit" "actor":2'
+managed restricted
+blocked='"kind":"network" "action":"socket" "outcome":"denied" "basis":"socket_filter" "address":null "port":null'
+event "$blocked" '"family":"ipv6" "protocol":"tcp"'
+event "$blocked" '"family":"ipv4" "protocol":"udp"'
+
+managed bind
+event '"kind":"network" "action":"bind" "protocol":"tcp" "address":"127.0.0.1" "port":9002 "outcome":"denied" "basis":"tcp_bind"'
+managed absent
+event '"kind":"exec_failed" "actor":2'
+
+# Trusted control: service creates an isolated netns, without managed socket restrictions.
+echo '{"timeout_ms":5000,"service":{"port":9000,"dns":true}}' > "$work/config"
+"$terra" run "$base" --config "$work/config" --behavior "$work/raw.json" -- /bin/probe dns > "$work/control" 2>> "$work/err"
+[ "$(stat -c %a "$work/raw.json")" = 600 ]
+events "$work/raw.json"
+dns='"protocol":"udp" "family":"ipv4" "address":"127.0.0.1" "port":53 "outcome":"ok"'
+event '"kind":"network" "action":"connect"' "$dns"
+event '"kind":"network" "action":"dns_query_header"' "$dns"
+[ "$(grep -c '"action":"dns_query_header"' "$work/events")" = 3 ]
+event '"action":"connect" "port":9003 "outcome":"failed" "basis":null'
+sent='"kind":"network" "action":"send" "protocol":"udp" "outcome":"ok"'
+event "$sent" '"family":"ipv6" "address":"::1" "port":9002'
+
+# The parent's descriptor now refers to TCP, not the UDP socket it created.
+"$terra" run "$base" --config "$work/config" --behavior "$work/shared.json" -- /bin/probe replace > "$work/shared" 2>> "$work/err"
+events "$work/shared.json"
+if event '"action":"connect" "protocol":"udp"'; then exit 1; fi
+if ! event '"actor":1 "action":"connect" "protocol":"tcp" "address":"127.0.0.1" "port":9000 "outcome":"ok"'; then
+    grep -q '"gaps":\["' "$work/events"
+fi
+
+managed loss 1
+grep -q '"status":"UNKNOWN"' "$work/result"
+grep -q '"complete":false' "$view"
+grep -q '"coverage":"partial"' "$view"
+grep -q '"gaps":\["truncated"\]' "$view"
+[ "$(grep -c '"kind":' "$work/events")" = 2048 ]
+
+# Flooding the observation loop must not starve a mandatory deadline or
+# prevent reaping. Both descendants and their threads loop for 4s if left alone.
+echo '{"timeout_ms":300,"service":{"port":9000}}' > "$work/short"
+code=0
+read -r start rest < /proc/uptime
+"$terra" run "$base" --config "$work/short" --behavior "$work/timeout.json" -- /bin/probe flood > "$work/active" 2>> "$work/err" || code=$?
+[ "$code" = 124 ]
+awk -v start="$start" '{exit ($1-start < 0.28 || $1-start > 2)}' /proc/uptime
+[ "$(grep -cx active "$work/active")" = 4 ]
+events "$work/timeout.json"
+[ "$(grep -c '"kind":"spawn"' "$work/events")" -ge 4 ]
+grep -q '"signal":9' "$work/timeout.json"
+[ -z "$(find /sys/fs/cgroup -name 'conc-*')" ]
+
+# Kill only the supervisor we own after the target has passed its release
+# gate. No final trace is not a complete empty trace. No helper may survive.
+report=$reports/interrupted
+sed -i 's@"demo":"/bin/probe"@"demo":"/bin/busybox"@' "$TERA_MANAGED"
+"$terra" run --behavior --report "$report" -- demo sh -c 'echo ready; exec busybox sleep 30' > "$work/interrupted" 2>> "$work/err" &
+runner=$!
+for i in $(seq 1 150); do
+    [ ! -s "$report/0001/stdout" ] || break
+    sleep 0.01
+done
+grep -qx ready "$report/0001/stdout"
+only_child() {
+    awk '{for (i=1;i<=NF;i++) {child=$i; n++}}
+         END {if (n!=1 || child !~ /^[1-9][0-9]*$/) exit 1; print child}' /proc/"$1"/task/*/children
+}
+supervisor=$(only_child "$runner")
+workload=$(only_child "$supervisor")
+[ "$(awk '/^PPid:/{print $2}' "/proc/$supervisor/status")" = "$runner" ]
+[ "$(awk '/^TracerPid:/{print $2}' "/proc/$workload/status")" = "$supervisor" ]
+kill -KILL "$supervisor"
+if wait "$runner"; then exit 1; fi
+[ ! -e "/proc/$workload" ]
+[ ! -e "$report/0001/.branch" ]
+[ -z "$(find /sys/fs/cgroup -name 'conc-*')" ]
+code=0
+"$terra" behavior "$report" > "$view" 2>> "$work/err" || code=$?
+[ "$code" = 1 ]
+grep -q '"coverage":"unknown"' "$view"
+echo 'activity: interrupted observer: missing evidence, workload recovered: OK'
+
+report=$reports/http
+data=$report/0001/behavior.json
+cp "$data" "$work/original"
+# A matching receipt is not enough: the private outcome proves exit 0.
+end=$report/run-end.json
+cp "$end" "$work/end"
+old=$(sha256sum "$data" | cut -d' ' -f1)
+sed 's/"code":0/"code":42/' "$work/original" > "$data"
+grep -q '"code":42' "$data"
+new=$(sha256sum "$data" | cut -d' ' -f1)
+sed "s/$old/$new/" "$work/end" > "$end"
+grep -q "\"behavior_sha256\":\"$new\"" "$end"
+read_report 2
+sed 's/"address":"127.0.0.1","port":9000/"address":null,"port":null/' "$work/original" > "$data"
+new=$(sha256sum "$data" | cut -d' ' -f1)
+[ "$new" != "$old" ]
+sed "s/$old/$new/" "$work/end" > "$end"
+read_report 2
+cp "$work/end" "$end"
+cp "$work/original" "$data"
+read_report 0
+cp "$reports/quiet/0001/behavior.json" "$data"
+read_report 2
+rm "$data"
+ln -s "$work/original" "$data"
+read_report 2
+echo 'activity: verified process and network evidence, observation loss and tamper rejection: OK'

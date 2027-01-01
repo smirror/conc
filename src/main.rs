@@ -18,6 +18,7 @@ macro_rules! eprintln {
 
 mod artifact;
 mod audit;
+mod behavior;
 #[cfg(target_os = "linux")]
 mod branch;
 mod check;
@@ -50,8 +51,9 @@ mod trusted;
 mod wire;
 
 const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       terra run ROOTFS --config FILE --behavior NEW_FILE -- /absolute/command [ARG ...]
        terra run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
-       terra run [--report NEW_REPORT] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
+       terra run [--report NEW_REPORT] [--behavior] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
        terra plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        terra verify ROOTFS --pid HOST_PID [--config FILE] [--json]
        terra record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
@@ -67,6 +69,7 @@ const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/comman
        terra trials BASE REPORT_DIR
        terra check REPORT [--profile standard|strict|lifecycle] [--skip CHECK]... [--srt FILE] [--plugin SPEC]
        terra import REPORT --srt FILE
+       terra behavior REPORT
        terra inspect REPORT
        terra export REPORT --format jsonl
        terra scenario check SPEC
@@ -97,6 +100,8 @@ struct Run {
     #[cfg(target_os = "linux")]
     samples: Option<PathBuf>,
     #[cfg(target_os = "linux")]
+    behavior: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     kill_after_ms: Option<u32>,
     config: plan::Config,
 }
@@ -114,6 +119,13 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             return Ok(0);
         }
         "check" | "import" => return check::cli(verb, args),
+        "behavior" => {
+            let root = args.next().filter(|s| !s.is_empty()).ok_or_else(usage)?;
+            if args.next().is_some() {
+                return Err(usage());
+            }
+            return behavior::cli(&PathBuf::from(root));
+        }
         "inspect" | "export" => {
             let root = args.next().filter(|s| !s.is_empty()).ok_or_else(usage)?;
             let jsonl = verb == "export";
@@ -203,7 +215,14 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     if verb == "run"
         && matches!(
             request.rootfs.to_str(),
-            Some("--" | "--report" | "--profile" | "--skip" | "--plugin" | "--with-srt")
+            Some(
+                "--" | "--report"
+                    | "--profile"
+                    | "--skip"
+                    | "--plugin"
+                    | "--with-srt"
+                    | "--behavior"
+            )
         )
     {
         return scenario::managed(std::iter::once(request.rootfs.into_os_string()).chain(args));
@@ -216,7 +235,9 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
             }
             #[cfg(target_os = "linux")]
-            Some(flag @ ("--audit" | "--observe" | "--samples")) if verb == "run" => {
+            Some(flag @ ("--audit" | "--observe" | "--samples" | "--behavior"))
+                if verb == "run" =>
+            {
                 let file = PathBuf::from(args.next().ok_or_else(usage)?);
                 let name = file.file_name().ok_or_else(usage)?;
                 let path = std::path::absolute(&file)?;
@@ -230,6 +251,10 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 }
                 if flag == "--audit" {
                     request.audit = Some(parent.join(name));
+                } else if flag == "--behavior" {
+                    if request.behavior.replace(parent.join(name)).is_some() {
+                        return Err(usage());
+                    }
                 } else if flag == "--samples" {
                     request.samples = Some(parent.join(name));
                 } else {

@@ -7,17 +7,21 @@ use std::{
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
-fn check_size(len: u64) -> io::Result<()> {
-    if len > MAX_BYTES {
+fn check_size(len: u64, limit: u64) -> io::Result<()> {
+    if len > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "journal record exceeds 1 MiB",
+            "journal record exceeds size limit",
         ));
     }
     Ok(())
 }
 
 pub(super) fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+    Ok(serde_json::from_slice(&load_bytes(path, MAX_BYTES)?)?)
+}
+
+pub(super) fn load_bytes(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -46,17 +50,17 @@ pub(super) fn load<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T>
     if !meta.is_file() {
         return Err(invalid());
     }
-    check_size(meta.len())?;
+    check_size(meta.len(), limit)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    check_size(bytes.len() as u64)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    check_size(bytes.len() as u64, limit)?;
     if bytes.len() as u64 != meta.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "journal file changed while reading",
         ));
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -70,7 +74,7 @@ pub(super) fn new_id() -> io::Result<String> {
 pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
     use std::io::Write;
     let bytes = serde_json::to_vec(value)?;
-    check_size(bytes.len() as u64)?;
+    check_size(bytes.len() as u64, MAX_BYTES)?;
     publish(path, &bytes, File::write_all)
 }
 
