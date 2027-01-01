@@ -138,16 +138,16 @@ run_case() {
             field ready true
             field requested true
             field response_valid false ;;
-        early-stop|ignore-stop)
+        early-stop|ignore-stop|autonomous)
             field response_valid true
             field stopped false
-            if [ "$mode" = ignore-stop ]; then field waited true; field stop_sent true; fi ;;
+            if [ "$mode" != early-stop ]; then field waited true; field stop_sent true; fi ;;
     esac
     case $mode in
         not-ready|no-reply|ignore-stop) awk -v a="$start" -v b="$finish" 'BEGIN {exit (b-a < 0.8 || b-a > 2.8)}' ;;
     esac
 }
-for mode in good startup-failed not-ready no-reply invalid-reply early-stop ignore-stop; do run_case "$mode"; done
+for mode in good startup-failed not-ready no-reply invalid-reply early-stop ignore-stop autonomous; do run_case "$mode"; done
 run_case interrupt wait-ready
 run_case recovered good
 run_case retained wait-ready

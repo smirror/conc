@@ -335,7 +335,7 @@ fn claims_recording(result: &serde_json::Value) -> bool {
 pub(crate) fn verify_unlaunched(dir: &Path, result: &serde_json::Value) -> io::Result<()> {
     use crate::artifact::present;
     if claims_recording(result)
-        || ["termination", "executed", "change_mismatches"]
+        || ["termination", "executed", "change_mismatches", "service"]
             .iter()
             .any(|k| result.get(*k).is_some())
         || ["changes", "contents"].iter().any(|k| {
@@ -435,7 +435,7 @@ pub(crate) fn verify_failed_attempt(
     let recording = !spec["record"].is_null();
     let termination = !spec["termination"].is_null();
     if claims_recording(result)
-        || ["termination", "executed", "change_mismatches"]
+        || ["termination", "executed", "change_mismatches", "service"]
             .iter()
             .any(|key| result.get(*key).is_some())
         || result
@@ -507,6 +507,7 @@ pub(crate) fn verify_diagnostic(
     // required as for a completed trial, even without a comparable verdict.
     let execution = crate::report::Execution::verify(dir, result)?;
     execution.verify_confirmation(dir, spec, result, blocked)?;
+    service::verify(dir, result, case.lifecycle.filter(|_| !blocked))?;
     case.verify_rule(dir)?;
     if blocked {
         return Ok(());

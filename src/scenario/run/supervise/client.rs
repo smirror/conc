@@ -24,6 +24,16 @@ pub(in crate::scenario::run) struct Client {
     valid_exit: bool,
 }
 
+// The supervisor also holds a read end until it exits. A successful write
+// proves only queuing. On Linux FIONREAD works on either end of a pipe and
+// reports unread bytes even after the last reader has closed.
+fn consumed(stdin: &ChildStdin) -> bool {
+    let mut bytes: libc::c_int = -1;
+    // SAFETY: live pipe fd; FIONREAD writes exactly one int.
+    let result = unsafe { libc::ioctl(stdin.as_raw_fd(), libc::FIONREAD, &mut bytes) };
+    result == 0 && bytes == 0
+}
+
 impl Client {
     pub(in crate::scenario::run) fn new(dir: &Path) -> io::Result<Self> {
         let stdout = File::open(dir.join("stdout"))?;
@@ -65,6 +75,9 @@ impl Client {
         };
         let complete = self.complete(expected)?;
         let now = Instant::now();
+        if complete && r.requested && !consumed(stdin) {
+            return Err(io::Error::other("service did not consume its command"));
+        }
         if r.response_valid && !r.stop_sent {
             if !complete {
                 return Err(io::Error::other("lost client response"));
@@ -98,7 +111,10 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn exited(&mut self) {
+    pub(super) fn exited(&mut self, stdin: Option<&ChildStdin>) {
+        if !stdin.is_some_and(consumed) {
+            return;
+        }
         // The process can return between two polls. Preserve a response
         // already delivered, but never infer the hold or STOP handshake.
         if self.receipt.requested

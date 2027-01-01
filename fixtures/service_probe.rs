@@ -36,7 +36,11 @@ fn serve(mode: &str) -> io::Result<()> {
     if mode == "early-stop" {
         return Ok(());
     }
-    expect(&mut input, b"STOP\n")?;
+    if mode == "autonomous" {
+        sleep(Duration::from_millis(250));
+    } else {
+        expect(&mut input, b"STOP\n")?;
+    }
     if response.elapsed() < Duration::from_millis(80) {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -60,7 +64,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "wait-ready" => sleep(Duration::from_millis(500)),
-        "good" | "invalid-reply" | "early-stop" | "ignore-stop" | "no-reply" => {}
+        "good" | "invalid-reply" | "early-stop" | "ignore-stop" | "no-reply" | "autonomous" => {}
         _ => return ExitCode::from(2),
     }
     match serve(mode) {

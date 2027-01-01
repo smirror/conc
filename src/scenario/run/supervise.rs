@@ -178,7 +178,7 @@ fn wait(
         if unsafe { info.si_pid() } == pid {
             if info.si_code == libc::CLD_EXITED {
                 if let Some(client) = client {
-                    client.exited();
+                    client.exited(child.stdin.as_ref());
                 }
                 // WNOWAIT still reserves the PID. A very short trial may
                 // finish before the first pin. Only absence proves cleanup
