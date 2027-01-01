@@ -10,6 +10,13 @@ cp "$2" "$base/bin/busybox"
 echo original > "$base/data/value"
 echo +memory > /sys/fs/cgroup/cgroup.subtree_control
 run() { "$tera" scenario "$@"; }
+journal() (
+    code=0; "$tera" inspect "$1" > "$work/inspect" || code=$?
+    [ "$code" = "$2" ]
+    grep -q "\"complete\":$3" "$work/inspect"
+    code=0; "$tera" export "$1" --format jsonl > "$work/events" || code=$?
+    [ "$code" = "$2" ]
+)
 cp /tests/termination.json "$work/load"
 run check "$work/load"
 cat > "$base/load" <<'SH'
@@ -44,6 +51,8 @@ code=0; run test "$base" "$work/timeout" "$work/late" >/dev/null || code=$?
 grep -q '"timed_out":true' "$work/late/0001/observation.json"
 grep -q '"exit":124' "$work/late/0001/result.json"
 run compare "$work/late" "$work/late" | grep -q '"equal":true'
+journal "$work/late" 0 true
+grep -q '"stage":"stop".*"outcome":"timeout"' "$work/events"
 invalid=0
 for field in deadline signal unknown missing injection; do
     source=late; id=0001; files='observation.json result.json'
@@ -86,6 +95,8 @@ for suffix in a b; do
     grep -q '"executed":true' "$work/app-$suffix/0001/result.json"
     grep -q '"exit":125' "$work/app-$suffix/0001/result.json"
 done
+journal "$work/setup-a" 1 false
+grep -q '"stage":"cleanup".*"outcome":"ok"' "$work/events"
 code=0; run compare "$work/setup-a" "$work/setup-b" > "$work/diff" 2> "$work/error" || code=$?
 [ "$code" = 2 ] && [ ! -s "$work/diff" ] || exit 1
 run compare "$work/app-a" "$work/app-b" | grep -q '"equal":true'
@@ -105,6 +116,22 @@ sed 's|/bin/busybox|/bin/bad|' "$work/fast" > "$work/bad"
 code=0; run test "$base" "$work/bad" "$work/failed-exec" > /dev/null 2> "$work/error" || code=$?
 [ "$code" = 125 ] && [ ! -e "$work/failed-exec/0001/observation.json" ] || exit 1
 grep -q 'execution not confirmed (supervisor exit 126)' "$work/failed-exec/0001/result.json"
+journal "$work/failed-exec" 1 false
+reject_journal() (
+    report=$1
+    for action in inspect export; do
+        set -- "$action" "$report"
+        if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
+        code=0; "$tera" "$@" > "$work/partial" 2> "$work/error" || code=$?
+        [ "$code" = 2 ] && [ ! -s "$work/partial" ] && [ -s "$work/error" ] || exit 1
+    done
+)
+cp -a "$work/failed-exec" "$work/damaged-exec"
+printf x >> "$work/damaged-exec/0001/stderr"
+reject_journal "$work/damaged-exec"
+grep -q '"stage":"execute".*"missing":"execution_unconfirmed"' "$work/events"
+grep -q '"stage":"stop"' "$work/events"
+if grep -q '"stage":"stop".*"exit":' "$work/events"; then exit 1; fi
 echo 'termination: 10 post-exec 1 ms injections and failed exec control: OK'
 
 # A delayed, internal readiness probe keeps the workload behind the launch
@@ -137,6 +164,8 @@ cat > "$work/single" <<'JSON'
 {"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","sh","-c","echo ready; busybox sleep 0.5"],"config":{"timeout_ms":2000,"limits":{"memory_bytes":16777216}},"expect":{"exit":0}}]}
 JSON
 sed 's/"count":1,"parallel":1/"count":2,"parallel":2/;s/"sh","-c"/"setsid","\/bin\/busybox","sh","-c"/' "$work/single" > "$work/pair"
+# The uninterrupted single-worker retry confirms a voluntary target exit 127.
+sed -i 's/sleep 0.5"/sleep 0.5; exit 127"/' "$work/single"
 stop_confirmed() {
     kill -STOP "$1"
     i=0
@@ -206,8 +235,16 @@ stopped_trial() (
     if [ "$sig" = STOP ]; then
         grep -q '"matched":true' "$out/0002/result.json"
         grep -q '"exit":0' "$out/0002/result.json"
+        journal "$out" 1 false
+        for artifact in stdout stderr config.json; do
+            cp -a "$out" "$work/damaged-$artifact"
+            printf x >> "$work/damaged-$artifact/0002/$artifact"
+            reject_journal "$work/damaged-$artifact"
+        done
     else
         grep -q '"trial_error":"[^"]*trials interrupted' "$result"
+        journal "$out" 1 false
+        grep -Eq '"missing":"(interrupted|supervisor_stopped)"' "$work/events"
     fi
     scenario_clean "$out"
     awk -v start="$start" -v signal="$sig" '{print "scenario stop " signal ": cleanup confirmed in " ($1-start) "s"}' /proc/uptime
@@ -220,8 +257,12 @@ for sig in STOP TERM INT; do
     out=$work/stopped-$sig
     stopped_trial
     retry=$work/retry-$sig
-    run test "$base" "$suite" "$retry" > /dev/null
+    code=0; run test "$base" "$suite" "$retry" > /dev/null || code=$?
+    if [ "$sig" = STOP ]; then [ "$code" = 0 ]; else [ "$code" = 1 ]; fi
     run compare "$retry" "$retry" | grep -q '"equal":true'
     scenario_clean "$retry"
 done
+journal "$work/retry-INT" 0 true
+grep -q '"stage":"execute".*"outcome":"ok"' "$work/events"
+grep -Eq '"stage":"stop".*"exit":127[,}]' "$work/events"
 echo 'termination: stopped scenario supervisor, parallel peer, pending TERM/INT, cleanup and retries: OK'

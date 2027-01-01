@@ -64,17 +64,35 @@ struct Observation {
     timed_out: bool,
 }
 
-impl Termination {
-    fn fired(self, evidence: &serde_json::Value, exit: u8) -> io::Result<bool> {
+pub(crate) fn verify_stop(evidence: &serde_json::Value, exit: u8) -> io::Result<()> {
+    if Observation::verified(evidence, exit)?.injected {
+        return Err(invalid("unexpected injection on an ordinary command"));
+    }
+    Ok(())
+}
+
+impl Observation {
+    fn verified(evidence: &serde_json::Value, exit: u8) -> io::Result<Self> {
         let observed = Observation::deserialize(evidence)?;
         // Match linux::supervise: a deadline overrides the final wait status.
         // Without a signal a process may voluntarily return any byte, even 137.
         if !evidence.is_object()
             || observed.signal.is_some_and(|sig| !(1..=64).contains(&sig))
-            || (observed.timed_out && exit != 124)
+            // The supervisor sends SIGKILL for either a deadline or a
+            // scheduled injection and immediately leaves its wait loop.
+            || (observed.timed_out && (exit != 124 || observed.injected))
             || (!observed.timed_out && observed.signal.is_some_and(|sig| exit != 128 + sig))
-            || (matches!(self, Self::Oom {}) && (observed.injected || observed.oom_kill.is_none()))
         {
+            return Err(invalid("inconsistent termination evidence"));
+        }
+        Ok(observed)
+    }
+}
+
+impl Termination {
+    fn fired(self, evidence: &serde_json::Value, exit: u8) -> io::Result<bool> {
+        let observed = Observation::verified(evidence, exit)?;
+        if matches!(self, Self::Oom {}) && (observed.injected || observed.oom_kill.is_none()) {
             return Err(invalid("inconsistent termination evidence"));
         }
         Ok(observed.signal == Some(9)
@@ -225,6 +243,255 @@ impl Case {
         }
         Ok(())
     }
+
+    fn verify_rule(&self, dir: &Path) -> io::Result<()> {
+        let rule = dir.join("rule.json");
+        if crate::artifact::present(&rule)?
+            .then(|| Scenario::load(&rule))
+            .transpose()?
+            != self.fault
+        {
+            return Err(invalid("inconsistent recording rule"));
+        }
+        Ok(())
+    }
+
+    // Inspection failures can still have a complete capture, but no branch diff.
+    fn verify_capture(
+        &self,
+        dir: &Path,
+        result: &serde_json::Value,
+        inputs: &Inputs,
+    ) -> io::Result<crate::save_trace::Trace> {
+        use crate::artifact::input;
+        use serde_json::Value;
+        let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
+        let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;
+        let recorded: crate::save_trace::Trace = serde_json::from_value(trace.clone())?;
+        let fired = result["fired_count"]
+            .as_u64()
+            .ok_or_else(|| invalid("missing fired_count"))?;
+        let not_fired = self.fault.is_some() && fired == 0;
+        let status = if not_fired { 3 } else { recorded.code };
+        if !recorded.matches_capture(inputs.seconds, inputs.byte, self.fault, fired)
+            || recorded.output.len() != crate::save_trace::FILES.len()
+            || result["exit"] != status
+            || trace != event["trace"]
+            || trace != serde_json::to_value(&recorded)?
+            || event["injection"] != recorded.injection(fired)
+            || event["preserved"] != recorded.preserved()
+            || event.get("replay_match") != Some(&Value::Null)
+            || result["application_exit"] != trace["code"]
+            || result["files"] != trace["output"]
+            || result["fired_count"] != event["fired_count"]
+            // Inspection errors may omit both maps. If present, the diff
+            // must agree with the recording regardless of the verdict.
+            || (result.get("changes").is_some() && !recorded.matches_diff(result))
+        {
+            return Err(invalid("inconsistent recording"));
+        }
+        Ok(recorded)
+    }
+}
+
+fn claims_recording(result: &serde_json::Value) -> bool {
+    ["files", "application_exit", "fired_count", "trace_sha256"]
+        .iter()
+        .any(|key| result.get(*key).is_some())
+}
+
+/// A refusal is evidence of *no target*, not just permission to skip the
+/// normal checks. Neither a failed inspection nor a fresh digest can make
+/// target evidence consistent with that state. Check before projecting it.
+pub(crate) fn verify_unlaunched(dir: &Path, result: &serde_json::Value) -> io::Result<()> {
+    use crate::artifact::present;
+    if claims_recording(result)
+        || ["termination", "executed", "change_mismatches"]
+            .iter()
+            .any(|k| result.get(*k).is_some())
+        || ["changes", "contents"].iter().any(|k| {
+            result
+                .get(*k)
+                .is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty()))
+        })
+    {
+        return Err(invalid("target results without a launch"));
+    }
+    for name in [
+        "execution.json",
+        "observation.json",
+        "samples.json",
+        "trace.json",
+    ] {
+        if present(&dir.join(name))? {
+            return Err(invalid("target evidence without a launch"));
+        }
+    }
+    Ok(())
+}
+
+impl Case {
+    // Completed and diagnostic trials must agree about the launch boundary.
+    // A stopped supervisor may have produced no audit snapshot at all. That
+    // is an unconfirmed launch, never evidence of an audit refusal.
+    fn audit_refused(&self, dir: &Path, result: &serde_json::Value) -> io::Result<bool> {
+        use crate::artifact::{input, present};
+        if !self.audit {
+            if result.get("audit").is_some() || present(&dir.join("audit.json"))? {
+                return Err(invalid("unexpected audit"));
+            }
+            return Ok(false);
+        }
+        let Some(snapshot) = result.get("audit") else {
+            if result.get("trial_error").is_some() && result.get("exit").is_none() {
+                return Ok(false);
+            }
+            return Err(invalid("missing audit result"));
+        };
+        if *snapshot != crate::audit::snapshot(dir, &self.config)? {
+            return Err(invalid("inconsistent audit result"));
+        }
+        if snapshot["outcome"] == "verified" {
+            return Ok(false);
+        }
+        verify_unlaunched(dir, result)?;
+        // startup::resolve may observe cancellation after verify has already
+        // written the refusal. reap::startup_failure then returns 128 + the
+        // Linux signal (HUP, INT, QUIT, TERM), not a target exit.
+        if result["matched"] != false
+            || result.get("trial_error").is_some()
+            || !matches!(result["exit"].as_u64(), Some(124 | 125 | 129..=131 | 143))
+            || input(&dir.join("stdout"))?.metadata()?.len() != 0
+        {
+            return Err(invalid("inconsistent blocked execution"));
+        }
+        Ok(true)
+    }
+
+    // Return whether the requested effect fired. Evidence must agree even
+    // when checking the branch diff itself failed and no verdict is usable.
+    fn verify_termination(&self, dir: &Path, result: &serde_json::Value) -> io::Result<bool> {
+        let observation = dir.join("observation.json");
+        match (self.termination, result.get("termination")) {
+            (None, None) if !crate::artifact::present(&observation)? => Ok(true),
+            (Some(effect), Some(evidence))
+                if *evidence == crate::artifact::read_json::<serde_json::Value>(&observation)? =>
+            {
+                effect.fired(evidence, u8::deserialize(&result["exit"])?)
+            }
+            _ => Err(invalid("missing or inconsistent termination evidence")),
+        }
+    }
+}
+
+pub(crate) const UNCONFIRMED: &str = "execution not confirmed";
+
+fn unconfirmed_exit(code: i32) -> String {
+    format!("{UNCONFIRMED} (supervisor exit {code})")
+}
+
+/// `inspect_result` preserves the supervisor status in exactly one trial
+/// error: it finished checking for a stop receipt and found none. Other
+/// errors discard the collected result; a supervisor can leave partial files
+/// in that case. Check the same boundary on capture and on readback.
+pub(crate) fn verify_failed_attempt(
+    dir: &Path,
+    spec: &serde_json::Value,
+    result: &serde_json::Value,
+) -> io::Result<()> {
+    use crate::artifact::present;
+    let error = result["trial_error"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid trial error"))?;
+    let recording = !spec["record"].is_null();
+    let termination = !spec["termination"].is_null();
+    if claims_recording(result)
+        || ["termination", "executed", "change_mismatches"]
+            .iter()
+            .any(|key| result.get(*key).is_some())
+        || result
+            .get("inspection_error")
+            .is_some_and(|v| !v.is_string())
+        || (!recording && present(&dir.join("trace.json"))?)
+    {
+        return Err(invalid("target results without execution confirmation"));
+    }
+    if let Some(exit) = result.get("exit") {
+        let code = u8::deserialize(exit)?;
+        if recording
+            || result.get("preparation_failed").is_some()
+            || error != unconfirmed_exit(i32::from(code))
+            || present(&dir.join("execution.json"))?
+            || present(&dir.join("observation.json"))?
+        {
+            return Err(invalid("inconsistent missing execution receipt"));
+        }
+    } else if error.starts_with(UNCONFIRMED)
+        || [
+            "audit",
+            "inspection_error",
+            "stdout_sha256",
+            "stderr_sha256",
+            "changes",
+            "contents",
+        ]
+        .iter()
+        .any(|key| result.get(*key).is_some())
+        || (!termination && present(&dir.join("observation.json"))?)
+        || ((termination || recording) && present(&dir.join("execution.json"))?)
+    {
+        return Err(invalid("inconsistent interrupted trial"));
+    }
+    Ok(())
+}
+
+/// Failed trials do not have a comparable verdict. Recheck the evidence
+/// they did collect without requiring streams from an unstarted supervisor.
+pub(crate) fn verify_diagnostic(
+    dir: &Path,
+    spec: &serde_json::Value,
+    result: &serde_json::Value,
+) -> io::Result<()> {
+    use crate::artifact::{digest, read_json};
+    use serde_json::Value;
+    let case = Case::deserialize(spec)?;
+    case.validate()?;
+    if spec["config"] != read_json::<Value>(&dir.join("config.json"))? {
+        return Err(invalid("inconsistent diagnostic config"));
+    }
+    // Inspection publishes both maps together or neither, and returns
+    // before evaluating change assertions. Validate any evidence it kept.
+    if result.get("changes").is_some() || result.get("contents").is_some() {
+        checks::verify_diff(result)?;
+    }
+    if result.get("change_mismatches").is_some() {
+        return Err(invalid("unexpected diagnostic verdict"));
+    }
+    let blocked = case.audit_refused(dir, result)?;
+    if result.get("trial_error").is_some() {
+        if result.get("exit").is_some() {
+            crate::report::Execution::verify(dir, result)?;
+        }
+        return verify_failed_attempt(dir, spec, result);
+    }
+    // Only inspection failed: the same launch and recording evidence is
+    // required as for a completed trial, even without a comparable verdict.
+    let execution = crate::report::Execution::verify(dir, result)?;
+    execution.verify_confirmation(dir, spec, result, blocked)?;
+    case.verify_rule(dir)?;
+    if blocked {
+        return Ok(());
+    }
+    case.verify_termination(dir, result)?;
+    if let Some(inputs) = &case.record {
+        if result["trace_sha256"] != digest(&dir.join("trace.json"))? {
+            return Err(invalid("inconsistent diagnostic trace"));
+        }
+        case.verify_capture(dir, result, inputs)?;
+    } else if claims_recording(result) || crate::artifact::present(&dir.join("trace.json"))? {
+        return Err(invalid("unexpected recording"));
+    }
+    Ok(())
 }
 
 /// Recheck the verdict from the artifacts, not just the two stored booleans.
@@ -236,7 +503,7 @@ pub(crate) fn verify_result(
     origin: Option<&crate::provenance::Origin>,
     base: &mut crate::provenance::ReportBase,
 ) -> io::Result<()> {
-    use crate::artifact::{input, present};
+    use crate::artifact::present;
     use serde_json::Value;
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
@@ -245,10 +512,7 @@ pub(crate) fn verify_result(
     }
     checks::verify_diff(result)?;
     // The recorder writes its rule before the audit can block execution.
-    let rule = dir.join("rule.json");
-    if present(&rule)?.then(|| Scenario::load(&rule)).transpose()? != case.fault {
-        return Err(invalid("inconsistent recording rule"));
-    }
+    case.verify_rule(dir)?;
     let expect = &case.expect;
     // Legacy null placeholders and omission describe the same case.
     if let Some(fields) = spec["expect"].as_object_mut() {
@@ -263,77 +527,18 @@ pub(crate) fn verify_result(
     {
         changes.sort_by_key(Value::to_string);
     }
-    if case.audit && result["audit"] != crate::audit::snapshot(dir, &case.config)? {
-        return Err(invalid("inconsistent audit result"));
-    }
-    let blocked = case.audit && result["audit"]["outcome"] != "verified";
-    let observation = dir.join("observation.json");
-    if present(&observation)? != (!blocked && case.termination.is_some()) {
-        return Err(invalid("missing or unexpected termination evidence"));
-    }
-    if blocked {
-        if result["matched"] != false
-            || !matches!(result["exit"].as_u64(), Some(124 | 125))
-            || [
-                "trace_sha256",
-                "application_exit",
-                "files",
-                "fired_count",
-                "termination",
-                "change_mismatches",
-            ]
-            .iter()
-            .any(|key| result.get(key).is_some())
-            || result["changes"] != serde_json::json!({})
-            || result["contents"] != serde_json::json!({})
-            || input(&dir.join("stdout"))?.metadata()?.len() != 0
-            || present(&dir.join("trace.json"))?
-        {
-            return Err(invalid("inconsistent blocked execution"));
-        }
+    if case.audit_refused(dir, result)? {
         return Ok(());
     }
-    let mut matched = true;
-    if let Some(effect) = case.termination {
-        let evidence: Value = serde_json::from_reader(input(&observation)?)?;
-        if evidence != result["termination"] {
-            return Err(invalid("inconsistent termination evidence"));
-        }
-        matched &= effect.fired(&evidence, u8::deserialize(&result["exit"])?)?;
-    } else if result.get("termination").is_some() {
-        return Err(invalid("unexpected termination evidence"));
-    }
+    let mut matched = case.verify_termination(dir, result)?;
     if let (Some(inputs), Some(n)) = (&case.record, expect.fired_count) {
-        let event: Value = serde_json::from_reader(input(&dir.join("stdout"))?)?;
-        let trace: Value = serde_json::from_reader(input(&dir.join("trace.json"))?)?;
-        let recorded: crate::save_trace::Trace = serde_json::from_value(trace.clone())?;
-        let fired = result["fired_count"]
-            .as_u64()
-            .ok_or_else(|| invalid("missing fired_count"))?;
-        let not_fired = case.fault.is_some() && fired == 0;
-        let status = if not_fired { 3 } else { recorded.code };
-        if !recorded.matches_capture(inputs.seconds, inputs.byte, case.fault, fired)
-            || !recorded.matches_diff(result)
-            || result["exit"] != status
-            || trace != event["trace"]
-            || trace != serde_json::to_value(&recorded)?
-            || event["injection"] != recorded.injection(fired)
-            || event["preserved"] != recorded.preserved()
-            || event.get("replay_match") != Some(&Value::Null)
-            || result["application_exit"] != trace["code"]
-            || result["files"] != trace["output"]
-            || result["fired_count"] != event["fired_count"]
-            || !base.recording(recorded.initial)
-        {
+        let recorded = case.verify_capture(dir, result, inputs)?;
+        if !base.recording(recorded.initial) {
             return Err(invalid("inconsistent recording"));
         }
         matched &= result["fired_count"] == n && result["application_exit"] == expect.exit;
     } else {
-        if ["files", "application_exit", "fired_count", "trace_sha256"]
-            .iter()
-            .any(|key| result.get(key).is_some())
-            || present(&dir.join("trace.json"))?
-        {
+        if claims_recording(result) || present(&dir.join("trace.json"))? {
             return Err(invalid("unexpected recording"));
         }
         matched &=

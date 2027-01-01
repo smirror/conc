@@ -36,9 +36,25 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
     if !dir.symlink_metadata()?.is_dir() {
         return Err(invalid("expected a real trial directory"));
     }
+    let result = read_json(&dir.join("result.json"))?;
+    validate_trial(dir, trial, base, result)
+}
+
+// Revalidate a finalized peer even when another trial prevented publication
+// of summary.json. The journal supplies its pre-cleanup verdict, not an Origin.
+pub(crate) fn journal_peer(dir: &Path, trial: &Trial, result: Value) -> io::Result<(Value, Value)> {
+    let entry = validate_trial(dir, trial, &mut ReportBase::default(), result)?;
+    Ok((entry.case, entry.result))
+}
+
+fn validate_trial(
+    dir: &Path,
+    trial: &Trial,
+    base: &mut ReportBase,
+    mut result: Value,
+) -> io::Result<Entry> {
     let read = |name: &str| read_json::<Value>(&dir.join(name));
     let mut case = read("case.json")?;
-    let mut result = read("result.json")?;
     if !case["command"]
         .as_array()
         .is_some_and(|args| !args.is_empty() && args.iter().all(Value::is_string))
@@ -70,25 +86,7 @@ fn load(dir: &Path, trial: &Trial, base: &mut ReportBase) -> io::Result<Entry> {
         _ => return Err(invalid("inconsistent audit request")),
     }
     let blocked = case["audit"] == true && result["audit"]["outcome"] != "verified";
-    // Older reports with a reserved status do not distinguish application
-    // exit from setup failure. Do not infer equal behavior from two failures.
-    if !blocked && case["record"].is_null() && execution.reserved_status() {
-        let name = if case["termination"].is_null() {
-            "execution.json"
-        } else {
-            "observation.json"
-        };
-        let observation = read(name)?;
-        if result["executed"] != true
-            || observation.get("signal") != Some(&Value::Null)
-            || observation["timed_out"] != false
-            || observation["injected"] != false
-        {
-            return Err(invalid("unconfirmed application exit"));
-        }
-    } else if result.get("executed").is_some() {
-        return Err(invalid("unexpected application exit marker"));
-    }
+    execution.verify_confirmation(dir, &case, &result, blocked)?;
     if !blocked && case["monitor"] == true {
         if trial.samples_sha256.as_ref() != Some(&digest(&dir.join("samples.json"))?) {
             return Err(invalid("missing or inconsistent resource samples"));
@@ -122,6 +120,15 @@ fn read_report(root: &Path) -> io::Result<(Report, InputEvidence)> {
         load(&root.join(&trial.id), trial, &mut base)
     })?;
     Ok((entries, base.finish().map_err(invalid)?))
+}
+
+// Presentation uses the same validation as comparison, but preserves trial
+// order rather than the comparison key (which can be a user-provided name).
+pub(crate) fn journal_trials(root: &Path) -> io::Result<Vec<(Value, Value)>> {
+    let (entries, _) = read_report(root)?;
+    let mut entries: Vec<_> = entries.into_values().collect();
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(entries.into_iter().map(|e| (e.case, e.result)).collect())
 }
 
 #[cfg(target_os = "linux")]
