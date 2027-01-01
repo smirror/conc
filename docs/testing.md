@@ -18,6 +18,8 @@
 
 ## 1. ローカルの確認
 
+Apple Silicon での[ネイティブ観測](native.md)は、専用の合成対象を明示的に起動する別試験。下のテストや `--full` では実行しない。
+
 ```sh
 python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 python3 -B tools/check_docs.py
@@ -87,7 +89,9 @@ python3 -B tests/vm.py --upstream-defaults containerd
 
 ## 4. VM 隔離と実モデルの試験
 
-この2つは `tests/vm.py` のスイートとは別の入口。最初に Linux 用の `terra` をビルドする。
+`terra run --scenario offline-llm` は [M53 の専用 VM](offline-llm.md) で確認する。`python3 -B tests/vm.py llm --llm-models "$models"` を単独実行する。`--full` や下記の GGUF 試験の結果で代用しない。
+
+次の2つは `tests/vm.py` のスイートとは別の入口。最初に Linux 用の `terra` をビルドする。
 
 ```sh
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
