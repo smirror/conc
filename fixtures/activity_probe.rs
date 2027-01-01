@@ -101,6 +101,25 @@ fn flood() {
 fn main() {
     match std::env::args().nth(1).unwrap().as_str() {
         "quiet" => println!("private-output"),
+        "exec-blocked" => {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            unsafe extern "C" {
+                fn listen(fd: i32, backlog: i32) -> i32;
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            // SAFETY: live TCP listener. On Linux backlog 0 admits one
+            // connection. Leave it queued so the second connect blocks.
+            assert_eq!(unsafe { listen(listener.as_raw_fd(), 0) }, 0);
+            let _first = TcpStream::connect(addr).unwrap();
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(120));
+                panic!("{}", Command::new("/bin/probe").arg("http").exec());
+            });
+            let _second = TcpStream::connect(addr);
+            panic!("unexpected return from blocked connect");
+        }
         "exec-thread" => {
             use std::os::unix::process::CommandExt;
             thread::spawn(|| panic!("{}", Command::new("/bin/probe").arg("http").exec()))

@@ -138,6 +138,11 @@ impl Task {
                     self.sockets = self.snapshot();
                 }
                 if let Some(p) = self.pending.take() {
+                    // Internal restart codes are not final syscall results.
+                    if matches!(info[3] as i64, -512 | -513 | -514 | -516) {
+                        report.gap(Gap::Interrupted);
+                        return Ok(());
+                    }
                     self.sockets
                         .borrow_mut()
                         .leave(p, info[3] as i64, self.actor, config, report);
@@ -245,6 +250,9 @@ impl<'a> Collector<'a> {
                     .ok_or_else(|| io::Error::other("unknown exec actor"))?;
                 let by = running.actor;
                 if let Some(displaced) = self.tasks.insert(pid, running) {
+                    if displaced.pending.is_some() {
+                        self.report.gap(Gap::Interrupted);
+                    }
                     self.report.push(Event::Replaced {
                         actor: displaced.actor,
                         by,

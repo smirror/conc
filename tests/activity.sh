@@ -102,6 +102,15 @@ event '"action":"connect" "port":9003 "outcome":"failed" "basis":null'
 sent='"kind":"network" "action":"send" "protocol":"udp" "outcome":"ok"'
 event "$sent" '"family":"ipv6" "address":"::1" "port":9002'
 
+# When a worker replaces a leader blocked in connect, the latter has no
+# separate exit status. Losing that syscall must never produce complete evidence.
+"$terra" run "$base" --config "$work/config" --behavior "$work/blocked.json" -- /bin/probe exec-blocked > "$work/blocked" 2>> "$work/err"
+events "$work/blocked.json"
+grep -q '"interrupted"' "$work/blocked.json"
+event '"kind":"replaced" "actor":1 "by":2'
+event '"kind":"network" "actor":2 "action":"connect" "port":9000 "outcome":"ok"'
+event '"kind":"exit" "actor":2 "code":0'
+
 # The parent's descriptor now refers to TCP, not the UDP socket it created.
 "$terra" run "$base" --config "$work/config" --behavior "$work/shared.json" -- /bin/probe replace > "$work/shared" 2>> "$work/err"
 events "$work/shared.json"
