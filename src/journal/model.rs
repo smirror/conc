@@ -87,13 +87,20 @@ pub(super) fn events(
     if refused || result["preparation_failed"] == true {
         crate::scenario::verify_unlaunched(dir, result)?;
     }
+    let failed = result.get("trial_error").is_some();
+    if failed {
+        // A partial receipt is possible after interruption, but never after a
+        // completed check explicitly reported its absence.
+        crate::scenario::verify_failed_attempt(dir, case, result)?;
+    }
     if (recorded && !case["record"].is_object())
-        || ((recorded || !case["termination"].is_null()) && present(&dir.join("execution.json"))?)
+        || (!failed
+            && (recorded || !case["termination"].is_null())
+            && present(&dir.join("execution.json"))?)
     {
         return Err(super::invalid());
     }
     let mut evidence = Evidence::default();
-    let failed = result.get("trial_error").is_some();
     if case["monitor"] == true && result["preparation_failed"] != true {
         // A failed supervisor can still leave a usable prefix. Absence on
         // interruption is a gap, not a reason to discard the primary error.
@@ -145,7 +152,7 @@ fn primary_error(result: &Value) -> Option<&'static str> {
             "supervisor_stopped"
         } else if text.contains("trials interrupted") {
             "interrupted"
-        } else if text.starts_with("execution not confirmed") {
+        } else if text.starts_with(crate::scenario::UNCONFIRMED) {
             "execution_unconfirmed"
         } else {
             "trial_error"

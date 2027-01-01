@@ -1,6 +1,8 @@
 //! Offline inspection and JSONL export of fixed scenario reports.
 #[path = "journal/audit.rs"]
 mod audit;
+#[path = "journal/unconfirmed.rs"]
+mod unconfirmed;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

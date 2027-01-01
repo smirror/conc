@@ -379,6 +379,67 @@ impl Case {
     }
 }
 
+pub(crate) const UNCONFIRMED: &str = "execution not confirmed";
+
+fn unconfirmed_exit(code: i32) -> String {
+    format!("{UNCONFIRMED} (supervisor exit {code})")
+}
+
+/// `inspect_result` preserves the supervisor status in exactly one trial
+/// error: it finished checking for a stop receipt and found none. Other
+/// errors discard the collected result; a supervisor can leave partial files
+/// in that case. Check the same boundary on capture and on readback.
+pub(crate) fn verify_failed_attempt(
+    dir: &Path,
+    spec: &serde_json::Value,
+    result: &serde_json::Value,
+) -> io::Result<()> {
+    use crate::artifact::present;
+    let error = result["trial_error"]
+        .as_str()
+        .ok_or_else(|| invalid("invalid trial error"))?;
+    let recording = !spec["record"].is_null();
+    let termination = !spec["termination"].is_null();
+    if claims_recording(result)
+        || ["termination", "executed", "change_mismatches"]
+            .iter()
+            .any(|key| result.get(*key).is_some())
+        || result
+            .get("inspection_error")
+            .is_some_and(|v| !v.is_string())
+        || (!recording && present(&dir.join("trace.json"))?)
+    {
+        return Err(invalid("target results without execution confirmation"));
+    }
+    if let Some(exit) = result.get("exit") {
+        let code = u8::deserialize(exit)?;
+        if recording
+            || result.get("preparation_failed").is_some()
+            || error != unconfirmed_exit(i32::from(code))
+            || present(&dir.join("execution.json"))?
+            || present(&dir.join("observation.json"))?
+        {
+            return Err(invalid("inconsistent missing execution receipt"));
+        }
+    } else if error.starts_with(UNCONFIRMED)
+        || [
+            "audit",
+            "inspection_error",
+            "stdout_sha256",
+            "stderr_sha256",
+            "changes",
+            "contents",
+        ]
+        .iter()
+        .any(|key| result.get(*key).is_some())
+        || (!termination && present(&dir.join("observation.json"))?)
+        || ((termination || recording) && present(&dir.join("execution.json"))?)
+    {
+        return Err(invalid("inconsistent interrupted trial"));
+    }
+    Ok(())
+}
+
 /// Failed trials do not have a comparable verdict. Recheck the evidence
 /// they did collect without requiring streams from an unstarted supervisor.
 pub(crate) fn verify_diagnostic(
@@ -403,15 +464,7 @@ pub(crate) fn verify_diagnostic(
         return Ok(());
     }
     if result.get("trial_error").is_some() {
-        // The supervisor could have stopped before finishing the evidence
-        // files. Do not promote an unconfirmed attempt into a target result.
-        if claims_recording(result)
-            || result.get("termination").is_some()
-            || result.get("executed").is_some()
-        {
-            return Err(invalid("target results without execution confirmation"));
-        }
-        return Ok(());
+        return verify_failed_attempt(dir, spec, result);
     }
     case.verify_termination(dir, result)?;
     if let Some(inputs) = &case.record {

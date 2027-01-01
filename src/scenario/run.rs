@@ -396,8 +396,7 @@ fn inspect_result(
             }
         })?
         else {
-            report["trial_error"] =
-                format!("execution not confirmed (supervisor exit {code})").into();
+            report["trial_error"] = super::unconfirmed_exit(code).into();
             return Ok(report);
         };
         let evidence: Value = serde_json::from_reader(file)?;
