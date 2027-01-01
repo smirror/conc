@@ -19,6 +19,10 @@ pub(crate) struct Config {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Access {
     pub rootless: bool,
+    // Only the private test peer, never a host route. Omit the default so
+    // the canonical representation of existing cases stays unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub synthetic_peer: bool,
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
     pub execute: Vec<PathBuf>,
@@ -104,6 +108,12 @@ impl Limits {
 
 impl Config {
     pub(crate) fn validate_audit(&self, audit: bool) -> io::Result<()> {
+        if !audit && self.access.as_ref().is_some_and(|a| a.synthetic_peer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "synthetic peer requires audit",
+            ));
+        }
         if !audit
             && self
                 .service

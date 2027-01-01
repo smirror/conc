@@ -85,10 +85,15 @@ impl Settings {
         {
             return Err(invalid());
         }
-        let settings: Self = serde_json::from_slice(&bytes)?;
-        let config = &settings.config;
+        let mut settings: Self = serde_json::from_slice(&bytes)?;
+        // Only the two explicit network switches select the topology. Never
+        // inherit a host route, even when the off-loopback fixture is enabled.
+        if raw["config"]["access"].get("synthetic_peer").is_some() {
+            return Err(invalid());
+        }
+        let config = &mut settings.config;
+        config.access.as_mut().ok_or_else(invalid)?.synthetic_peer = settings.network.external;
         if settings.format_version != 1
-            || settings.network.external
             || settings.network.loopback != config.service.is_some()
             || config.limits.controls().count() != 3
             || config.limits.parent.is_some()
@@ -240,9 +245,26 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         // supplied in the settings or on the command line.
         result["report_name"] = json!(root.file_name().and_then(|s| s.to_str()));
     }
+    let failure = run
+        .as_ref()
+        .err()
+        .and_then(io::Error::get_ref)
+        .and_then(|err| err.downcast_ref::<super::CleanupFailure>());
     let branch = root.join("0001/.branch");
-    if !matches!(artifact::present(&branch), Ok(false)) {
-        result["recovery_required"] = json!({"trial_id":"0001","resource":"branch"});
+    let absent = matches!(artifact::present(&branch), Ok(false));
+    let branch_pending = !absent || failure.is_some_and(|f| f.branch);
+    if branch_pending || failure.is_some() {
+        let resource = if branch_pending { "branch" } else { "cgroup" };
+        let mut recovery = json!({"trial_id":"0001","resource":resource});
+        if let Some(failure) = failure {
+            if let Some(locator) = &failure.cgroup {
+                recovery["cgroup"] = locator.clone();
+            }
+            if failure.children {
+                recovery["children_unconfirmed"] = true.into();
+            }
+        }
+        result["recovery_required"] = recovery;
     }
     if request.srt {
         result["subject"] = "srt_preflight".into();
@@ -261,7 +283,10 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             .any(|e| e["stage"] == "cleanup" && e["outcome"] != "ok")
     }) && result.get("recovery_required").is_none()
     {
-        result["recovery_required"] = json!({"trial_id":"0001","resource":"trial_resources"});
+        // An inconsistent receipt is not authority to name or remove anything.
+        result["error"] = "unverified_recovery".into();
+        println!("{result}");
+        return Ok(1);
     }
     if request.srt {
         // The tested nested runtime cannot establish a sandbox with the

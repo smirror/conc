@@ -1,7 +1,11 @@
 //! Launch policy only. Audit independently checks the requested configuration.
+mod peer;
 use super::{access, service};
 use crate::plan::{Access, Config, Service};
 use std::{io, net::Ipv4Addr, os::unix::net::UnixStream, time::Instant};
+
+pub(super) const PEER: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 9001);
 
 enum Routes {
     Inherit,
@@ -62,6 +66,13 @@ impl<'a> Policy<'a> {
         gate: &mut Option<UnixStream>,
         deadline: Option<Instant>,
     ) -> io::Result<(Option<Ipv4Addr>, Option<access::Receipt>)> {
+        if self
+            .workload
+            .as_ref()
+            .is_some_and(|(access, _)| access.synthetic_peer)
+        {
+            peer::start(gate)?;
+        }
         if self.bring_up_loopback {
             service::loopback()?;
         }

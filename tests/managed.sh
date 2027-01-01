@@ -165,6 +165,39 @@ settings "$local_only" ''
 reject demo
 settings "$local_only" ',"service":{"port":9000}'
 pass --report "$reports/local" -- demo sh -ec '[ "$(busybox wget -qO - http://127.0.0.1:9000/)" = ok ]'
+# Same workload in the four topologies. The only non-loopback route is
+# a point-to-point link to a disposable worker in a second network namespace.
+for external in true false; do
+    for loopback in false true; do
+        extra=''
+        if [ "$loopback" = true ]; then extra=',"service":{"port":9000}'; fi
+        settings "\"external\":$external,\"loopback\":$loopback" "$extra"
+        dest=$reports/net-$external-$loopback
+        pass --report "$dest" -- demo sh -ec '
+            get() { busybox wget -T 2 -qO - "http://$1/" || echo denied; }
+            echo "$(get 192.0.2.2:9001) $(get 127.0.0.1:9000) $(get 192.0.2.2:9002)"
+        '
+        peer=denied; local=denied
+        if [ "$external" = true ]; then peer=peer; fi
+        if [ "$loopback" = true ]; then local=ok; fi
+        grep -qx "$peer $local denied" "$dest/0001/stdout"
+        grep -q '"verified":true' "$dest/0001/audit.json"
+        if [ "$external" = true ]; then grep -q 'access.peer' "$dest/0001/audit.json"; fi
+        echo "managed: external=$external loopback=$loopback: $peer $local; ungranted port denied"
+    done
+done
+# Even with the same allowed port, neither fixture substitutes for the other.
+settings '"external":true,"loopback":true' ',"service":{"port":9001}'
+pass --report "$reports/same-port" -- demo sh -ec '
+    [ "$(busybox wget -qO - http://192.0.2.2:9001/)" = peer ]
+    [ "$(busybox wget -qO - http://127.0.0.1:9001/)" = ok ]'
+# No spare PID for the peer. Do not silently run with fewer constraints.
 settings '"external":true,"loopback":false' ''
+sed -i 's/"pids":32/"pids":1/' "$TERA_MANAGED"
+fail run --report "$reports/no-peer" -- demo echo forbidden-launch
+[ ! -s "$reports/no-peer/0001/stdout" ]
+grep -q '"matched":false' "$reports/no-peer/0001/result.json"
+settings "$off" ''
+sed -i 's/"access":{/"access":{"synthetic_peer":true,/' "$TERA_MANAGED"
 reject demo
 echo 'managed: verified runs, reports, failure cleanup and network policy: OK'

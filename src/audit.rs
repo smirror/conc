@@ -4,6 +4,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io, path::Path};
 
+pub(crate) fn endpoint(port: Option<u16>, peer: bool) -> String {
+    let local = port.map(|n| format!("127.0.0.1:{n}"));
+    match (local, peer) {
+        (Some(addr), true) => format!("{addr},192.0.2.2:9001"),
+        (None, true) => "192.0.2.2:9001".to_owned(),
+        (Some(addr), false) => addr,
+        (None, false) => "denied".to_owned(),
+    }
+}
+
 #[derive(Deserialize)]
 struct Report {
     verified: bool,
@@ -119,12 +129,15 @@ fn verify_requests(config: &Config, audit: &Report) -> io::Result<()> {
         expected.insert("access.read", json!(profile.read).to_string());
         expected.insert("access.write", json!(profile.write).to_string());
         expected.insert("access.execute", json!(profile.execute).to_string());
+        if profile.synthetic_peer {
+            expected.insert("access.peer", "HTTP 200 peer".into());
+        }
         expected.insert(
             "access.tcp",
-            expected
-                .get("tcp.listener")
-                .cloned()
-                .unwrap_or_else(|| "denied".into()),
+            endpoint(
+                config.service.as_ref().map(|s| s.port),
+                profile.synthetic_peer,
+            ),
         );
         expected.insert("NoNewPrivs", "1".into());
         expected.insert("Seccomp", "2".into());

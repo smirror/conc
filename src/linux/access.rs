@@ -109,6 +109,7 @@ pub(super) struct Receipt {
     pub write: Vec<std::path::PathBuf>,
     pub execute: Vec<std::path::PathBuf>,
     pub tcp: Option<u16>,
+    pub synthetic_peer: bool,
     pub dns_answer: Option<std::net::Ipv4Addr>,
     pub http_response: Option<bool>,
     pub http_delay: Option<crate::audit::HttpDelay>,
@@ -206,6 +207,21 @@ impl Receipt {
         {
             return Err(io::Error::other("restricted UDP socket was not denied"));
         }
+        if self.synthetic_peer {
+            // A grant alone doesn't establish connectivity. Verify the worker
+            // from the restricted client before the supervisor permits exec.
+            let limit = Duration::from_secs(1);
+            let mut socket =
+                std::net::TcpStream::connect_timeout(&super::network::PEER.into(), limit)?;
+            socket.set_read_timeout(Some(limit))?;
+            socket.set_write_timeout(Some(limit))?;
+            socket.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+            let mut reply = Vec::new();
+            socket.take(1024).read_to_end(&mut reply)?;
+            if !reply.starts_with(b"HTTP/1.0 200 OK\r\n") || !reply.ends_with(b"\r\n\r\npeer\n") {
+                return Err(io::Error::other("unexpected synthetic peer response"));
+            }
+        }
         let denied = if let Some(port) = self.tcp {
             let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
             let probe = super::service::DELAY_PROBE.get();
@@ -246,7 +262,12 @@ impl Receipt {
         } else {
             1
         };
-        if !matches!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,denied)),Err(e) if e.kind()==io::ErrorKind::PermissionDenied)
+        let probe_ip = if self.synthetic_peer {
+            *super::network::PEER.ip()
+        } else {
+            std::net::Ipv4Addr::LOCALHOST
+        };
+        if !matches!(std::net::TcpStream::connect((probe_ip,denied)),Err(e) if e.kind()==io::ErrorKind::PermissionDenied)
         {
             return Err(io::Error::other("ungranted TCP port was not denied"));
         }
@@ -290,7 +311,11 @@ pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receip
             grants.push(path.clone());
         }
     }
-    if let Some(rule) = tcp_grant(&tcp) {
+    let peer = access.synthetic_peer.then_some(super::network::PEER.port());
+    let additional = RestrictedTcp {
+        connect: peer.filter(|port| Some(*port) != tcp.connect),
+    };
+    for rule in tcp_grant(&tcp).into_iter().chain(tcp_grant(&additional)) {
         // SAFETY: NET_PORT accepts a pair of u64s, port in host byte order.
         unsafe {
             check(
@@ -298,8 +323,9 @@ pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receip
                 "Landlock TCP grant",
             )?;
         }
-        installed.tcp = Some(rule.port as u16);
     }
+    installed.tcp = tcp.connect;
+    installed.synthetic_peer = access.synthetic_peer;
     // SAFETY: only the single-threaded workload child is affected. Before exec,
     // empty the capability bounding set, disable root's implicit privileges and
     // disallow future privilege gains. No lowering of these restrictions on error.
@@ -336,12 +362,12 @@ pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receip
             "apply Landlock",
         )?;
     }
-    filter_sockets(tcp.connect.is_some())?;
+    filter_sockets(tcp.connect.is_some() || peer.is_some())?;
     Ok(installed)
 }
 
 // Landlock limits TCP ports, not other socket types. In a private network
-// namespace only the loopback fixture is present. Refuse all other new sockets.
+// namespace only the requested fixtures exist. Refuse all other new sockets.
 const X86_64: u32 = 0xc000003e;
 const AARCH64: u32 = 0xc00000b7;
 

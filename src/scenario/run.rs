@@ -82,6 +82,24 @@ fn launch(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Re
     Ok(Pending::Prepared(execute(&work, dir, case, replay)))
 }
 
+// Keep generated recovery data separate from private diagnostics. Managed
+// callers must never parse error text or echo paths from the report.
+#[derive(Debug)]
+struct CleanupFailure {
+    message: String,
+    cgroup: Option<Value>,
+    branch: bool,
+    children: bool,
+}
+
+impl std::fmt::Display for CleanupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CleanupFailure {}
+
 fn finish(
     pending: Pending,
     dir: &Path,
@@ -92,6 +110,7 @@ fn finish(
 ) -> io::Result<bool> {
     let work = dir.join(".branch");
     let mut cleanup_errors = Vec::new();
+    let mut cgroup = None;
     if let Err(err) = sweep {
         cleanup_errors.push(format!("batch recovery: {err}"));
     }
@@ -101,11 +120,12 @@ fn finish(
         Pending::Prepared(outcome) => outcome,
     };
     let result = outcome.and_then(|outcome| {
-        if let Err(err) = outcome
+        if let Err(retained) = outcome
             .recovery
             .and_then(|g| g.map_or(Ok(()), |g| g.remove()))
         {
-            cleanup_errors.push(format!("supervisor cgroup: {err}"));
+            cleanup_errors.push(format!("supervisor cgroup: {}", retained.error));
+            cgroup = Some(retained.locator);
         }
         let code = outcome.status.map_err(io::Error::other)?;
         if !cleanup_errors.is_empty() {
@@ -128,6 +148,7 @@ fn finish(
         let captured = j.capture(dir, &json!(case), &report);
         (j, captured)
     });
+    let before_branch = cleanup_errors.len();
     if !prepared {
         // Never discard a path we could not exclusively acquire. The only
         // confirmation of rollback is absence, including no dangling link.
@@ -164,6 +185,9 @@ fn finish(
             let detail = cleanup_errors.join("; ");
             message.push_str(&format!("; {detail}"));
             report["cleanup_error"] = detail.into();
+            if let Some(locator) = &cgroup {
+                report["cgroup_recovery"] = locator.clone();
+            }
         } else if prepared {
             message.push_str("; branch discarded");
         } else {
@@ -174,6 +198,14 @@ fn finish(
         }
         if let Err(err) = save(dir.join("result.json"), &report) {
             message.push_str(&format!("; saving result: {err}"));
+        }
+        if !cleanup_errors.is_empty() {
+            return Err(io::Error::other(CleanupFailure {
+                message,
+                cgroup,
+                branch: cleanup_errors.len() != before_branch,
+                children: sweep.is_err(),
+            }));
         }
         return Err(io::Error::other(message));
     }

@@ -178,15 +178,28 @@ pub(super) fn append(
                 result,
             ));
         }
-        let endpoint = |port: Option<u16>| {
-            port.map_or_else(|| "denied".to_owned(), |n| format!("127.0.0.1:{n}"))
-        };
+        if profile.synthetic_peer {
+            let measured = receipt
+                .filter(|r| r.synthetic_peer)
+                .map(|_| {
+                    (
+                        "HTTP 200 peer".to_owned(),
+                        PathBuf::from("restricted off-loopback HTTP client"),
+                    )
+                })
+                .ok_or_else(unknown);
+            rows.push(Observation::new("access.peer", "HTTP 200 peer", measured));
+        }
+        use crate::audit::endpoint;
         let result = receipt
-            .map(|r| (endpoint(r.tcp), installed.to_owned()))
+            .map(|r| (endpoint(r.tcp, r.synthetic_peer), installed.to_owned()))
             .ok_or_else(unknown);
         rows.push(Observation::new(
             "access.tcp",
-            &endpoint(config.service.as_ref().map(|s| s.port)),
+            &endpoint(
+                config.service.as_ref().map(|s| s.port),
+                profile.synthetic_peer,
+            ),
             result,
         ));
     }

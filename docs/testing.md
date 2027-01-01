@@ -69,7 +69,7 @@ gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
 | 終了原因と資源測定 | `termination monitor` | OOM と指定時刻の強制終了、実行中の CPU・メモリ・論理 I/O、親の上限変更と厳密比較の拒否、異常時の回収 |
 | 外部入力・途中からの復元 | `stream checkpoint` | 入力変更後の再生、履歴を再読せず受注集計を継続 |
 | OCI と実 shim | `oci containerd` | 操作、未対応設定の拒否、終了値・削除の一致 |
-| 外部検査・管理実行 | `checker managed` | 外部検査の隔離、コンテナの自動起動、停止と回収。実 SRT は専用の資材が必要なため [別試験](managed.md) |
+| 外部検査・管理実行 | `checker managed managed-recovery` | 外部検査の隔離、コンテナの自動起動、通信の4通り、停止と残留 cgroup の明示回収。実 SRT は専用の資材が必要なため [別試験](managed.md) |
 
 ## 3. 全スイートを確認する
 
@@ -78,7 +78,7 @@ gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
 ```sh
 python3 -B tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
 python3 -B tests/vm.py scenario apps stream checkpoint audit wire
-python3 -B tests/vm.py termination monitor checker managed
+python3 -B tests/vm.py termination monitor checker managed managed-recovery
 python3 -B tests/persistent.py
 python3 -B tests/vm.py --upstream-defaults containerd
 ```
