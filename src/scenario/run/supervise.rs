@@ -132,13 +132,28 @@ fn wait(
         // SAFETY: a nonzero si_pid identifies the child event returned above.
         if unsafe { info.si_pid() } == pid {
             if info.si_code == libc::CLD_EXITED {
+                // WNOWAIT still reserves the PID. A very short trial may
+                // finish before the first pin. Only absence proves cleanup
+                // then; a matching name is never authority to remove it.
+                let recovery = match (pinned, parent.as_deref()) {
+                    (None, Some(dir)) => {
+                        match crate::artifact::present(&dir.join(format!("conc-{pid}"))) {
+                            Ok(false) => Ok(None),
+                            Ok(true) => {
+                                Err(io::Error::other("unverified supervisor cgroup remains"))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    (proof, _) => Ok(proof),
+                };
                 let code = child
                     .try_wait()?
                     .and_then(|s| s.code())
                     .ok_or_else(|| io::Error::other("missing supervisor exit"))?;
                 return Ok(Outcome {
                     status: Ok(code),
-                    recovery: Ok(pinned),
+                    recovery,
                 });
             }
             if info.si_code == libc::CLD_STOPPED || info.si_code == libc::CLD_TRAPPED {
@@ -217,6 +232,28 @@ fn isolated_batch_recovery() -> io::Result<()> {
         Some(libc::ECHILD)
     );
     assert!(!super::sweep(false)?);
+    // Simulate a very short successful supervisor leaving a directory it
+    // never held open. Its name is not authority for us to delete it.
+    let parent = std::env::temp_dir().join(format!("tera-unpinned-{}", std::process::id()));
+    fs::create_dir(&parent)?;
+    let mut short = Command::new("/bin/sh");
+    short
+        .args(["-c", "mkdir \"$1/conc-$$\"", "test"])
+        .arg(&parent);
+    let outcome = wait(
+        &mut short,
+        Some(parent.clone()),
+        false,
+        Instant::now() + Duration::from_secs(3),
+    )?;
+    assert_eq!(outcome.status.unwrap(), 0);
+    assert!(outcome.recovery.is_err());
+    let mut entries = fs::read_dir(&parent)?;
+    let entry = entries.next().unwrap()?;
+    assert!(entry.file_name().to_string_lossy().starts_with("conc-"));
+    assert!(entries.next().is_none());
+    fs::remove_dir(entry.path())?;
+    fs::remove_dir(parent)?;
     // Neither STOP nor cancellation is needed to enforce the outer clock.
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "read line"]).stdin(Stdio::piped());

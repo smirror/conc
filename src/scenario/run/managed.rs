@@ -144,15 +144,18 @@ impl Request {
         let mut srt = false;
         loop {
             let flag = args.next().ok_or_else(invalid)?;
+            let mut value = || {
+                args.next()
+                    .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
+                    .ok_or_else(invalid)
+            };
             match flag.to_str() {
                 Some("--") => break,
                 Some("--with-srt") if !srt => srt = true,
-                Some("--report") if report.is_none() => {
-                    report = Some(PathBuf::from(args.next().ok_or_else(invalid)?))
-                }
+                Some("--report") if report.is_none() => report = Some(PathBuf::from(value()?)),
                 Some("--profile" | "--skip" | "--plugin") => {
                     checks.push(flag);
-                    checks.push(args.next().ok_or_else(invalid)?);
+                    checks.push(value()?);
                 }
                 _ => return Err(invalid()),
             }
@@ -284,6 +287,14 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }
         result["events"] = view["events"].clone();
     }
+    // Signals stay blocked until cleanup. A cancellation can arrive while
+    // rechecking the sealed report or running the selected checks.
+    if crate::trials::uninterrupted().is_err() {
+        result["interrupted"] = true.into();
+        result["status"] = "ERROR".into();
+    }
     println!("{result}");
-    Ok(u8::from(result["status"] != "PASS"))
+    Ok(u8::from(
+        result["status"] != "PASS" || crate::trials::uninterrupted().is_err(),
+    ))
 }

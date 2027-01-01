@@ -58,6 +58,13 @@ fail() {
     if "$tera" "$@" >> "$work/rejected" 2>> "$work/err"; then exit 1; fi
     clean
 }
+# A missing option argument must not swallow a required isolation option.
+for opt in --plugin --report --skip --profile; do
+    code=0
+    "$tera" run "$opt" --with-srt -- demo echo forbidden-launch > "$work/invalid" 2>> "$work/err" || code=$?
+    [ "$code" = 2 ] && [ ! -s "$work/invalid" ] || exit 1
+    [ -z "$(ls -A "$reports")" ]
+done
 pass -- demo sh /bin/test
 set -- "$reports"/*
 [ "$#" = 1 ]
@@ -94,6 +101,18 @@ done
 grep -qx ready "$interrupt/0001/stdout"
 kill -TERM "$runner"
 if wait "$runner"; then exit 1; fi
+clean
+
+# Cancellation during digest verification must not leave a passing command.
+late=$reports/late
+dd if=/dev/zero of="$base/input/block" bs=65536 count=64 2>/dev/null
+"$tera" run --report "$late" -- demo dd if=/input/block bs=65536 count=64 > "$work/late" 2>> "$work/err" &
+runner=$!
+while [ ! -f "$late/summary.json" ]; do kill -0 "$runner"; sleep 0.01; done
+kill -TERM "$runner"
+if wait "$runner"; then exit 1; fi
+grep -q '"interrupted":true' "$work/late"
+rm "$base/input/block"
 clean
 
 # Prevent discard of a live trial by placing a foreign entry in the private
