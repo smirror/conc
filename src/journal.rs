@@ -254,10 +254,14 @@ fn read(root: &Path) -> io::Result<View> {
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn test_view(root: &Path) -> io::Result<Value> {
-    Ok(serde_json::to_value(read(root)?)?)
+// Only the same verified, allowlisted projection as `inspect` can reach a
+// checker. Do not give it the report tree or deserialize a second wire format.
+pub(crate) fn evidence(root: &Path) -> io::Result<Value> {
+    serde_json::to_value(read(root).map_err(|_| invalid())?).map_err(|_| invalid())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use evidence as test_view;
 
 pub(crate) fn cli(root: &Path, jsonl: bool) -> io::Result<u8> {
     // Validate the whole report before emitting even the first JSONL line.

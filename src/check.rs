@@ -1,0 +1,185 @@
+//! Evaluate only the sealed journal projection. Policy is selected by the
+//! caller, never loaded from the report or its working tree.
+mod import;
+mod plugin;
+
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
+
+const REQUIRED: [&str; 3] = ["complete", "execution", "cleanup"];
+
+#[derive(Default)]
+pub(crate) struct Options {
+    profile: Option<String>,
+    skip: BTreeSet<String>,
+    plugin: Option<PathBuf>,
+    srt: Option<PathBuf>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "invalid check options or evidence",
+    )
+}
+
+impl Options {
+    pub(crate) fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let mut options = Self::default();
+        while let Some(flag) = args.next() {
+            let arg = args.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+            match flag.to_str() {
+                Some("--profile") if options.profile.is_none() => {
+                    options.profile = Some(arg.into_string().map_err(|_| invalid())?);
+                }
+                Some("--skip") => {
+                    if !options
+                        .skip
+                        .insert(arg.into_string().map_err(|_| invalid())?)
+                    {
+                        return Err(invalid());
+                    }
+                }
+                Some("--plugin") if options.plugin.is_none() => options.plugin = Some(arg.into()),
+                Some("--srt") if options.srt.is_none() => options.srt = Some(arg.into()),
+                _ => return Err(invalid()),
+            }
+        }
+        let optional = options.optional()?;
+        if options
+            .skip
+            .iter()
+            .any(|name| !optional.contains(&name.as_str()))
+        {
+            return Err(invalid());
+        }
+        Ok(options)
+    }
+
+    fn profile(&self) -> &str {
+        self.profile.as_deref().unwrap_or("standard")
+    }
+
+    fn optional(&self) -> io::Result<&'static [&'static str]> {
+        match self.profile() {
+            "lifecycle" => Ok(&[]),
+            "standard" => Ok(&["expectations"]),
+            "strict" => Ok(&["expectations", "audit", "samples", "exit-zero"]),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+// Keep each trial's evidence and verdict, even if a different trial has
+// missing evidence or a checker fails. The aggregate is not an exit code.
+fn status(rows: &[Value]) -> &'static str {
+    for flag in ["FAIL", "ERROR", "UNKNOWN"] {
+        if rows.iter().any(|row| row["status"] == flag) {
+            return flag;
+        }
+    }
+    if rows.iter().any(|row| row["status"] == "PASS") {
+        "PASS"
+    } else {
+        "ERROR"
+    }
+}
+
+fn builtin(name: &str, view: &Value) -> Value {
+    if name == "complete" {
+        return json!({"status":if view["complete"] == true {"PASS"} else {"UNKNOWN"}});
+    }
+    let stage = match name {
+        "execution" => "execute",
+        "cleanup" => "cleanup",
+        "expectations" => "check",
+        "audit" => "enforce",
+        "samples" => "observe",
+        "exit-zero" => "stop",
+        _ => return json!({"status":"ERROR"}),
+    };
+    let mut findings = Vec::new();
+    for row in view["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["stage"] == stage)
+    {
+        let verdict = match row["outcome"].as_str() {
+            Some("ok") if name == "exit-zero" => match row["exit"].as_u64() {
+                Some(0) => "PASS",
+                Some(_) => "FAIL",
+                None => "UNKNOWN",
+            },
+            Some("ok") => "PASS",
+            Some("failed" | "blocked" | "timeout" | "killed") => "FAIL",
+            Some("error") if name == "cleanup" => "FAIL",
+            Some("error") => "ERROR",
+            _ => "UNKNOWN",
+        };
+        findings.push(
+            json!({"seq":row["seq"],"trial_id":row["trial_id"],"status":verdict,
+            "outcome":row["outcome"],"missing":row["missing"]}),
+        );
+    }
+    let verdict = if findings.is_empty() {
+        "UNKNOWN"
+    } else {
+        status(&findings)
+    };
+    json!({"status":verdict,"findings":findings})
+}
+
+pub(crate) fn evaluate(root: &Path, view: &Value, options: &Options) -> io::Result<Value> {
+    let mut rows = Vec::new();
+    for name in REQUIRED
+        .into_iter()
+        .chain(options.optional()?.iter().copied())
+    {
+        let mut row = if options.skip.contains(name) {
+            json!({"status":"SKIPPED","reason":"explicit_exclusion"})
+        } else {
+            builtin(name, view)
+        };
+        row["check"] = name.into();
+        row["required"] = REQUIRED.contains(&name).into();
+        rows.push(row);
+    }
+    if let Some(path) = &options.srt {
+        let mut row = import::load(path, view).unwrap_or_else(|_| json!({"status":"ERROR"}));
+        row["check"] = "srt-violations".into();
+        rows.push(row);
+    }
+    if let Some(path) = &options.plugin {
+        let mut row = plugin::run(path, root, view).unwrap_or_else(|_| json!({"status":"ERROR"}));
+        row["check"] = "plugin".into();
+        rows.push(row);
+    }
+    Ok(
+        json!({"format_version":1,"run_id":view["run_id"],"profile":options.profile(),
+        "excluded":options.skip,"status":status(&rows),"checks":rows}),
+    )
+}
+
+pub(crate) fn cli(verb: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
+    let root = PathBuf::from(args.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?);
+    let options = Options::parse(args)?;
+    let view = crate::journal::evidence(&root)?;
+    if verb == "import" {
+        if options.profile.is_some() || !options.skip.is_empty() || options.plugin.is_some() {
+            return Err(invalid());
+        }
+        let path = options.srt.ok_or_else(invalid)?;
+        let capture = import::load(&path, &view).map_err(|_| invalid())?;
+        println!("{capture}");
+        return Ok(0);
+    }
+    let report = evaluate(&root, &view, &options)?;
+    println!("{report}");
+    Ok(u8::from(report["status"] != "PASS"))
+}

@@ -4,7 +4,8 @@ import Virtualization
 
 let configuration = VZVirtualMachineConfiguration()
 let boot = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: CommandLine.arguments[1]))
-boot.commandLine = "console=hvc0 root=/dev/vda rootfstype=iso9660 ro init=/bin/sh quiet -- /stage"
+// Do not inherit the host builder's UID as the owner of the guest root.
+boot.commandLine = "console=hvc0 root=/dev/vda rootfstype=iso9660 rootflags=uid=0,gid=0 ro init=/bin/sh quiet -- /stage"
 configuration.bootLoader = boot
 configuration.cpuCount = 2
 configuration.memorySize = 1536 * 1024 * 1024

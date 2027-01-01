@@ -20,6 +20,7 @@ mod artifact;
 mod audit;
 #[cfg(target_os = "linux")]
 mod branch;
+mod check;
 #[cfg(target_os = "linux")]
 mod checkpoint;
 #[cfg(target_os = "linux")]
@@ -61,6 +62,8 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
+       tera check REPORT [--profile standard|strict|lifecycle] [--skip CHECK]... [--srt FILE] [--plugin SPEC]
+       tera import REPORT --srt FILE
        tera inspect REPORT
        tera export REPORT --format jsonl
        tera scenario check SPEC
@@ -107,6 +110,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             println!("{USAGE}");
             return Ok(0);
         }
+        "check" | "import" => return check::cli(verb, args),
         "inspect" | "export" => {
             let root = args.next().filter(|s| !s.is_empty()).ok_or_else(usage)?;
             let jsonl = verb == "export";

@@ -1,8 +1,12 @@
 //! Offline inspection and JSONL export of fixed scenario reports.
 #[path = "journal/audit.rs"]
 mod audit;
+#[path = "journal/check.rs"]
+mod check;
 #[path = "journal/confirmation.rs"]
 mod confirmation;
+#[path = "journal/import.rs"]
+mod import;
 #[path = "journal/unconfirmed.rs"]
 mod unconfirmed;
 
