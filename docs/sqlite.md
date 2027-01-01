@@ -18,7 +18,7 @@ TERA_BUSYBOX_APK=/path/to/busybox-static.apk \
 
 - `busybox-static-1.37.0-r24.apk`
 - `sqlite-3.49.2-r2.apk`
-- `musl-1.2.5-r13.apk`
+- `musl-1.2.5-r14.apk`
 - `readline-8.2.13-r1.apk`
 - `libncursesw-6.5_p20250503-r0.apk`
 

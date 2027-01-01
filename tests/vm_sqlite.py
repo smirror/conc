@@ -25,7 +25,7 @@ PACKAGES = [
     (BUSYBOX.rsplit('/', 1)[1], DIGEST, 'bin/busybox.static', 'bin/busybox'),
     ('sqlite-3.49.2-r2.apk', 'fa8720a459a2d177c91ea2db890bc6a4b9126aec7107a067e819d737481ad36d',
      'usr/bin/sqlite3', 'bin/sqlite3'),
-    ('musl-1.2.5-r13.apk', 'd616c430bcbe0bf452b7f6ea2669f2cad14e85644a7599f4f495115d021742ef',
+    ('musl-1.2.5-r14.apk', 'de806fea5ac826f4afbdb66419b089bf449027efa11df442359d90d0f846df59',
      'lib/ld-musl-aarch64.so.1', 'lib/ld-musl-aarch64.so.1'),
     ('readline-8.2.13-r1.apk', '334af29dbf6b5a71a87af4d6a58e2967a8f711a51d00093de0e1498daf83ceb2',
      'usr/lib/libreadline.so.8.2', 'lib/libreadline.so.8'),

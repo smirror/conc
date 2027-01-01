@@ -13,8 +13,8 @@ LOADER = REPLAY['LOADER']
 
 def stage(tmp, iso):
     unpack = REPLAY['unpack']
-    unpack(tmp, 'musl', 'd616c430bcbe0bf452b7f6ea2669f2cad14e85644a7599f4f495115d021742ef')
-    unpack(tmp, 'musl-dev', '9d100736f645f15c01da723c9bafd8a843ae847ef4334aa4c0f53405dcfa4dff')
+    unpack(tmp, 'musl', 'de806fea5ac826f4afbdb66419b089bf449027efa11df442359d90d0f846df59')
+    unpack(tmp, 'musl-dev', '05893b5ee0b24b77997a8e57e653d3215b3c466d2fda77dc4f7240dd0b102015')
     (tmp / 'lib/libc.so').symlink_to(Path(LOADER).name)
     sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
     lld = Path(sysroot) / 'lib/rustlib/aarch64-apple-darwin/bin/rust-lld'

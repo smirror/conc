@@ -4,7 +4,7 @@
 
 ## 試す
 
-Apple Silicon Mac では `python3 tests/vm.py stream` を実行する。[準備スクリプト](../tests/stream-assets.py)は、ホストで Alpine 3.22 の `musl` と `musl-dev`（1.2.5-r13）の SHA-256 を確認し、Clang と `rust-lld` で Linux arm64 用にビルドする。別途 ISO に組み込む場合は `python3 tests/stream-assets.py ISO_ROOT` で `ISO_ROOT/stream` を新規作成する。以降は外部通信のない、破棄できる Linux VM 内で実行する。
+Apple Silicon Mac では `python3 tests/vm.py stream` を実行する。[準備スクリプト](../tests/stream-assets.py)は、ホストで Alpine 3.22 の `musl` と `musl-dev`（1.2.5-r14）の SHA-256 を確認し、Clang と `rust-lld` で Linux arm64 用にビルドする。別途 ISO に組み込む場合は `python3 tests/stream-assets.py ISO_ROOT` で `ISO_ROOT/stream` を新規作成する。以降は外部通信のない、破棄できる Linux VM 内で実行する。
 
 ```sh
 set -eu
