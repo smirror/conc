@@ -1,0 +1,151 @@
+#!/bin/sh
+# Disposable Linux guest only. Keep private evidence off the console.
+set -eu
+tera=$1
+work=$(mktemp -d)
+trap 'if [ $? = 0 ]; then rm -rf "$work"; else echo "managed diagnostics: $work" >&2; fi' EXIT
+base=$work/base
+reports=$work/reports
+mkdir -m 700 "$reports"
+mkdir -p "$base/bin" "$base/proc" "$base/input" "$base/out"
+cp "$2" "$base/bin/busybox"
+echo source > "$base/input/file"
+echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
+export TERA_MANAGED=$work/settings MANAGED_SECRET=private-canary
+settings() {
+    cat > "$TERA_MANAGED" <<JSON
+{"format_version":1,"base":"$base","reports":"$reports","programs":{"demo":"/bin/busybox"},
+ "config":{"timeout_ms":3000,"limits":{"memory_bytes":67108864,"pids":32,"cpu_quota_us":50000},
+ "access":{"read":["/input"],"write":["/out"],"execute":["/bin"]}$2},"network":{$1}}
+JSON
+    chmod 600 "$TERA_MANAGED"
+}
+off='"external":false,"loopback":false'
+local_only='"external":false,"loopback":true'
+settings "$off" ''
+cat > "$base/bin/test" <<'SH'
+set -eu
+[ -z "${MANAGED_SECRET+x}${TERA_MANAGED+x}" ]
+[ "$(busybox cat /input/file)" = source ]
+if (echo bad > /input/file) 2>/out/refusal; then exit 1; fi
+[ ! -e /out/file ]
+echo result > /out/file
+busybox grep -qx result /out/file
+echo private-stdout
+echo private-stderr >&2
+SH
+clean() {
+    [ ! -e "$work/escaped" ]
+    [ ! -e "$base/out/file" ]
+    [ "$(cat "$base/input/file")" = source ]
+    [ -z "$(find "$work" -name .branch)" ]
+    [ -z "$(find /sys/fs/cgroup -type d -name 'conc-*')" ]
+    if grep -Fq "$work/" /proc/self/mountinfo; then exit 1; fi
+    for audit in "$reports"/*/0001/audit.json; do
+        [ -s "$audit" ] || continue
+        pid=$(sed -n 's/.*"host_pid":\([0-9]*\).*/\1/p' "$audit")
+        [ -z "$pid" ] || [ ! -e "/proc/$pid" ]
+    done
+}
+pass() {
+    "$tera" run "$@" > "$work/result" 2>> "$work/err"
+    grep -q '"complete":true' "$work/result"
+    grep -q '"status":"PASS"' "$work/result"
+    if grep -Eq "$work|/sys/fs/cgroup|private-|host_pid" "$work/result"; then exit 1; fi
+    clean
+}
+fail() {
+    if "$tera" "$@" >> "$work/rejected" 2>> "$work/err"; then exit 1; fi
+    clean
+}
+pass -- demo sh /bin/test
+set -- "$reports"/*
+[ "$#" = 1 ]
+report=$1
+[ "$(ls -A "$reports" | wc -l)" -eq 1 ]
+grep -q '"verified":true' "$report/0001/audit.json"
+grep -q '"samples":\[' "$report/0001/samples.json"
+grep -qx private-stdout "$report/0001/stdout"
+grep -qx private-stderr "$report/0001/stderr"
+"$tera" inspect "$report" > "$work/inspect" 2>> "$work/err"
+"$tera" export "$report" --format jsonl > "$work/export" 2>> "$work/err"
+"$tera" check "$report" > "$work/check" 2>> "$work/err"
+pass --report "$reports/repeat" -- demo sh /bin/test
+grep -qx private-stdout "$reports/repeat/0001/stdout"
+fail run --report "$reports/nonzero" -- demo sh -c 'echo started; exit 7'
+grep -qx started "$reports/nonzero/0001/stdout"
+fail run --report "$reports/checker" --plugin /missing -- demo true
+grep -q '"check":"plugin","status":"ERROR"' "$work/rejected"
+# Skipping a verdict cannot convert a failed target into a successful run.
+fail run --report "$reports/skip" --skip expectations -- demo false
+fail run --report "$reports/repeat" -- demo echo forbidden-launch
+grep -qx private-stdout "$reports/repeat/0001/stdout"
+mv "$base/bin/busybox" "$base/bin/absent"
+fail run --report "$reports/startup" -- demo true
+mv "$base/bin/absent" "$base/bin/busybox"
+
+interrupt=$reports/interrupt
+"$tera" run --report "$interrupt" -- demo sh -c 'echo ready; exec busybox sleep 30' > "$work/interrupted" 2>> "$work/err" &
+runner=$!
+for i in $(seq 1 150); do
+    [ ! -s "$interrupt/0001/stdout" ] || break
+    sleep 0.01
+done
+grep -qx ready "$interrupt/0001/stdout"
+kill -TERM "$runner"
+if wait "$runner"; then exit 1; fi
+clean
+
+# Prevent discard of a live trial by placing a foreign entry in the private
+# workspace. Do not delete it on behalf of the runner. Verify a safe locator
+# and the failed cleanup receipt before explicitly recovering this fixture.
+retained=$reports/retained
+"$tera" run --report "$retained" -- demo sh -c 'echo ready; busybox sleep 1' > "$work/failed-cleanup" 2>> "$work/err" &
+runner=$!
+for i in $(seq 1 150); do
+    [ ! -s "$retained/0001/stdout" ] || break
+    sleep 0.01
+done
+grep -qx ready "$retained/0001/stdout"
+branch=$retained/0001/.branch
+echo preserve > "$branch/foreign"
+if wait "$runner"; then exit 1; fi
+grep -qx preserve "$branch/foreign"
+grep -q '"recovery_required":{"resource":"branch","trial_id":"0001"}' "$work/failed-cleanup"
+code=0
+"$tera" inspect "$retained" > "$work/inspect-failure" || code=$?
+[ "$code" = 1 ]
+grep -q '"missing":"cleanup_failed"' "$work/inspect-failure"
+rm "$branch/foreign"
+"$tera" branch discard "$branch"
+clean
+echo 'managed: failed recovery retained foreign entry, reported trial and recovered explicitly: OK'
+
+# Both an absolute guest command and a PATH-resolvable alias would leave a marker.
+printf '#!/bin/sh\necho escaped > %s/escaped\n' "$work" > "$work/demo"
+chmod 700 "$work/demo"
+export PATH=$work:$PATH
+reject() {
+    fail run -- "$1" sh -c "echo forbidden-launch; echo escaped > '$work/escaped'; exit 0"
+    for out in "$reports"/*/0001/stdout; do
+        if grep -qx forbidden-launch "$out"; then exit 1; fi
+    done
+}
+reject /bin/busybox
+chmod 666 "$TERA_MANAGED"
+reject demo
+rm "$TERA_MANAGED"
+reject demo
+settings '"external":false' ''
+reject demo
+settings "$off" ''
+pass --report "$reports/offline" -- demo sh -ec 'if busybox wget -qO - http://127.0.0.1:9000/; then exit 1; fi'
+settings "$off" ',"service":{"port":9000}'
+reject demo
+settings "$local_only" ''
+reject demo
+settings "$local_only" ',"service":{"port":9000}'
+pass --report "$reports/local" -- demo sh -ec '[ "$(busybox wget -qO - http://127.0.0.1:9000/)" = ok ]'
+settings '"external":true,"loopback":false' ''
+reject demo
+echo 'managed: verified runs, reports, failure cleanup and network policy: OK'

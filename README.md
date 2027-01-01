@@ -48,6 +48,8 @@ cargo build --locked
 
 | 目的 | ガイド |
 |---|---|
+| 初回設定後に `tera run -- …` で検証用コンテナを起動・回収する | [Linux VM 内での管理実行](docs/managed.md) |
+| 保存した記録の検査を選び直す、外部検査や違反報告を使う | [検査と外部記録](docs/checks.md) |
 | 起動・資源制限・権限を確認する | [実行と監査](docs/runtime.md) / [入力と出力の分離](docs/access.md) |
 | 通常系と障害系を並べて試す | [シナリオと期待値](docs/scenarios.md) / [Python・Node.js・Rust の実例](docs/apps.md) |
 | OOM と強制終了を区別して CPU・メモリ・I/O を測る | [障害設定](docs/scenarios.md#メモリ不足と強制終了m22) / [測定項目](docs/scenarios.md#実行中の測定m24) |

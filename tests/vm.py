@@ -78,6 +78,22 @@ def stage(root, suites, upstream):
     (root / 'stage').write_text('SUITES="' + ' '.join(suites) + '"\n' + (TESTS / 'guest.sh').read_text())
 
 
+def stage_srt(root, fixture):
+    """Only an explicitly supplied, dedicated offline package tree, no links."""
+    if not fixture.is_absolute() or fixture.is_symlink() or not fixture.is_dir():
+        raise ValueError('expected absolute SRT fixture directory')
+    if {item.name for item in fixture.iterdir()} != {'lib', 'opt', 'usr', 'bin'}:
+        raise ValueError('expected only SRT fixture bin, usr, lib and opt')
+    size = 0
+    for item in fixture.rglob('*'):
+        if item.is_symlink() or not (item.is_file() or item.is_dir()):
+            raise ValueError('invalid SRT fixture entry')
+        size += item.stat().st_size
+        if size > 160 * 1024 * 1024:
+            raise ValueError('oversize SRT fixture')
+    shutil.copytree(fixture, root / 'srt', symlinks=True)
+
+
 def boot(d, kernel):
     """Boot one read-only ISO. Return only once the VM process has exited."""
     run('tar', '--format', 'iso9660', '-cf', 'disk.iso', '-C', 'iso', '.',
@@ -92,14 +108,19 @@ def boot(d, kernel):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
+    parser.add_argument('--srt-root', type=Path, help='trusted offline Linux SRT files for managed-srt only')
     parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
     parser.add_argument('--skip-branch-benchmark', action='store_true',
                         help='run functional branches checks without the copy/overlay benchmark')
     parser.add_argument('suites', nargs='+', choices=sorted(p.stem for p in TESTS.glob('*.sh') if p.stem != 'guest'))
     args = parser.parse_args()
+    if ('managed-srt' in args.suites) != (args.srt_root is not None):
+        parser.error('managed-srt requires --srt-root; no automatic installation')
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
         stage(d / 'iso', args.suites, args.upstream_defaults)
+        if args.srt_root is not None:
+            stage_srt(d / 'iso', args.srt_root)
         skip = args.skip_branch_benchmark and 'branches' in args.suites
         if skip:
             (d / 'iso/tests/skip-branch-benchmark').touch()

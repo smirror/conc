@@ -45,10 +45,13 @@ mod stream;
 #[cfg(target_os = "linux")]
 mod trials;
 #[cfg(target_os = "linux")]
+mod trusted;
+#[cfg(target_os = "linux")]
 mod wire;
 
 const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        tera run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
+       tera run [--report NEW_REPORT] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
        tera plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        tera verify ROOTFS --pid HOST_PID [--config FILE] [--json]
        tera record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
@@ -196,6 +199,15 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             .into(),
         ..Run::default()
     };
+    #[cfg(target_os = "linux")]
+    if verb == "run"
+        && matches!(
+            request.rootfs.to_str(),
+            Some("--" | "--report" | "--profile" | "--skip" | "--plugin" | "--with-srt")
+        )
+    {
+        return scenario::managed(std::iter::once(request.rootfs.into_os_string()).chain(args));
+    }
     let mut pid = None;
     let mut json = false;
     loop {

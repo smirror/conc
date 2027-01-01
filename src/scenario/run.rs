@@ -7,6 +7,8 @@ use crate::report::{Execution, TimedTrial, Trial};
 use crate::trials::{defer_signals, uninterrupted};
 #[cfg(test)]
 mod confirmation;
+mod managed;
+pub(crate) use managed::managed;
 mod supervise;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -458,15 +460,28 @@ fn sweep(failed: bool) -> io::Result<bool> {
 
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
+    let (summary, ok) = run_report(base, &suite, out, &mut None)?;
+    println!("{summary}");
+    Ok(u8::from(!ok))
+}
+
+// Remember ownership immediately after exclusive creation. Only then may a
+// failed managed run read a finalized prefix or point at retained resources.
+fn run_report(
+    base: &Path,
+    suite: &Suite,
+    destination: &str,
+    owned: &mut Option<PathBuf>,
+) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
     let origins =
         crate::provenance::origins(base, suite.cases.iter().map(|c| c.command[0].as_str()))?;
     defer_signals()?;
     supervise::prepare()?;
-    let out = new_report(base, out)?;
-    let mut journal = Journal::start(&out, total)?;
-    let result = run_suite(base, &suite, &out, &origins, &mut journal);
-    let sealed = journal.finish(&out, result.as_ref().ok().map(|(summary, _)| summary));
+    let out = owned.insert(new_report(base, destination)?);
+    let mut journal = Journal::start(out, total)?;
+    let result = run_suite(base, suite, out, &origins, &mut journal);
+    let sealed = journal.finish(out, result.as_ref().ok().map(|(summary, _)| summary));
     let (summary, ok) = match (result, sealed) {
         (Ok(summary), Ok(())) => summary,
         (Err(primary), Err(extra)) => {
@@ -478,8 +493,7 @@ fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     };
     // Preserve summary.json as the final completion marker for existing readers.
     save(out.join("summary.json"), &summary)?;
-    println!("{summary}");
-    Ok(u8::from(!ok))
+    Ok((summary, ok))
 }
 
 fn run_suite(
