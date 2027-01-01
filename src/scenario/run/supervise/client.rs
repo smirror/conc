@@ -1,5 +1,5 @@
 //! One synthetic exchange, advanced only by the supervisor's wait loop.
-use crate::scenario::service::Receipt;
+use crate::scenario::service::{valid_prefix, Protocol, Receipt};
 use std::{
     fs::File,
     io::{self, Write},
@@ -11,13 +11,12 @@ use std::{
 
 const READY: &[u8] = b"READY\n";
 const REQUEST: &[u8] = b"REQUEST\n";
-const RESPONSE: &[u8] = b"READY\nOK\n";
 const STOP: &[u8] = b"STOP\n";
-const FINAL: &[u8] = b"READY\nOK\nSTOPPED\n";
 const LIMIT: Duration = Duration::from_secs(1);
 const HOLD: Duration = Duration::from_millis(80);
 
 pub(in crate::scenario::run) struct Client {
+    protocol: Protocol,
     stdout: File,
     receipt: Receipt,
     deadline: Instant,
@@ -35,12 +34,13 @@ fn consumed(stdin: &ChildStdin) -> bool {
 }
 
 impl Client {
-    pub(in crate::scenario::run) fn new(dir: &Path) -> io::Result<Self> {
+    pub(in crate::scenario::run) fn new(dir: &Path, protocol: Protocol) -> io::Result<Self> {
         let stdout = File::open(dir.join("stdout"))?;
         if !stdout.metadata()?.is_file() {
             return Err(io::Error::other("expected regular client output"));
         }
         Ok(Self {
+            protocol,
             stdout,
             receipt: Receipt::default(),
             deadline: Instant::now(),
@@ -55,9 +55,10 @@ impl Client {
     // A partial line can span polls. Never read beyond the current stage,
     // and never move the writer's offset or include output in diagnostics.
     fn complete(&self, expected: &[u8]) -> io::Result<bool> {
-        let mut buf = [0; FINAL.len()];
+        let mut buf = [0; 64];
         let n = self.stdout.read_at(&mut buf[..expected.len()], 0)?;
-        if !expected.starts_with(&buf[..n]) || self.stdout.metadata()?.len() > expected.len() as u64
+        if !valid_prefix(expected, &buf[..n])
+            || self.stdout.metadata()?.len() > expected.len() as u64
         {
             return Err(io::Error::other("unexpected client transcript"));
         }
@@ -67,9 +68,9 @@ impl Client {
     pub(super) fn poll(&mut self, stdin: &mut ChildStdin) -> io::Result<()> {
         let r = &self.receipt;
         let expected = if r.stop_sent {
-            FINAL
+            self.protocol.response(true)
         } else if r.requested {
-            RESPONSE
+            self.protocol.response(false)
         } else {
             READY
         };
@@ -103,7 +104,11 @@ impl Client {
             crate::trials::uninterrupted()?;
             stdin.write_all(REQUEST)?;
             self.receipt.requested = true;
-            self.deadline = Instant::now() + LIMIT;
+            self.deadline = Instant::now()
+                + match self.protocol {
+                    Protocol::OfflineService => LIMIT,
+                    Protocol::OfflineLlm => Duration::from_secs(5),
+                };
         } else if complete && !r.response_valid {
             self.receipt.response_valid = true;
             self.deadline = now + HOLD;
@@ -120,13 +125,15 @@ impl Client {
         if self.receipt.requested
             && !self.receipt.response_valid
             && Instant::now() < self.deadline
-            && self.complete(RESPONSE).unwrap_or(false)
+            && self
+                .complete(self.protocol.response(false))
+                .unwrap_or(false)
         {
             self.receipt.response_valid = true;
         }
         self.valid_exit = self.receipt.stop_sent
             && Instant::now() < self.deadline
-            && self.complete(FINAL).unwrap_or(false);
+            && self.complete(self.protocol.response(true)).unwrap_or(false);
     }
 
     pub(in crate::scenario::run) fn finish(mut self, exit_ok: bool) -> Receipt {

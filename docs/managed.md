@@ -2,6 +2,8 @@
 
 初回に信頼するプログラムと入力を用意すると、`terra run -- …` が毎回、新しい OverlayFS、Linux 名前空間、資源制限、起動監査、観測、記録、回収を管理する。既存の `terra run ROOTFS …` は従来どおり。Mac からの VM 自動起動や、任意のホストコマンドの取り込みは行わない。
 
+実モデルを使う場合は [Linux でのオフライン推論（M53）](offline-llm.md) を参照。専用の実行物と検証済みモデルが必要で、下の合成サーバーの応答では代用できない。
+
 ## サーバーを検証する（M52）
 
 `terra run --scenario offline-service --report "$work/reports/service" -- demo good` は、専用サーバーを起動し、準備確認、要求、応答の検査、待機、停止、回収を順に行う。任意の常駐コマンドの出力を成功扱いにはしない。最初は `python3 -B tests/vm.py service` で [合成サーバー](../fixtures/service_probe.rs) をビルドして試す。下の初回設定例から使う場合は、検証済みのゲスト用バイナリを読み取り専用ベースの `/bin/server` に置き、`demo` の参照先をこのファイルにする。明示的に信頼したファイル以外は登録しない。

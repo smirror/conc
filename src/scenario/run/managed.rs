@@ -165,6 +165,7 @@ impl Request {
                     let name = item.to_str().ok_or_else(invalid)?;
                     lifecycle = Some(match name {
                         "offline-service" => "offline-service",
+                        "offline-llm" => "offline-llm",
                         _ => return Err(invalid()),
                     });
                 }
@@ -192,6 +193,16 @@ impl Request {
         let mut command = vec![program.clone()];
         for arg in args {
             command.push(arg.into_string().map_err(|_| invalid())?);
+        }
+        if lifecycle == Some("offline-llm") {
+            // The pinned upstream loader assumes trusted tensor dimensions.
+            // Reject an unexpected file before even launching the service.
+            let path = settings.base.join("input/model.bin");
+            let size = trusted::file(&path)?.metadata()?.len();
+            // run_report checks the digest captured during provenance collection.
+            if !matches!(size, 60816028 | 167020572) {
+                return Err(invalid());
+            }
         }
         if srt {
             // Test the real nested runtime before allowing any user command.
@@ -327,6 +338,28 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             if request.suite.cases[0].lifecycle.is_some() {
                 result["client_role"] = "test_client".into();
                 result["service"] = activity["trials"][0]["service"].clone();
+                if matches!(
+                    request.suite.cases[0].lifecycle,
+                    Some(crate::scenario::service::Protocol::OfflineLlm)
+                ) {
+                    use sha2::{Digest, Sha256};
+                    let model_id = artifact::hex(&Sha256::digest(b"/input/model.bin"));
+                    let opened = activity["trials"][0]["behavior"]["events"]
+                        .as_array()
+                        .is_some_and(|events| {
+                            events.iter().any(|event| {
+                                event["actor"] == 1
+                                    && event["kind"] == "file"
+                                    && event["path_id"] == model_id
+                                    && event["action"] == "read"
+                                    && event["outcome"] == "ok"
+                            })
+                        });
+                    result["model_open_observed"] = opened.into();
+                    if !opened && result["status"] == "PASS" {
+                        result["status"] = "UNKNOWN".into();
+                    }
+                }
                 if result["service"]["stopped"] != true && result["status"] == "PASS" {
                     result["status"] = "FAIL".into();
                 }
