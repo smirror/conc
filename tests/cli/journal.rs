@@ -222,7 +222,7 @@ fn fixed(report: &Report, damage: &str) {
         "stop" => stop["signal"] = 9.into(),
         "injected" => stop["injected"] = true.into(),
         "diagnostic" | "command_diagnostic" | "application_exit" | "files" | "fired_count"
-        | "trace_sha256" | "recorder" | "record_array" => {
+        | "trace_sha256" | "recorder" | "record_array" | "missing_audit" => {
             if matches!(damage, "recorder" | "record_array") {
                 recorded_diagnostic(&dir, damage == "record_array");
             }
@@ -245,7 +245,7 @@ fn fixed(report: &Report, damage: &str) {
                     result["termination"] = stop.clone();
                     fs::write(dir.join("observation.json"), stop.to_string()).unwrap();
                 }
-                "command_diagnostic" | "recorder" => (),
+                "command_diagnostic" | "recorder" | "missing_audit" => (),
                 "record_array" => rows[4]["exit"] = 3.into(),
                 "application_exit" => {
                     // The event agrees with the forgery, not the command's exit (0).
@@ -261,6 +261,22 @@ fn fixed(report: &Report, damage: &str) {
             for event in &mut rows[5..] {
                 event["outcome"] = "error".into();
                 event["missing"] = "inspection_error".into();
+            }
+            if damage == "missing_audit" {
+                // The stored events claim an audit refusal despite an exec
+                // receipt and no audit snapshot. Even fresh hashes cannot
+                // reconcile those claims.
+                let path = dir.join("case.json");
+                let mut case: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                case["audit"] = true.into();
+                fs::write(path, case.to_string()).unwrap();
+                rows[1]["outcome"] = "unknown".into();
+                rows[1]["missing"] = "insufficient_evidence".into();
+                for row in &mut rows[2..=5] {
+                    row["outcome"] = "not_run".into();
+                    row["missing"] = "not_run".into();
+                    row.as_object_mut().unwrap().remove("exit");
+                }
             }
         }
         "cleanup" => {
@@ -372,6 +388,7 @@ fn diagnostic_recording_cannot_substitute_the_recorder_status() {
 fn command_inspection_errors_do_not_allow_recording_fields() {
     for (damage, code) in [
         ("command_diagnostic", 1),
+        ("missing_audit", 2),
         ("application_exit", 2),
         ("files", 2),
         ("fired_count", 2),

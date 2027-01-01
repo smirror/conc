@@ -140,8 +140,8 @@ cp "$work/dns-ok/0001/execution.json" "$work/contradiction/0001/execution.json"
 for action in inspect export; do
     set -- "$action" "$work/contradiction"
     if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
-    code=0; "$tera" "$@" > "$work/rejected" 2> "$work/diagnostic" || code=$?
-    [ "$code" = 2 ] && [ ! -s "$work/rejected" ] && [ -s "$work/diagnostic" ] || exit 1
+    code=0; "$tera" "$@" > "$work/contradiction.out" 2> "$work/diagnostic" || code=$?
+    [ "$code" = 2 ] && [ ! -s "$work/contradiction.out" ] && [ -s "$work/diagnostic" ] || exit 1
 done
 grep -Fq '"exit":125' "$work/dns-different/0001/result.json"
 grep -Fq '"service.dns":{"observed":"127.0.0.1","requested":"192.0.2.1","status":"different"}' "$work/dns-different/0001/result.json"

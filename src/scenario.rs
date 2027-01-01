@@ -319,6 +319,10 @@ pub(crate) fn verify_diagnostic(
         if !case.audit || *snapshot != crate::audit::snapshot(dir, &case.config)? {
             return Err(invalid("inconsistent diagnostic audit"));
         }
+    } else if case.audit && result.get("trial_error").is_none() {
+        // A supervisor may stop before the audit runs. But a completed
+        // inspection (even an unsuccessful diff) must have its snapshot.
+        return Err(invalid("missing diagnostic audit"));
     }
     if let Some(observed) = result.get("termination") {
         let effect = case
