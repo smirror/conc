@@ -164,7 +164,7 @@ impl Report {
                     .is_some_and(|(value, peak)| value > peak);
                 if impossible
                     || r.sample_count as usize > crate::report::SAMPLE_CAP
-                    || (r.sample_count != 0) != r.sampled_max_bytes.is_some()
+                    || (r.sample_count == 0 && r.sampled_max_bytes.is_some())
                 {
                     return Err(invalid());
                 }
@@ -178,7 +178,28 @@ impl Report {
         }
         let mut actors = BTreeSet::from([1]);
         let mut last = 1;
+        let mut rename = None;
         for event in &self.events {
+            match event {
+                Event::File {
+                    actor,
+                    action: FileAction::RenameTo,
+                    outcome,
+                    ..
+                } if rename.take() == Some((*actor, *outcome)) => (),
+                Event::File {
+                    action: FileAction::RenameTo,
+                    ..
+                } => return Err(invalid()),
+                _ if rename.is_some() => return Err(invalid()),
+                Event::File {
+                    actor,
+                    action: FileAction::RenameFrom,
+                    outcome,
+                    ..
+                } => rename = Some((*actor, *outcome)),
+                _ => (),
+            }
             let valid = match *event {
                 Event::Exec { actor } | Event::ExecFailed { actor } => actors.contains(&actor),
                 Event::Replaced { actor, by } => actors.remove(&actor) && actors.contains(&by),
@@ -250,6 +271,10 @@ impl Report {
                 return Err(invalid());
             }
         }
+        if rename.is_some() && !(self.events.len() == LIMIT && self.gaps.contains(&Gap::Truncated))
+        {
+            return Err(invalid());
+        }
         if self.gaps.is_empty() && !actors.is_empty() {
             return Err(invalid());
         }
@@ -271,7 +296,7 @@ fn kernel_peak_is_not_a_substitute_for_sampling() {
     ).unwrap();
     assert!(report.validate().is_ok() && !report.complete());
     report.resources.as_mut().unwrap().sample_count = 1;
-    assert!(report.validate().is_err());
+    assert!(report.validate().is_ok() && !report.complete());
     report.resources.as_mut().unwrap().sampled_max_bytes = Some(41);
     assert!(report.validate().is_err());
     report.resources.as_mut().unwrap().sampled_max_bytes = Some(17);

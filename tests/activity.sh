@@ -98,6 +98,8 @@ file_event() {
 }
 managed files
 file_event /input/private-reference read ok
+file_event /input/private-reference inspect ok
+file_event /input/private-missing inspect failed
 file_event /private-outside read denied
 file_event /input/private-missing read failed
 file_event /out/private-transient create ok
@@ -122,6 +124,21 @@ grep -o '"memory_bytes":[0-9][0-9]*' "$series" | cut -d: -f2 > "$work/memory"
 [ "$(number memory_peak_bytes)" -ge 6291456 ]
 [ "$(number cpu_total_us)" -gt 0 ]
 echo "activity: terminal CPU us=$(number cpu_total_us) kernel peak=$(number memory_peak_bytes) sampled max=$(number sampled_max_bytes) samples=$(number sample_count)"
+
+# A rehashed terminal total cannot be smaller than an observed CPU sample.
+grep -q '"cpu_usage_us":[1-9]' "$series"
+data=$report/0001/behavior.json
+end=$report/run-end.json
+cp "$data" "$work/resources"
+cp "$end" "$work/receipt"
+old=$(sha256sum "$data" | cut -d' ' -f1)
+sed 's/"cpu_total_us":[0-9]*/"cpu_total_us":0/' "$work/resources" > "$data"
+new=$(sha256sum "$data" | cut -d' ' -f1)
+sed "s/$old/$new/" "$work/receipt" > "$end"
+read_report 2
+cp "$work/resources" "$data"
+cp "$work/receipt" "$end"
+read_report 0
 
 managed relative 1
 grep -q '"status":"UNKNOWN"' "$work/result"

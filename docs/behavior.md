@@ -28,7 +28,7 @@ terra behavior "$work/reports/observed"
 
 ## 期間全体の値とサンプルの違い
 
-管理実行の `behavior.resources` は対象専用の cgroup 全体（所属後の準備・補助処理・子孫を含む）の値で、個々の主体別ではない。`cpu_total_us` は `cpu.stat` の `usage_usec`、`memory_peak_bytes` はカーネルの `memory.peak`。終了後にグループが空であることを確認してから読み取る。`sampled_max_bytes` は実行中およそ 20 ms 間隔で取得できた `memory.current` の最大値で、`sample_count` がその件数。短いメモリ使用は標本に現れない場合がある。
+管理実行の `behavior.resources` は対象専用の cgroup 全体（所属後の準備・補助処理・子孫を含む）の値で、個々の主体別ではない。`cpu_total_us` は `cpu.stat` の `usage_usec`、`memory_peak_bytes` はカーネルの `memory.peak`。終了後にグループが空であることを確認してから読み取る。`sampled_max_bytes` は実行中およそ 20 ms 間隔で取得できた `memory.current` の最大値で、`sample_count` は欠測を含めた標本の件数。途中打切りや欠測時にも件数は保持し、標本最大値は不明とする。短いメモリ使用は標本に現れない場合がある。
 
 単体実行で cgroup 制限や定期収集を指定していない場合、カウンタ非対応、未回収、標本の読取失敗・途中打切りなどでは該当値を `null` とし、ゼロで補わない。シナリオで資源まで揃えるには `monitor:true` と cgroup 制限が必要。管理実行では既定で両方を使う。v2 で値や最終差分が欠けると、操作列が揃っていても全体は `partial`。v1 の `complete` は当時の通信・主体の範囲だけを示す。
 

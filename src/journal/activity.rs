@@ -85,27 +85,40 @@ fn verify_samples(
     if result.get("trial_error").is_some() {
         return Ok(());
     }
-    let measured = if case["monitor"] == true {
+    if case["monitor"] == true {
         let series: Value = store::load(&dir.join("samples.json"))?;
         let samples = series["samples"].as_array().ok_or_else(invalid)?;
-        if series["truncated"] == false
-            && !samples.is_empty()
-            && samples.iter().all(|s| s["memory_bytes"].is_u64())
-        {
-            Some((
-                samples.len(),
-                samples
-                    .iter()
-                    .filter_map(|s| s["memory_bytes"].as_u64())
-                    .max(),
-            ))
-        } else {
-            None
-        }
+        check_series(samples, series["truncated"] != false, r)
     } else {
-        None
-    };
-    if measured.unwrap_or((0, None)) != (r.sample_count as usize, r.sampled_max_bytes) {
+        check_series(&[], false, r)
+    }
+}
+
+fn check_series(
+    samples: &[Value],
+    truncated: bool,
+    r: &crate::behavior::Resources,
+) -> io::Result<()> {
+    let mut max = None;
+    let mut missing = truncated;
+    for sample in samples {
+        let cpu = sample["cpu_usage_us"].as_u64();
+        let memory = sample["memory_bytes"].as_u64();
+        if cpu
+            .zip(r.cpu_total_us)
+            .is_some_and(|(seen, total)| seen > total)
+            || memory
+                .zip(r.memory_peak_bytes)
+                .is_some_and(|(seen, peak)| seen > peak)
+        {
+            return Err(invalid());
+        }
+        missing |= memory.is_none();
+        max = max.max(memory);
+    }
+    if samples.len() != r.sample_count as usize
+        || (if missing { None } else { max }) != r.sampled_max_bytes
+    {
         return Err(invalid());
     }
     Ok(())
@@ -208,6 +221,31 @@ pub(crate) fn activity(root: &Path) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_samples_retain_tick_count_and_bound_totals() {
+        let mut r = crate::behavior::Resources {
+            sample_count: 3,
+            ..Default::default()
+        };
+        let series = [
+            json!({"memory_bytes":3}),
+            json!({"memory_bytes":null,"cpu_usage_us":7}),
+            json!({"memory_bytes":5}),
+        ];
+        assert!(check_series(&series, false, &r).is_ok());
+        r.sample_count = 0;
+        assert!(check_series(&series, false, &r).is_err());
+        r.sample_count = 3;
+        r.cpu_total_us = Some(6);
+        assert!(check_series(&series, false, &r).is_err());
+        r.cpu_total_us = Some(7);
+        let full = vec![json!({"memory_bytes":3}); 3];
+        assert!(check_series(&full, true, &r).is_ok());
+        r.sampled_max_bytes = Some(3);
+        assert!(check_series(&full, true, &r).is_err());
+        assert!(check_series(&full, false, &r).is_ok());
+    }
 
     #[test]
     fn root_status_distinguishes_exit_signal_and_deadline() {

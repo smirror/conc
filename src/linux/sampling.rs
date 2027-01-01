@@ -64,14 +64,17 @@ fn field(text: &str, prefix: &str) -> Option<u64> {
 // A terminal leader status alone doesn't establish that descendants have
 // finished. cgroup.events covers the whole subtree, as do the counters.
 pub(super) fn resources(group: Option<&Group>, sampler: Option<&Sampler<'_>>) -> Resources {
-    let mut result = Resources::default();
+    let mut result = Resources {
+        // Count ticks, even if the series was interrupted or a read failed.
+        sample_count: sampler.map_or(0, |s| s.samples.len() as u32),
+        ..Resources::default()
+    };
     let Some(group) = group else {
         return result;
     };
     if let Some(sampler) = sampler.filter(|s| s.window.next.is_some()) {
         if let Some(max) = sampled_max(sampler.samples.iter().map(|s| s.memory_bytes)) {
             result.sampled_max_bytes = Some(max);
-            result.sample_count = sampler.samples.len() as u32; // bounded by SAMPLE_CAP
         }
     }
     if group

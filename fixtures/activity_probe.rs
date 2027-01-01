@@ -96,6 +96,19 @@ fn files() {
         fs::read("/input/private-reference").unwrap(),
         b"private-input-value"
     );
+    unsafe extern "C" {
+        fn listxattr(path: *const i8, names: *mut u8, size: usize) -> isize;
+    }
+    for (path, exists) in [
+        (c"/input/private-reference", true),
+        (c"/input/private-missing", false),
+    ] {
+        // SAFETY: constant C strings, size probe only, no attributes read.
+        assert_eq!(
+            unsafe { listxattr(path.as_ptr().cast(), std::ptr::null_mut(), 0) } >= 0,
+            exists
+        );
+    }
     let denied = File::open("/private-outside").unwrap_err();
     assert_eq!(denied.raw_os_error(), Some(13)); // Linux EACCES
     let missing = File::open("/input/private-missing").unwrap_err();

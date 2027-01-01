@@ -91,6 +91,9 @@ fn decode(pid: i32, nr: i64, args: [u64; 6]) -> Option<Op> {
         libc::SYS_stat | libc::SYS_lstat | libc::SYS_access | libc::SYS_readlink => {
             (Some(Inspect), a)
         }
+        libc::SYS_getxattr | libc::SYS_lgetxattr | libc::SYS_listxattr | libc::SYS_llistxattr => {
+            (Some(Inspect), a)
+        }
         libc::SYS_faccessat => (Some(Inspect), b),
         libc::SYS_newfstatat | libc::SYS_faccessat2 | libc::SYS_statx | libc::SYS_readlinkat => {
             let flags = if nr == libc::SYS_statx { c } else { d };
