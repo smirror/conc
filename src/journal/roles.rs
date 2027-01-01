@@ -52,7 +52,7 @@ mod pipeline {
         ReadEvidence,
     }
 
-    // The named tera component owns both start and stop, including on error.
+    // The named terra component owns both start and stop, including on error.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Owner {
         Coordinator,

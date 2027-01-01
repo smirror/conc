@@ -1,7 +1,7 @@
 #!/bin/sh
 # Only inside the disposable Linux VM. Change ancestor limits, not the suite.
 set -eu
-tera=$1
+terra=$1
 work=$(mktemp -d)
 parent=/sys/fs/cgroup/tera-audit
 mkdir "$parent"
@@ -12,7 +12,7 @@ base=$work/base
 mkdir -p "$base/bin" "$base/proc" "$base/input"
 cp "$2" "$base/bin/busybox"
 echo ok > "$base/input/file"
-run() { "$tera" scenario "$@"; }
+run() { "$terra" scenario "$@"; }
 expect() {
     want=$1; shift
     code=0
@@ -119,7 +119,7 @@ expect 0 test "$base" "$work/dns" "$work/dns-ok"
 clean "$work/dns-ok"
 grep -qx started "$work/dns-ok/0001/stdout"
 code=0
-"$tera" run "$base" --config "$work/dns-ok/0001/config.json" -- /bin/busybox echo started > "$work/no-audit" 2> "$work/err" || code=$?
+"$terra" run "$base" --config "$work/dns-ok/0001/config.json" -- /bin/busybox echo started > "$work/no-audit" 2> "$work/err" || code=$?
 [ "$code" = 2 ] && [ ! -s "$work/no-audit" ] || exit 1
 grep -Fq 'dns_expect requires audit' "$work/err"
 result=$work/dns-ok/0001/result.json
@@ -130,7 +130,7 @@ sed 's/127\.0\.0\.1/192.0.2.1/' "$work/dns" > "$work/wrong-answer"
 expect 1 test "$base" "$work/wrong-answer" "$work/dns-different"
 clean "$work/dns-different"
 [ ! -s "$work/dns-different/0001/stdout" ]
-"$tera" export "$work/dns-different" --format jsonl > "$work/denied.jsonl"
+"$terra" export "$work/dns-different" --format jsonl > "$work/denied.jsonl"
 grep -q '"stage":"enforce".*"outcome":"blocked"' "$work/denied.jsonl"
 grep -q '"stage":"execute".*"outcome":"not_run"' "$work/denied.jsonl"
 grep -q '"stage":"check".*"outcome":"not_run"' "$work/denied.jsonl"
@@ -140,7 +140,7 @@ cp "$work/dns-ok/0001/execution.json" "$work/contradiction/0001/execution.json"
 for action in inspect export; do
     set -- "$action" "$work/contradiction"
     if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
-    code=0; "$tera" "$@" > "$work/contradiction.out" 2> "$work/diagnostic" || code=$?
+    code=0; "$terra" "$@" > "$work/contradiction.out" 2> "$work/diagnostic" || code=$?
     [ "$code" = 2 ] && [ ! -s "$work/contradiction.out" ] && [ -s "$work/diagnostic" ] || exit 1
 done
 grep -Fq '"exit":125' "$work/dns-different/0001/result.json"
@@ -155,7 +155,7 @@ chmod 000 "$base/input/file"
 expect 1 test "$base" "$work/dns" "$work/dns-unknown"
 clean "$work/dns-unknown"
 [ ! -s "$work/dns-unknown/0001/stdout" ]
-"$tera" export "$work/dns-unknown" --format jsonl > "$work/unknown.jsonl"
+"$terra" export "$work/dns-unknown" --format jsonl > "$work/unknown.jsonl"
 grep -q '"stage":"enforce".*"outcome":"unknown".*"missing":"insufficient_evidence"' "$work/unknown.jsonl"
 grep -q '"stage":"execute".*"outcome":"not_run"' "$work/unknown.jsonl"
 grep -Fq '"observed":null,"property":"service.dns"' "$work/dns-unknown/0001/audit.json"
@@ -195,7 +195,7 @@ sed 's/busybox grep -qx ok \/input\/file/busybox sleep 8/;s/2000/800/;s/"exit":0
 run test "$base" "$work/slow" "$work/timeout"
 grep -qx started "$work/timeout/0001/stdout"
 clean "$work/timeout"
-"$tera" scenario test "$base" "$work/slow" "$work/interrupt" > "$work/log" 2>&1 &
+"$terra" scenario test "$base" "$work/slow" "$work/interrupt" > "$work/log" 2>&1 &
 coordinator=$!
 for i in $(seq 1 100); do
     [ ! -s "$work/interrupt/0001/stdout" ] || break

@@ -1,11 +1,11 @@
 # M45–47 — 記録済みの試行を判定する
 
-`tera check REPORT` は、レポートのジャーナルから検証済みの項目だけを読み、判定を JSON で返す。レポートは変更しない。判定基準や追加の検査プログラムは呼び出し側が指定し、レポートや作業ツリーからは読み込まない。
+`terra check REPORT` は、レポートのジャーナルから検証済みの項目だけを読み、判定を JSON で返す。レポートは変更しない。判定基準や追加の検査プログラムは呼び出し側が指定し、レポートや作業ツリーからは読み込まない。
 
 ```sh
-tera check report
-tera check report --profile lifecycle
-tera check report --profile strict --skip samples --skip exit-zero
+terra check report
+terra check report --profile lifecycle
+terra check report --profile strict --skip samples --skip exit-zero
 ```
 
 ## プロファイルと除外
@@ -26,7 +26,7 @@ tera check report --profile strict --skip samples --skip exit-zero
 
 ## SRT の違反報告を取り込む
 
-`tera import REPORT --srt FILE` は外部の違反報告だけを検証・要約する。組み込み検査にも加えるには `tera check REPORT --srt FILE` を使う（検査名 `srt-violations`）。
+`terra import REPORT --srt FILE` は外部の違反報告だけを検証・要約する。組み込み検査にも加えるには `terra check REPORT --srt FILE` を使う（検査名 `srt-violations`）。
 
 `FILE` は **SRT CLI の生出力ではない**。収集側で `SandboxViolationEvent` の `timestamp`（`Date`）を Unix エポックからのミリ秒（非負整数）に変換し、実行・試行にひも付けた次の形式の JSON を用意する。例の ID は対象の記録に合わせる。
 
@@ -56,7 +56,7 @@ tera check report --profile strict --skip samples --skip exit-zero
 **使い捨ての Linux VM 内で、信頼できる合成テスト用のデータとプログラムに限って使う。** 未信頼コードを安全に実行できる保証はない。
 
 ```sh
-tera check report --plugin "$spec"
+terra check report --plugin "$spec"
 ```
 
 `spec` には仕様ファイルの正規化済み絶対パスを指定する。仕様は 16 KiB 以下の JSON オブジェクトで、次の項目だけを使う。

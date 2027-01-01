@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run as root in a disposable Linux VM with a statically linked BusyBox.
 set -eu
-conc=${1:-target/debug/tera}
+conc=${1:-target/debug/terra}
 busybox=${2:-/bin/busybox}
 root=$(mktemp -d)
 runner=

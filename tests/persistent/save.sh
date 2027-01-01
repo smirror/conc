@@ -9,7 +9,7 @@ for name in a b; do
     /invoice /tmp/history "/tmp/$name" > /tmp/full
     echo "CONTROL $name $(sha256sum /tmp/full | cut -d' ' -f1)"
 done
-/tera checkpoint save /tmp/base /tmp/saved -- /invoice /tmp/history
+/terra checkpoint save /tmp/base /tmp/saved -- /invoice /tmp/history
 cd /tmp/saved
 # Only the two aggregate balances and progress, never the three input rows.
 nonce=$(cut -f2 snapshot/progress)

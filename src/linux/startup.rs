@@ -114,7 +114,7 @@ impl Startup {
                     evidence,
                 );
                 if let Some(code) = code {
-                    eprintln!("tera: {diagnostic}");
+                    eprintln!("terra: {diagnostic}");
                     return Ok(Handoff::Stopped(code));
                 }
                 Err(diagnostic)
@@ -302,8 +302,8 @@ fn read_receipt(
 #[test]
 fn distinguish_exec_from_child_death() -> io::Result<()> {
     assert!(fork_only(b"2 (abc) \xff) Z 1 2 3 4 5 65 0")?);
-    assert!(!fork_only(b"2 (tera) Z 1 2 3 4 5 1 0")?);
-    assert!(fork_only(b"2 (tera) Z 1 2").is_err());
+    assert!(!fork_only(b"2 (terra) Z 1 2 3 4 5 1 0")?);
+    assert!(fork_only(b"2 (terra) Z 1 2").is_err());
     Ok(())
 }
 

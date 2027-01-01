@@ -49,38 +49,38 @@ mod trusted;
 #[cfg(target_os = "linux")]
 mod wire;
 
-const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
-       tera run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
-       tera run [--report NEW_REPORT] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
-       tera plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
-       tera verify ROOTFS --pid HOST_PID [--config FILE] [--json]
-       tera record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
-       tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
-       tera replay ROOTFS [--config FILE] [--audit NEW_FILE] TRACE [--scenario FILE]
-       tera vm-branch KERNEL ISO PLAN
-       tera vm-faults KERNEL ISO
-       tera vm-http KERNEL ISO
-       tera wire direct|pending
-       tera wire record|replay TRACE
-       tera branch create [--copy] BASE WORKSPACE
-       tera branch diff|discard WORKSPACE
-       tera trials BASE REPORT_DIR
-       tera check REPORT [--profile standard|strict|lifecycle] [--skip CHECK]... [--srt FILE] [--plugin SPEC]
-       tera import REPORT --srt FILE
-       tera inspect REPORT
-       tera export REPORT --format jsonl
-       tera scenario check SPEC
-       tera scenario test BASE SPEC NEW_REPORT
-       tera scenario diff REPORT ID ID
-       tera scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER
-       tera scenario limits REPORT
-       tera scenario replay BASE REPORT ID NEW_REPORT
-       tera checkpoint BASE OUT -- /absolute/program [ARG ...]
-       tera checkpoint save BASE CHECKPOINT -- /absolute/program [ARG ...]
-       tera checkpoint restore CHECKPOINT OUT -- /absolute/program [ARG ...]
-       tera stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] INPUT ...
-       tera stream replay ROOTFS TRACE
-       tera [--root STATE_DIR] create|start|state|kill|delete ...";
+const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       terra run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
+       terra run [--report NEW_REPORT] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
+       terra plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
+       terra verify ROOTFS --pid HOST_PID [--config FILE] [--json]
+       terra record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       terra inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
+       terra replay ROOTFS [--config FILE] [--audit NEW_FILE] TRACE [--scenario FILE]
+       terra vm-branch KERNEL ISO PLAN
+       terra vm-faults KERNEL ISO
+       terra vm-http KERNEL ISO
+       terra wire direct|pending
+       terra wire record|replay TRACE
+       terra branch create [--copy] BASE WORKSPACE
+       terra branch diff|discard WORKSPACE
+       terra trials BASE REPORT_DIR
+       terra check REPORT [--profile standard|strict|lifecycle] [--skip CHECK]... [--srt FILE] [--plugin SPEC]
+       terra import REPORT --srt FILE
+       terra inspect REPORT
+       terra export REPORT --format jsonl
+       terra scenario check SPEC
+       terra scenario test BASE SPEC NEW_REPORT
+       terra scenario diff REPORT ID ID
+       terra scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER
+       terra scenario limits REPORT
+       terra scenario replay BASE REPORT ID NEW_REPORT
+       terra checkpoint BASE OUT -- /absolute/program [ARG ...]
+       terra checkpoint save BASE CHECKPOINT -- /absolute/program [ARG ...]
+       terra checkpoint restore CHECKPOINT OUT -- /absolute/program [ARG ...]
+       terra stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] INPUT ...
+       terra stream replay ROOTFS TRACE
+       terra [--root STATE_DIR] create|start|state|kill|delete ...";
 const RUNTIME_ERROR: u8 = 125;
 
 #[derive(Default)]
@@ -297,7 +297,7 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(err) => {
-            eprintln!("tera: {err}");
+            eprintln!("terra: {err}");
             ExitCode::from(RUNTIME_ERROR)
         }
     }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Only in the offline Linux guest with /stream staged by stream-assets.py.
 set -eu
-tera=${1:-/tera}
+terra=${1:-/terra}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -16,7 +16,7 @@ expect() {
     want=$1
     shift
     got=0
-    "$tera" stream "$@" >"$log" 2>&1 || got=$?
+    "$terra" stream "$@" >"$log" 2>&1 || got=$?
     if [ "$got" != "$want" ]; then
         cat "$log" >&2
         echo "expected $want, got $got: $*" >&2
@@ -35,7 +35,7 @@ match() {
 printf 'A B\nC' >"$root/data/a"
 printf '%0300d\n' 0 >"$root/data/b"
 printf '1 3 5 /data/a\n1 1 301 /data/b\n' >"$tmp/expected"
-"$tera" run "$root" -- /bin/count /data/a /data/b >"$tmp/direct"
+"$terra" run "$root" -- /bin/count /data/a /data/b >"$tmp/direct"
 cmp "$tmp/expected" "$tmp/direct"
 expect 0 record "$root" "$trace" -- /bin/count /data/a /data/b
 check '"replay_match":null'
@@ -54,7 +54,7 @@ cp "$trace" "$tmp/original"
 
 # Scatter into two regions. The short reads end in different regions.
 scatter=$tmp/scatter.json
-"$tera" run "$root" -- /bin/count --readv /data/a /data/b >"$tmp/scattered"
+"$terra" run "$root" -- /bin/count --readv /data/a /data/b >"$tmp/scattered"
 cmp "$tmp/direct" "$tmp/scattered"
 expect 0 record "$root" "$scatter" -- /bin/count --readv /data/a /data/b
 check '"stdout":"1 3 5 /data/a\n1 1 301 /data/b\n"'
@@ -69,7 +69,7 @@ check '"lengths":[32,224],"result":45,' "$scatter"
 # Start at the same byte offset in each file, advancing by the actual result.
 positioned=$tmp/positioned.json
 printf '1 2 3 /data/a\n1 1 299 /data/b\n' >"$tmp/expected"
-"$tera" run "$root" -- /bin/count --offset 2 /data/a /data/b >"$tmp/direct"
+"$terra" run "$root" -- /bin/count --offset 2 /data/a /data/b >"$tmp/direct"
 cmp "$tmp/expected" "$tmp/direct"
 expect 0 record "$root" "$positioned" -- /bin/count --offset 2 /data/a /data/b
 check '"format":"tera.stream.v2"' "$positioned"
@@ -165,7 +165,7 @@ reject() {
     [ ! -e "$tmp/rejected" ]
 }
 reject 2 /bin/save /data/a
-check 'Usage: tera stream record'
+check 'Usage: terra stream record'
 reject 2 /bin/count --readv
 reject 2 /bin/count --readv --offset 2 /data/a
 reject 2 /bin/count --offset 2 --readv /data/a
@@ -199,7 +199,7 @@ reject 125 /bin/count /data/a
 mkdir "$root/proc"
 ln -s "$tmp/original" "$root/.tera-stream"
 got=0
-"$tera" stream record "$root" "$tmp/rejected" -- /bin/count /data/a >"$log" 2>&1 || got=$?
+"$terra" stream record "$root" "$tmp/rejected" -- /bin/count /data/a >"$log" 2>&1 || got=$?
 [ "$got" = 125 ] && [ ! -e "$tmp/rejected" ] && [ -L "$root/.tera-stream" ] || exit 1
 cmp "$trace" "$tmp/original"
 rm "$root/.tera-stream"
@@ -214,7 +214,7 @@ interrupt_stream() {
     signal=$1
     shift
     published=$(ls -1A "$out")
-    "$tera" stream "$@" >"$log" 2>&1 &
+    "$terra" stream "$@" >"$log" 2>&1 &
     runner=$!
     i=0
     while [ ! -s "$root/.tera-stream/stdout" ]; do

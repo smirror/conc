@@ -107,7 +107,7 @@ class VMJudgments(unittest.TestCase):
                                     [b'ok\n', b'unavailable\n', b'disconnect\n'],
                                     ready=b'READY', split=b'SPLIT', done=b'DONE', parallel=True)
         self.assertEqual(out.getvalue(), '{"status": "incomplete"}\n')
-        self.assertEqual(err.getvalue(), 'tera vm-http: KeyboardInterrupt\n')
+        self.assertEqual(err.getvalue(), 'terra vm-http: KeyboardInterrupt\n')
 
     def test_embedded_dispatch_uses_local_supervisor(self):
         # Mirror src/main.rs: no project imports available to python -I -c.
@@ -128,7 +128,7 @@ class VMJudgments(unittest.TestCase):
                 redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(vm_branch.main('', '', 'plan'), 2)
         self.assertEqual(out.getvalue(), '')
-        self.assertEqual(err.getvalue(), 'tera vm-branch: invalid plan\n')
+        self.assertEqual(err.getvalue(), 'terra vm-branch: invalid plan\n')
 
     def test_compare_rejects_invalid_branch_count(self):
         for count in (0, 1, 9):

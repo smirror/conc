@@ -92,7 +92,7 @@ impl Report {
 
     fn read(&self, action: &str, code: i32) -> String {
         let before = self.artifacts();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tera"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_terra"));
         cmd.arg(action).arg(&self.0);
         if action == "export" {
             cmd.args(["--format", "jsonl"]);

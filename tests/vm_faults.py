@@ -1,4 +1,4 @@
-"""Exercise tera vm-faults against synthetic offline BusyBox guests."""
+"""Exercise terra vm-faults against synthetic offline BusyBox guests."""
 import argparse
 import json
 import os
@@ -50,7 +50,7 @@ printf 'after='
 /bin/busybox cat /dev/work/data'''
 
 
-def verify(kernel, tera):
+def verify(kernel, terra):
     if not os.environ.get('TERA_BUSYBOX_APK'):
         raise SystemExit('set TERA_BUSYBOX_APK to the local pinned BusyBox package')
 
@@ -58,7 +58,7 @@ def verify(kernel, tera):
         with tempfile.TemporaryDirectory(prefix='tera-faults-') as tmp:
             root = Path(tmp)
             image = make_image(root, program)
-            result = subprocess.run([tera, 'vm-faults', kernel, image], cwd=root,
+            result = subprocess.run([terra, 'vm-faults', kernel, image], cwd=root,
                                     env=dict(os.environ, TMPDIR=tmp), capture_output=True, timeout=85)
             assert result.returncode == code, (result.returncode, result.stderr[-300:], result.stdout[-1500:])
             assert not list(root.glob('tera-branch-*'))
@@ -97,7 +97,7 @@ def verify(kernel, tera):
                     PROGRAM + '\n[ "$mode" != readonly ] || exec /bin/busybox poweroff -f']:
         incomplete = trial(invalid, 125)
         assert incomplete == {'status': 'incomplete'}
-    print('tera vm-faults: PASS; normal/ENOSPC/EROFS, wrong and incomplete evidence refused, cleanup OK')
+    print('terra vm-faults: PASS; normal/ENOSPC/EROFS, wrong and incomplete evidence refused, cleanup OK')
 
 
 if __name__ == '__main__':
@@ -105,6 +105,6 @@ if __name__ == '__main__':
         raise SystemExit('assertions required')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernel', type=Path, default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
-    parser.add_argument('--tera', type=Path, required=True)
+    parser.add_argument('--terra', '--tera', type=Path, required=True)
     options = parser.parse_args()
-    verify(options.kernel.resolve(strict=True), options.tera.resolve(strict=True))
+    verify(options.kernel.resolve(strict=True), options.terra.resolve(strict=True))

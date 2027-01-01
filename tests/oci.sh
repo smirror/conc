@@ -1,7 +1,7 @@
 #!/bin/sh
 # Root in a disposable Linux guest, with a statically linked BusyBox.
 set -eu
-tera=${1:-/tera}
+terra=${1:-/terra}
 busybox=${2:-/bin/busybox}
 work=$(mktemp -d)
 bundle=$work/bundle
@@ -11,7 +11,7 @@ limited=$cg/oci-fixture-$$
 restore_controllers=
 blocker=
 owns_group=false
-oci() { "$tera" --root "$work/state" --log "$work/log" --log-format json "$@"; }
+oci() { "$terra" --root "$work/state" --log "$work/log" --log-format json "$@"; }
 cleanup() {
     if [ -n "$blocker" ]; then rmdir "$blocker" || :; fi
     if [ -f "$work/state/probe/unrelated" ]; then mv "$work/state/probe/unrelated" "$work/unrelated"; fi
@@ -72,7 +72,7 @@ cat >"$work/good" <<'EOF'
 EOF
 config=$bundle/config.json
 export HOST_ONLY=secret
-oci -v | grep -q 'tera version'
+oci -v | grep -q 'terra version'
 oci features | grep -q 'ociVersionMin'
 reject state missing
 reject delete ../outside
@@ -291,7 +291,7 @@ wait_empty() {
 }
 limited_create() {
     sh -ec 'echo $$ >"$1/cgroup.procs"; shift; exec "$@"' sh "$limited" \
-        "$tera" --root "$work/state" --log "$work/log" --log-format json \
+        "$terra" --root "$work/state" --log "$work/log" --log-format json \
         create -b "$bundle" --pid-file "$1" probe
 }
 cp "$work/restricted" "$config"

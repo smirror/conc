@@ -1,5 +1,5 @@
 //! Host counterpart to the cross-report input checks in tests/scenario.sh.
-use super::{tera, Scratch};
+use super::{terra, Scratch};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -16,7 +16,7 @@ fn hash(text: &str) -> String {
 fn origin(application: &str, inputs: &str) -> Value {
     json!({
         "os":"linux", "kernel":"6.1", "architecture":"aarch64",
-        "runtime":"tera", "runtime_sha256":hash("tera"),
+        "runtime":"terra", "runtime_sha256":hash("terra"),
         "application_sha256":hash(application), "inputs_sha256":hash(inputs)
     })
 }
@@ -169,12 +169,12 @@ fn inspect_monitored_limits_without_a_guest() {
         let summary = json!({"format_version":3,"case_count":1,"matched":true,"trials":[{
             "id":"0001","matched":true,"origin":origin("demo", "base"),"samples_sha256":hash(&file)}]});
         fs::write(tmp.0.join("summary.json"), summary.to_string()).unwrap();
-        let result = tera(&["scenario", "limits", path]);
+        let result = terra(&["scenario", "limits", path]);
         assert_eq!(result.status.code(), Some(code), "{result:?}");
         let report: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(report["outcome"], outcome);
         assert_eq!(report["checks"][0]["property"], "memory.max");
-        let strict = tera(&[
+        let strict = terra(&[
             "scenario",
             "compare",
             "--regressions-only",
@@ -212,7 +212,7 @@ fn inspect_monitored_limits_without_a_guest() {
     );
     run(json!([first, sample(10000, "max")]), true, 1, "different");
     fs::write(dir.join("samples.json"), b"{}").unwrap();
-    let bad = tera(&["scenario", "limits", path]);
+    let bad = terra(&["scenario", "limits", path]);
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
 }
@@ -228,7 +228,7 @@ fn compare_input_evidence_in_both_directions() {
         write_report(&root, variant);
         // An invalid individual artifact must not pass as a pairwise conflict.
         let path = root.to_str().unwrap();
-        let check = tera(&["scenario", "compare", path, path]);
+        let check = terra(&["scenario", "compare", path, path]);
         assert!(check.status.success(), "{variant:?}: {check:?}");
         root
     };
@@ -263,7 +263,7 @@ fn compare_input_evidence_in_both_directions() {
                 let mut args = vec!["scenario", "compare"];
                 args.extend_from_slice(flags);
                 args.extend([left.to_str().unwrap(), right.to_str().unwrap()]);
-                let output = tera(&args);
+                let output = terra(&args);
                 let context = format!("{variant:?} {args:?}: {output:?}");
                 assert_eq!(output.status.code(), Some(code), "{context}");
                 if code == 2 {

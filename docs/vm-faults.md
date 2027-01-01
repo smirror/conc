@@ -1,15 +1,15 @@
 # M40 — 同じ保存点から正常時と書き込み障害時を比較する
 
-`tera vm-faults KERNEL ISO` は、信頼できる Linux/arm64 ゲストで合成データの保存処理を比較する。元 VM でファイルを一度用意し、[VM 全体の一時分岐](checkpoint.md#vm-全体の一時分岐)で同じ保存点から3台を並行して復元する。障害を起こすのはゲスト内の専用 tmpfs だけ。ホストや実運用のアプリには適用しない。任意の ISO を自動で試験する機能ではない。
+`terra vm-faults KERNEL ISO` は、信頼できる Linux/arm64 ゲストで合成データの保存処理を比較する。元 VM でファイルを一度用意し、[VM 全体の一時分岐](checkpoint.md#vm-全体の一時分岐)で同じ保存点から3台を並行して復元する。障害を起こすのはゲスト内の専用 tmpfs だけ。ホストや実運用のアプリには適用しない。任意の ISO を自動で試験する機能ではない。
 
 ## 実行
 
 Apple Silicon Mac で、信頼できる Python 3.11 以降、QEMU 11 の `qemu-system-aarch64`、ISO を作れる `tar` を用意する。[試験](../tests/vm_faults.py)はローカルの [固定版 BusyBox APK](../tests/vm.py) の SHA-256 を照合し、試験ごとに一時 ISO を作って CLI を呼ぶ。APK を指定しなければ取得せずに中止する。既定のカーネルは `/Applications/Docker.app/Contents/Resources/linuxkit/kernel`。別のものを使う場合は `--kernel PATH` を加える。
 
 ```sh
-cargo build --locked --offline --bin tera
+cargo build --locked --offline --bin terra
 export TERA_BUSYBOX_APK=/path/to/busybox-static-1.37.0-r24.apk
-python3 -B tests/vm_faults.py --tera target/debug/tera
+python3 -B tests/vm_faults.py --terra target/debug/terra
 ```
 
 実行中はローカルのカーネルと ISO を変更しない。NIC、ホスト共有、書き込み可能ディスクは使わず、外部の保存物やコマンド、障害プランは受け取らない。ゲストのメモリも複製するため、秘密情報や実データは持ち込まない。ゲストの報告を信頼する実験であり、起動 ID の照合は改ざんの検出や実行環境の証明にはならない。

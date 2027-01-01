@@ -5,7 +5,7 @@
 ## 実行前の検査（M18）
 
 ```sh
-tera scenario check examples/scratch.json
+terra scenario check examples/scratch.json
 ```
 
 macOS / Linux 共通。`test` と同じ形式・値・組み合わせの検査を行い、成功なら終了0で `trials` と `parallel` を表示する。指定した設定ファイルを読めない場合や形式・値が不正な場合は終了2。実行基盤の準備失敗や、パイプの読み手が先に終了して結果を書き出せない場合は終了125。`cases[1]` は2番目のケースを指す。ファイルを作らず、実行ファイル・権限・カーネル・マウントの可否は検査しない（`runtime_checked: false`）。
@@ -15,9 +15,9 @@ macOS / Linux 共通。`test` と同じ形式・値・組み合わせの検査�
 信頼済みの変更されない `BASE` と、外部の新しいレポート先を破棄可能な Linux VM に用意する。[分岐](branches.md)と同じ OverlayFS の要件がある。
 
 ```sh
-tera scenario test BASE suite.json REPORT
-tera scenario diff REPORT 0001 0002
-tera scenario replay BASE REPORT 0002 REPLAY_REPORT
+terra scenario test BASE suite.json REPORT
+terra scenario diff REPORT 0001 0002
+terra scenario replay BASE REPORT 0002 REPLAY_REPORT
 ```
 
 `tests/scenario.sh` と同じ保存アプリを使う最小例。`count` はケース一覧の反復回数、`parallel` は一度に起動する最大件数。ID は開始順でなく定義順で、反復ごとに `0001` からの連番を続ける。
@@ -46,7 +46,7 @@ tera scenario replay BASE REPORT 0002 REPLAY_REPORT
 
 上の ENOSPC ケースでは、書き込みに失敗して終了28を返すだけでなく、`data/attempt` だけが追加されることを要求する。`data/value` を上書きしたり、`data/value.tmp` が残ったりすると不合格になる。保存した ID の `replay` でも同じ条件を適用する。
 
-- `expect.changes` を省略すると差分は記録のみ。`[]` は分岐終了時に差分なしを要求する。リストを指定すると、`tera branch diff` の全項目（ディレクトリを含む）が順不同で一致する必要がある。一時的な変更や時刻だけの変更、マウント解除後に残らない tmpfs 内の変更は対象外。
+- `expect.changes` を省略すると差分は記録のみ。`[]` は分岐終了時に差分なしを要求する。リストを指定すると、`terra branch diff` の全項目（ディレクトリを含む）が順不同で一致する必要がある。一時的な変更や時刻だけの変更、マウント解除後に残らない tmpfs 内の変更は対象外。
 - `path` は分岐ルートからの相対パス。絶対パス、空の要素、`.`、`..`、重複は起動前に拒否する。`kind` は `added`、`modified`、`deleted` のいずれか。作成・変更された通常ファイルの内容も照合するには `sha256` に小文字の16進64桁を指定する。リンク先をたどってハッシュを計算することはない。
 - 不一致は `result.json` の `change_mismatches` にパス・判定項目・期待値・観測値を残し、試行と全体の `matched` が `false`、コマンドの終了値が1になる。差分の欠落と余分な変更は、それぞれ観測値または期待値が `null` になる。不正な指定は終了2。
 
@@ -64,10 +64,10 @@ tera scenario replay BASE REPORT 0002 REPLAY_REPORT
 
 ```sh
 # Linux VM 内。期待外れ（終了1）でも完了したレポートは比較できる。
-tera scenario test BASE_V1 suite.json before
-tera scenario test BASE_V2 suite.json after
+terra scenario test BASE_V1 suite.json before
+terra scenario test BASE_V2 suite.json after
 # 完成した2ディレクトリを持ち帰れば、ここだけ macOS で実行してもよい。
-tera scenario compare before after
+terra scenario compare before after
 ```
 
 `compare` はレポートを読むだけで、アプリの起動、外部への問い合わせ、root 権限は不要。時間と一覧の並び順は無視する。対応する `case.json` が異なるときは `case_changed` とし、設定変更をアプリの回帰と混同しない。無名のケースでは定義順でIDが付くため、並べ替えに注意する。
@@ -104,11 +104,11 @@ tera scenario compare before after
 
 `save.c` がどこまで進んだかによって、残り得るファイルは異なる。`attempt` の書き込み失敗時は `value.tmp` をまだ作っていない。`value.tmp` の書き込み失敗時は削除を試みるため、削除にも失敗した場合に限り書き込み済みの部分が残り得る。全量を書いた後の close・rename 失敗なら全量が残る。成功時のみ `value` を置き換える。記録対象外の書き込みは長さを断定せず、残り得る内容のハッシュと照合する。監査付きのケースでは拒否時を含めて、期限・制限・権限などの要求値と検査項目が設定に対応するかも確認する。矛盾は終了2。`expect.changes` は起動前の監査で拒否された場合も順不同。コマンド引数やイベント順は変えない。
 
-形式3の各試行の `origin` は OS・カーネル・アーキテクチャ、`tera` の版と実行ファイルの SHA-256、アプリ本体と初期ツリーの SHA-256 を記録する。変更されない信頼済みベースを使う。開始前にファイルを読むため、大きなツリーは準備に時間がかかる。
+形式3の各試行の `origin` は OS・カーネル・アーキテクチャ、`terra` の版と実行ファイルの SHA-256、アプリ本体と初期ツリーの SHA-256 を記録する。変更されない信頼済みベースを使う。開始前にファイルを読むため、大きなツリーは準備に時間がかかる。
 
 - `application`：絶対パスで指定した通常ファイル本体のバイト列。リンクはたどらず、対象を特定できない場合は `application_unknown`。シェルを指定した場合はシェル本体であり、スクリプトは入力側。
 - `inputs`：実行ファイル本体以外の相対パス、種別・モード、通常ファイルの内容、リンクの参照先表記。時刻、所有者、拡張属性、外部入力は含めない。全環境の同一性を保証しない。
-- `runtime` と `platform`：`tera` 自体と実行環境の違い。旧形式では `unknown` とし、由来の確認済み扱いにはしない。
+- `runtime` と `platform`：`terra` 自体と実行環境の違い。旧形式では `unknown` とし、由来の確認済み扱いにはしない。
 
 1 回の `scenario test` は共通の BASE から分岐する。比較・再生の前に、レポート内の全試行で環境とランタイムが一致し、同じ実行パスなら引数やケース名が違ってもアプリと入力の識別値が一致することを検査する。実行パスが異なる場合は入力の集計から除くファイルも異なるため、入力の識別値を一律には比較しない。保存記録の初期ファイルは旧形式でも全記録で照合し、由来情報がある場合は同じパスの実行ファイルとも照合する。矛盾があれば、別の試行だけを再生する場合も出力先を作らず終了2とする。
 
@@ -117,7 +117,7 @@ tera scenario compare before after
 `compare` はこれらを `provenance` に項目名と試行IDで表示し、ファイルの中身は出さない。識別できた差は通常比較の終了1に含めるが、旧版の情報欠落だけでは従来の結果判定を変えない。`--regressions-only` は従来どおり期待値の合否で判定する。**入力が異なる結果を CI で採用したくない場合**は次のようにする。
 
 ```sh
-tera scenario compare --regressions-only --same-inputs before after
+terra scenario compare --regressions-only --same-inputs before after
 ```
 
 この場合、アプリだけの変更は許容し、入力・環境・ランタイムの変更や識別情報の欠落は終了2とする。変更内容はオプションなしで調べる。
@@ -152,7 +152,7 @@ tera scenario compare --regressions-only --same-inputs before after
 
 ```sh
 # 完成したレポートを読むだけ。macOS でも実行できる
-tera scenario limits REPORT
+terra scenario limits REPORT
 ```
 
 - `matched`（終了0）：対象の全項目で2点以上を測定し、欠測・打ち切りがなく、観測した上限がすべて要求値と一致した。
@@ -170,7 +170,7 @@ tera scenario limits REPORT
 ### CI で新しい回帰だけを検出する
 
 ```sh
-tera scenario compare --regressions-only before after
+terra scenario compare --regressions-only before after
 ```
 
 同じ試行に対応し条件も一致するとき、期待を満たしていた試行が失敗に変わったら終了1、それ以外は0。`regressions` はその件数を示す。修正、合否に影響しない出力の変化、既知の失敗の継続では失敗扱いにせず、差分は通常どおり JSON に残す。`equal: false` でも終了0になる場合がある。試行の追加・削除や設定変更は同じ基準で判定できないため終了2とし、比較結果は出さない。変更内容はオプションなしで確認する。不完全なレポート、監査結果の異なる環境、必須の監査が不一致・確認不能だった試行も終了2になる。両側で同じ監査に失敗している場合も合格にしない。

@@ -1,8 +1,8 @@
 #!/bin/sh
-# As root in a disposable Linux VM: /bin/busybox sh tests/branches.sh /tera
+# As root in a disposable Linux VM: /bin/busybox sh tests/branches.sh /terra
 set -eu
 export LC_ALL=C
-conc=${1:-/tera}
+conc=${1:-/terra}
 bb=/bin/busybox
 root=$($bb mktemp -d /tmp/conc-branches.XXXXXX)
 base=$root/base

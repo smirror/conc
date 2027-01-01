@@ -87,11 +87,11 @@ python3 -B tests/vm.py --upstream-defaults containerd
 
 ## 4. VM 隔離と実モデルの試験
 
-この2つは `tests/vm.py` のスイートとは別の入口。最初に Linux 用の `tera` をビルドする。
+この2つは `tests/vm.py` のスイートとは別の入口。最初に Linux 用の `terra` をビルドする。
 
 ```sh
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-  cargo build --locked --target aarch64-unknown-linux-musl --bin tera
+  cargo build --locked --target aarch64-unknown-linux-musl --bin terra
 python3 -B tests/isolate_vm.py
 ```
 
@@ -112,13 +112,13 @@ python3 -B tests/agent_trials.py NEW_AGENT_REPORT
 M35〜M42 の追加検証は次の順に実行できる。`--full` には [wire](wire.md) を含む Linux VM と QEMU の機能試験が入る。性能測定と実モデルは別に許可された場合だけ実行する。`TERA_BUSYBOX_APK` に [固定版](../tests/vm.py) を指定し、`TERA_MODEL` とリポジトリ外の非公開出力先 `REPORT` を準備する。HVF にはハイパーバイザーの利用が許可された QEMU が必要。
 
 ```sh
-cargo build --locked --bin tera
-python3 -B tests/vm_branch.py --tera target/debug/tera
+cargo build --locked --bin terra
+python3 -B tests/vm_branch.py --terra target/debug/terra
 python3 -B tests/vm_bench.py --rounds 3
 python3 -B tests/vm_sqlite.py
-python3 -B tests/vm_faults.py --tera target/debug/tera
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --locked --target aarch64-unknown-linux-musl --bin tera
-python3 -B tests/vm_http.py --tera target/debug/tera --guest target/aarch64-unknown-linux-musl/debug/tera
+python3 -B tests/vm_faults.py --terra target/debug/terra
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --locked --target aarch64-unknown-linux-musl --bin terra
+python3 -B tests/vm_http.py --terra target/debug/terra --guest target/aarch64-unknown-linux-musl/debug/terra
 python3 -B tests/git_trials.py "$REPORT"
 ```
 

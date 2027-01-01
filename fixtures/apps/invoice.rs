@@ -114,7 +114,7 @@ fn main() -> io::Result<()> {
             // Only the count is on disk. The map of balances lives solely in
             // the heap; the history file is outside the continuation's root.
             writeln!(File::create_new("progress")?, "{}", invoice.lines)?;
-            // SAFETY: single-threaded, files closed, stdin reserved by tera,
+            // SAFETY: single-threaded, files closed, stdin reserved by terra,
             // no workers, shared mappings or buffered output.
             let name = unsafe { point::checkpoint()? };
             invoice.add(&format!("orders/{name}.tsv"))?;

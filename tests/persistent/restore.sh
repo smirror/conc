@@ -13,7 +13,7 @@ tar cf original -C saved .
 printf 'apple\t2\t110\nplum\t7\t45\n' > a
 printf 'berry\t-2\t30\n' > b
 for name in a b; do
-    /tera checkpoint restore saved "out-$name" -- /invoice "/tmp/$name"
+    /terra checkpoint restore saved "out-$name" -- /invoice "/tmp/$name"
     unchanged saved original
     result=out-$name/restored
     cmp saved/snapshot/progress "$result/progress"
@@ -42,12 +42,12 @@ for fault in version architecture program manifest snapshot state empty missing 
     esac
     tar cf before -C "$fault" .
     code=0
-    /tera checkpoint restore "$fault" rejected -- "$app" "$next" 2> err || code=$?
+    /terra checkpoint restore "$fault" rejected -- "$app" "$next" 2> err || code=$?
     [ "$code" = 125 ]
     [ ! -e rejected ] && [ ! -L rejected ] || exit 1
     case "$fault" in
         version|architecture|program) grep -q 'incompatible checkpoint or program' err;;
-        manifest|snapshot|state) grep -q '^tera: No such file or directory' err;;
+        manifest|snapshot|state) grep -q '^terra: No such file or directory' err;;
         empty) grep -q 'empty application state' err;;
         missing|corrupt|mode) grep -q 'checkpoint inventory mismatch' err;;
         bad_input) grep -q 'checkpoint restore: exit status: 1' err;;

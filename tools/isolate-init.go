@@ -61,7 +61,7 @@ func offline() error {
 	return nil
 }
 
-// tera binds the root non-recursively, so a submount on out would be lost.
+// terra binds the root non-recursively, so a submount on out would be lost.
 // Give the root its own tmpfs and account for all immutable input up front.
 func prepareRoot() error {
 	data, err := os.ReadFile("/outbytes")
@@ -139,7 +139,7 @@ func run(r *report) error {
 		return err
 	}
 	argv := []string{"run", "/run/root", "--config", "/profile", "--audit", "/run/audit", "--", "/bin/app"}
-	cmd := exec.Command("/tera", append(argv, args...)...)
+	cmd := exec.Command("/terra", append(argv, args...)...)
 	cmd.Env = []string{}
 	cmd.Stdout, cmd.Stderr = r, r
 	if err := cmd.Start(); err != nil {
@@ -158,7 +158,7 @@ func run(r *report) error {
 	}
 	var result struct{ Verified bool }
 	if err := json.Unmarshal(audit, &result); err != nil || !result.Verified {
-		return errors.New("tera did not verify the pre-exec policy")
+		return errors.New("terra did not verify the pre-exec policy")
 	}
 	r.Verified = true
 	r.Status = cmd.ProcessState.ExitCode()

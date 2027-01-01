@@ -11,7 +11,7 @@
 ```
 
 ```sh
-./target/debug/tera run ./rootfs --config policy.json --audit ./new-report.json -- /bin/busybox cat /input/file
+./target/debug/terra run ./rootfs --config policy.json --audit ./new-report.json -- /bin/busybox cat /input/file
 ```
 
 - `write` と `execute` は読み取りを含む。動的リンクの場合はローダーのディレクトリも `execute` に含める。いずれも既存の実ディレクトリを指定し、シンボリックリンクや `/`、`/proc` は使わない。

@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-tera=$1
+terra=$1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 base=$work/base
@@ -13,7 +13,7 @@ observe_127() {
     kind=$1
     shift
     code=0
-    "$tera" run "$base" --observe "$work/$kind" -- "$@" 2>"$work/err" || code=$?
+    "$terra" run "$base" --observe "$work/$kind" -- "$@" 2>"$work/err" || code=$?
     [ "$code" = 127 ] || exit 1
 }
 observe_127 missing /bin/missing
@@ -40,7 +40,7 @@ cat > "$work/suite" <<'JSON'
 ]}
 JSON
 for report in a b; do
-    "$tera" scenario test "$base" "$work/suite" "$work/$report" >/dev/null || { find "$work/$report" -name stderr -exec cat {} \;; exit 1; }
+    "$terra" scenario test "$base" "$work/suite" "$work/$report" >/dev/null || { find "$work/$report" -name stderr -exec cat {} \;; exit 1; }
 done
 for id in 0001 0002 0003 0005 0006; do
     [ "$(grep -o '"elapsed_us"' "$work/a/$id/samples.json" | wc -l)" -ge 2 ]
@@ -56,8 +56,8 @@ echo "peak samples cpu_us=$idle/$busy memory_bytes=$low/$high read=$reads write=
 [ "$busy" -gt $((idle + 10000)) ]
 [ "$high" -gt $((low + 2000000)) ]
 [ "$reads" -ge 4194304 ] && [ "$writes" -ge 4194304 ] || exit 1
-"$tera" scenario compare "$work/a" "$work/b" | grep -q '"equal":true'
-"$tera" scenario limits "$work/a" > "$work/stable"
+"$terra" scenario compare "$work/a" "$work/b" | grep -q '"equal":true'
+"$terra" scenario limits "$work/a" > "$work/stable"
 grep -q '"outcome":"matched"' "$work/stable"
 # Change only our own delegated parent, after the child has passed its startup
 # audit. CPU periods differ between the requested and the inherited limits.
@@ -71,10 +71,10 @@ cat > "$work/live" <<JSON
  "config":{"timeout_ms":4000,"limits":{"parent":"$parent","cpu_quota_us":80000,"memory_bytes":67108864,"pids":16}},
  "expect":{"exit":0}}]}
 JSON
-"$tera" scenario test "$base" "$work/live" "$work/steady" >/dev/null
-"$tera" scenario limits "$work/steady" > "$work/verified"
-"$tera" scenario compare --regressions-only --same-inputs "$work/steady" "$work/steady" >/dev/null
-"$tera" scenario test "$base" "$work/live" "$work/drift" > "$work/run-log" 2>&1 &
+"$terra" scenario test "$base" "$work/live" "$work/steady" >/dev/null
+"$terra" scenario limits "$work/steady" > "$work/verified"
+"$terra" scenario compare --regressions-only --same-inputs "$work/steady" "$work/steady" >/dev/null
+"$terra" scenario test "$base" "$work/live" "$work/drift" > "$work/run-log" 2>&1 &
 live=$!
 for i in $(seq 1 100); do [ ! -s "$work/drift/0001/stdout" ] || break; sleep 0.01; done
 grep -qx ready "$work/drift/0001/stdout"
@@ -84,21 +84,21 @@ echo 33554432 > "$parent/memory.max"
 echo 8 > "$parent/pids.max"
 wait "$live"
 rmdir "$parent"
-code=0; "$tera" scenario limits "$work/drift" > "$work/changed" || code=$?
+code=0; "$terra" scenario limits "$work/drift" > "$work/changed" || code=$?
 [ "$code" = 1 ]
 for effective in 5000100000/200000 33554432 8; do
     grep -q "\"effective\":\"$effective\"" "$work/changed"
 done
 [ "$(grep -o '"ancestor":true' "$work/changed" | wc -l)" -eq 3 ]
 grep -q '"effective":"80000"' "$work/drift/0001/samples.json"
-"$tera" scenario compare "$work/steady" "$work/drift" | grep -q '"equal":true'
-code=0; "$tera" scenario compare --regressions-only --same-inputs "$work/steady" "$work/drift" 2> "$work/strict" || code=$?
+"$terra" scenario compare "$work/steady" "$work/drift" | grep -q '"equal":true'
+code=0; "$terra" scenario compare --regressions-only --same-inputs "$work/steady" "$work/drift" 2> "$work/strict" || code=$?
 [ "$code" = 2 ] && grep -q 'sampled limits differ' "$work/strict" || exit 1
 echo 'limits: stable then changed ancestor CPU, memory and PIDs; strict gate refused, usage ignored: OK'
 printf x >> "$work/a/0001/samples.json"
-code=0; "$tera" scenario compare "$work/a" "$work/b" 2> "$work/error" || code=$?
+code=0; "$terra" scenario compare "$work/a" "$work/b" 2> "$work/error" || code=$?
 [ "$code" = 2 ] && grep -q 'resource samples' "$work/error" || exit 1
-"$tera" scenario test "$base" "$work/suite" "$work/interrupt" > "$work/log" 2>&1 &
+"$terra" scenario test "$base" "$work/suite" "$work/interrupt" > "$work/log" 2>&1 &
 pid=$!
 for i in $(seq 1 100); do [ ! -e "$work/interrupt/0001/stdout" ] || break; sleep 0.005; done
 kill -TERM "$pid"

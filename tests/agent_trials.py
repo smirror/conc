@@ -158,13 +158,13 @@ def verify_trials(out, tmp, model):
     env = child_environment(tmp)
     invalid = tmp / 'invalid'
     invalid.write_bytes(b'not a model')
-    # A custom empty target must not silently use the repository's built tera.
+    # A custom empty target must not silently use the repository's built terra.
     with mock.patch.dict(os.environ, CARGO_TARGET_DIR=str(tmp / 'missing-target')):
         custom = child_environment(tmp)
         assert Path(custom['CARGO_TARGET_DIR']) == (tmp / 'missing-target').resolve()
         result = subprocess.run([*command[:-1], invalid, tmp / 'rejected'],
                                 env=custom, capture_output=True, timeout=10)
-        assert result.returncode == 125 and b'build Linux/arm64 tera' in result.stderr
+        assert result.returncode == 125 and b'build Linux/arm64 terra' in result.stderr
     for option, value in [('--jobs', 0), ('--jobs', 3), ('--attempts', 0), ('--attempts', 4)]:
         result = subprocess.run([*command, option, str(value), tmp / 'rejected'], env=env, capture_output=True)
         assert result.returncode == 2

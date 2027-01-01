@@ -2,7 +2,7 @@ use super::{fixed, fs, json, Command, Report, Value, RUN};
 
 fn check(report: &Report, options: &[&str], code: i32) -> Value {
     let before = report.artifacts();
-    let out = Command::new(env!("CARGO_BIN_EXE_tera"))
+    let out = Command::new(env!("CARGO_BIN_EXE_terra"))
         .arg("check")
         .arg(&report.0)
         .args(options)

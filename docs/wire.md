@@ -1,8 +1,8 @@
 # M39 — 固定クライアントの受信データを記録・再生する
 
-`tera wire` は、使い捨てのオフライン Linux VM 内で、内蔵クライアントが受け取った HTTP・DNS・バイナリ TCP の応答を記録する。再生時はソケットを開かず、同じクライアントが記録のバイト列を解析し直す。保存した標準出力を表示する仕組みではない。
+`terra wire` は、使い捨てのオフライン Linux VM 内で、内蔵クライアントが受け取った HTTP・DNS・バイナリ TCP の応答を記録する。再生時はソケットを開かず、同じクライアントが記録のバイト列を解析し直す。保存した標準出力を表示する仕組みではない。
 
-応答を記録するのではなく、未応答の TCP 接続を含む VM を保存して別の応答や切断を試すには、[ホストの `tera vm-http` とゲストの `tera wire pending`](vm-http.md) を使う。
+応答を記録するのではなく、未応答の TCP 接続を含む VM を保存して別の応答や切断を試すには、[ホストの `terra vm-http` とゲストの `terra wire pending`](vm-http.md) を使う。
 
 ## ゲスト内で試す
 
@@ -12,9 +12,9 @@
 set -eu
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
-unshare -n sh -ec 'ip link set lo up; exec /tera wire direct'
-unshare -n sh -ec 'ip link set lo up; exec /tera wire record "$1"' sh "$d/trace.json"
-unshare -n /tera wire replay "$d/trace.json"
+unshare -n sh -ec 'ip link set lo up; exec /terra wire direct'
+unshare -n sh -ec 'ip link set lo up; exec /terra wire record "$1"' sh "$d/trace.json"
+unshare -n /terra wire replay "$d/trace.json"
 ```
 
 成功すると、いずれも次の観測値を出力して終了する（終了値 0）。
@@ -23,7 +23,7 @@ unshare -n /tera wire replay "$d/trace.json"
 {"http_body":"ok","dns_a":"127.0.0.1","raw_hex":"ff008021"}
 ```
 
-[ゲスト試験](../tests/wire.sh)（`sh /tests/wire.sh /tera`）では通常実行を上の期待値と照合し、記録・再生の出力を通常実行とバイト単位で比較する。記録元のサービスも名前空間も終了した後、`lo` を停止したままでは通常実行が失敗し、再生だけが成功することを確かめる。さらに各応答を個別に変更し、観測値が変わって不一致になること、要求変更・順序交換・不足・余分なイベントなどが拒否されることを検査する。
+[ゲスト試験](../tests/wire.sh)（`sh /tests/wire.sh /terra`）では通常実行を上の期待値と照合し、記録・再生の出力を通常実行とバイト単位で比較する。記録元のサービスも名前空間も終了した後、`lo` を停止したままでは通常実行が失敗し、再生だけが成功することを確かめる。さらに各応答を個別に変更し、観測値が変わって不一致になること、要求変更・順序交換・不足・余分なイベントなどが拒否されることを検査する。
 
 ## 記録の単位と制限
 

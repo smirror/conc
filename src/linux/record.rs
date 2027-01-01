@@ -29,7 +29,7 @@ pub(crate) fn execute(request: Run) -> io::Result<u8> {
     }
     if pid == 0 {
         let code = launch(request, None, group.as_ref()).unwrap_or_else(|e| {
-            eprintln!("tera: {e}");
+            eprintln!("terra: {e}");
             RUNTIME_ERROR
         });
         // SAFETY: exit only this child, without flushing inherited streams.

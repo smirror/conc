@@ -206,7 +206,7 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         }
         _ => {
             return Err(invalid(
-                "tera scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER",
+                "terra scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER",
             ))
         }
     };

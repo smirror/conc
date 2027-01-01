@@ -183,7 +183,7 @@ fn exit_code(status: i32, observation: &mut Observation<'_>) -> u8 {
         observation.signal = Some(libc::WTERMSIG(status));
     }
     if observation.timed_out {
-        eprintln!("tera: deadline exceeded");
+        eprintln!("terra: deadline exceeded");
         return 124;
     }
     if libc::WIFEXITED(status) {

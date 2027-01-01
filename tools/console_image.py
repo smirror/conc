@@ -22,7 +22,11 @@ exec /bin/busybox poweroff -f
 '''
 
 
-def image(root, program, package, *, tera=None):
+def image(root, program, package, *, terra=None, tera=None):
+    if tera is not None:  # Legacy fixture keyword, not a second guest executable.
+        if terra is not None:
+            raise ValueError('supply only one guest executable')
+        terra = tera
     if hashlib.sha256(package).hexdigest() != DIGEST:
         raise ValueError('unexpected BusyBox package digest')
     for directory in ['bin', 'dev', 'proc']:
@@ -30,9 +34,9 @@ def image(root, program, package, *, tera=None):
     with tarfile.open(fileobj=io.BytesIO(package), mode='r:gz', ignore_zeros=True) as apk:
         (root / 'bin/busybox').write_bytes(apk.extractfile('bin/busybox.static').read())
     (root / 'bin/busybox').chmod(0o755)
-    if tera is not None:
-        shutil.copyfile(tera, root / 'bin/tera')
-        (root / 'bin/tera').chmod(0o755)
+    if terra is not None:
+        shutil.copyfile(terra, root / 'bin/terra')
+        (root / 'bin/terra').chmod(0o755)
     (root / 'init').write_text(INIT.replace('@PROGRAM@', program))
     (root / 'init').chmod(0o755)
     subprocess.run(['tar', '--format', 'iso9660', '-cf', 'guest.iso', 'bin', 'dev', 'proc', 'init'],

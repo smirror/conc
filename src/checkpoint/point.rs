@@ -1,4 +1,4 @@
-//! Linux application side of `tera checkpoint`. Include in the native application,
+//! Linux application side of `terra checkpoint`. Include in the native application,
 //! not in the supervisor. The protocol carries only synchronization, PIDs and status.
 use std::{
     env,
@@ -15,7 +15,7 @@ unsafe extern "C" {
 /// Returns once in the original and once per restore, in separate writable roots.
 ///
 /// # Safety
-/// Call once in a single-threaded, fork-safe application launched by `tera checkpoint`.
+/// Call once in a single-threaded, fork-safe application launched by `terra checkpoint`.
 /// Reserve stdin exclusively for this protocol. Close application files and flush
 /// writes before calling. No shared mappings, subprocesses or concurrent writers.
 pub unsafe fn checkpoint() -> io::Result<&'static str> {

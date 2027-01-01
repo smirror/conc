@@ -234,8 +234,8 @@ def run(args, cancel):
         raise ValueError('report must be outside source')
     if args.out.exists():
         raise FileExistsError(args.out)
-    if not isolate.TERA.is_file() or not args.kernel.is_file():
-        raise ValueError('build Linux/arm64 tera and supply a kernel first')
+    if not isolate.TERRA.is_file() or not args.kernel.is_file():
+        raise ValueError('build Linux/arm64 terra and supply a kernel first')
     with tempfile.TemporaryDirectory(prefix='tera-agents-') as tmp:
         root = Path(tmp)
         env = environment(root)
