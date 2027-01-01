@@ -350,9 +350,12 @@ impl Case {
             return Ok(false);
         }
         verify_unlaunched(dir, result)?;
+        // startup::resolve may observe cancellation after verify has already
+        // written the refusal. reap::startup_failure then returns 128 + the
+        // Linux signal (HUP, INT, QUIT, TERM), not a target exit.
         if result["matched"] != false
             || result.get("trial_error").is_some()
-            || !matches!(result["exit"].as_u64(), Some(124 | 125))
+            || !matches!(result["exit"].as_u64(), Some(124 | 125 | 129..=131 | 143))
             || input(&dir.join("stdout"))?.metadata()?.len() != 0
         {
             return Err(invalid("inconsistent blocked execution"));

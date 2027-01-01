@@ -1,7 +1,11 @@
 use super::{fixed, fs, hash, json, Report, Value};
 
-fn audited_diagnostic(outcome: &str, proof: &str) -> Report {
-    let report = Report::new(&format!("audit-{outcome}-{proof}"), Some(3), true);
+fn audited_diagnostic(outcome: &str, proof: &str, supervisor: u8) -> Report {
+    let report = Report::new(
+        &format!("audit-{outcome}-{proof}-{supervisor}"),
+        Some(3),
+        true,
+    );
     // Start with a valid kill case and matching, non-injected stop receipts.
     fixed(&report, "diagnostic");
     let dir = report.0.join("0001");
@@ -48,7 +52,7 @@ fn audited_diagnostic(outcome: &str, proof: &str) -> Report {
     } else {
         fs::write(dir.join("stdout"), "").unwrap();
         result["stdout_sha256"] = hash("").into();
-        result["exit"] = 125.into();
+        result["exit"] = supervisor.into();
         rows[1]["outcome"] = "blocked".into();
         if outcome == "unknown" {
             rows[1]["outcome"] = "unknown".into();
@@ -116,7 +120,7 @@ fn refused_audit_diagnostics_cannot_have_target_evidence() {
             "files",
             "trace_sha256",
         ] {
-            let report = audited_diagnostic(outcome, proof);
+            let report = audited_diagnostic(outcome, proof, 125);
             let code = if proof == "none" { 1 } else { 2 };
             report.read("inspect", code);
             report.read("export", code);
@@ -125,9 +129,31 @@ fn refused_audit_diagnostics_cannot_have_target_evidence() {
 }
 
 #[test]
+fn startup_cancellation_is_not_target_execution() {
+    // Refusal can be published just before the pending signal is resolved.
+    // Only the supervisor status changes, never the no-target invariant.
+    for outcome in ["different", "unknown"] {
+        for exit in [130, 143, 129, 131, 124, 0, 126, 127, 137] {
+            for proof in ["none", "pair"] {
+                let report = audited_diagnostic(outcome, proof, exit);
+                let valid = matches!(exit, 124 | 129..=131 | 143) && proof == "none";
+                let code = if valid { 1 } else { 2 };
+                let view = report.read("inspect", code);
+                report.read("export", code);
+                if valid {
+                    let events = &serde_json::from_str::<Value>(&view).unwrap()["events"];
+                    assert_eq!(events[3]["outcome"], "not_run");
+                    assert!(events[4].get("exit").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn verified_audit_diagnostics_still_require_the_requested_stop() {
     for (proof, code) in [("pair", 1), ("none", 2)] {
-        let report = audited_diagnostic("verified", proof);
+        let report = audited_diagnostic("verified", proof, 0);
         report.read("inspect", code);
         report.read("export", code);
     }
