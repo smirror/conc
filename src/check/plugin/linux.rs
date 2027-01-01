@@ -10,7 +10,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
         process::CommandExt,
     },
     path::Path,
@@ -61,49 +61,11 @@ fn object<T: DeserializeOwned>(file: File) -> io::Result<T> {
     Ok(serde_json::from_slice(&buf)?)
 }
 
-fn trusted_dir(dir: &Path, uid: u32) -> io::Result<()> {
-    let m = dir.symlink_metadata()?;
-    // A trusted sticky directory such as /tmp protects the owned child
-    // entry, even though another user can create unrelated entries.
-    if !m.is_dir()
-        || (m.uid() != uid && m.uid() != 0)
-        || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
 fn trusted(path: &Path, report: &Path) -> io::Result<File> {
-    if !path.is_absolute()
-        || path.starts_with(report)
-        || path.canonicalize()?.as_os_str() != path.as_os_str()
-    {
+    if path.starts_with(report) {
         return Err(invalid());
     }
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    let uid = unsafe { libc::geteuid() };
-    for dir in path
-        .ancestors()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
-        trusted_dir(dir, uid)?;
-    }
-    if !path.symlink_metadata()?.is_file() {
-        return Err(invalid());
-    }
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let m = file.metadata()?;
-    if !m.is_file() || m.uid() != uid || m.mode() & 0o022 != 0 || m.nlink() != 1 {
-        return Err(invalid());
-    }
-    Ok(file)
+    crate::trusted::file(path)
 }
 
 // Copy from the checked descriptor and verify the actual private copy. No
@@ -249,6 +211,75 @@ fn check(dir: &Path, parent: &Path, spec: Spec, report: &Path, view: &Value) -> 
     Ok(json!({"version":v.version,"status":v.status,"evidence":v.evidence}))
 }
 
+// A failed reap must not suppress attempts to remove every owned leaf.
+// Retry transient teardown failures once; never follow a link or recurse
+// into a foreign subtree. A failed first pass still invalidates the verdict.
+fn recover(
+    parent: &Path,
+    mut reap: impl FnMut() -> io::Result<()>,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut failed = false;
+    let mut removed = false;
+    for _ in 0..2 {
+        let reaped = reap().is_ok();
+        if !removed {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for leaf in entries.flatten() {
+                    if leaf.file_type().is_ok_and(|kind| kind.is_dir())
+                        && remove(&leaf.path()).is_err()
+                    {
+                        failed = true;
+                    }
+                }
+            }
+            removed = remove(parent).is_ok();
+        }
+        if reaped && removed {
+            break;
+        }
+        failed = true;
+    }
+    if failed {
+        Err(invalid())
+    } else {
+        Ok(())
+    }
+}
+
+#[test]
+fn partial_recovery_still_sweeps_all_leaves() -> io::Result<()> {
+    let parent = std::env::temp_dir().join(format!("tera-cleanup-{}", std::process::id()));
+    fs::create_dir(&parent)?;
+    fs::create_dir(parent.join("one"))?;
+    fs::create_dir(parent.join("two"))?;
+    let mut reaps = 0;
+    let mut removals = 0;
+    let result = recover(
+        &parent,
+        || {
+            reaps += 1;
+            if reaps == 1 {
+                Err(invalid())
+            } else {
+                Ok(())
+            }
+        },
+        |path| {
+            removals += 1;
+            if removals == 1 {
+                Err(invalid())
+            } else {
+                fs::remove_dir(path)
+            }
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(reaps, 2);
+    assert!(!parent.try_exists()?);
+    Ok(())
+}
+
 pub(super) fn run(path: &Path, report: &Path, view: &Value) -> io::Result<Value> {
     let report = report.canonicalize()?;
     let spec: Spec = object(trusted(path, &report)?)?;
@@ -260,8 +291,7 @@ pub(super) fn run(path: &Path, report: &Path, view: &Value) -> io::Result<Value>
     {
         return Err(invalid());
     }
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    trusted_dir(tmp, unsafe { libc::geteuid() })?;
+    crate::trusted::directory(tmp)?;
     if !fs::read_to_string(children::CHILDREN)?.trim().is_empty() {
         return Err(invalid());
     }
@@ -274,24 +304,24 @@ pub(super) fn run(path: &Path, report: &Path, view: &Value) -> io::Result<Value>
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let name = format!("tera-check-{}", artifact::hex(&nonce));
     let dir = tmp.join(&name);
-    let parent = cgroups.join(name);
+    let parent = cgroups.join(&name);
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let mut cleanup_failed = false;
     let result = (|| {
         fs::create_dir(&parent)?;
         let result = check(&dir, &parent, spec, &report, view);
-        // An outer deadline or supervisor crash can leave adopted children
-        // and a leaf cgroup. Only sweep our freshly created subtree.
-        children::terminate(Instant::now() + Duration::from_secs(1), |_| {})?;
-        for leaf in fs::read_dir(&parent)? {
-            let leaf = leaf?;
-            if leaf.file_type()?.is_dir() {
-                fs::remove_dir(leaf.path())?;
-            }
-        }
-        fs::remove_dir(parent)?;
+        cleanup_failed = recover(
+            &parent,
+            || children::terminate(Instant::now() + Duration::from_secs(1), |_| {}),
+            |path| fs::remove_dir(path),
+        )
+        .is_err();
         trials::uninterrupted()?;
         result
     })();
-    fs::remove_dir_all(dir)?;
+    if fs::remove_dir_all(dir).is_err() || cleanup_failed {
+        // Only a generated, non-path handle is exposed, never a diagnostic.
+        return Ok(json!({"status":"ERROR", "recovery_unconfirmed":name}));
+    }
     result
 }

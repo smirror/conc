@@ -103,13 +103,14 @@ fn builtin(name: &str, view: &Value) -> Value {
         "exit-zero" => "stop",
         _ => return json!({"status":"ERROR"}),
     };
+    let events = view["events"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut missing: BTreeSet<_> = events
+        .iter()
+        .filter_map(|e| e["trial_id"].as_str())
+        .collect();
     let mut findings = Vec::new();
-    for row in view["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| e["stage"] == stage)
-    {
+    for row in events.iter().filter(|e| e["stage"] == stage) {
+        missing.remove(row["trial_id"].as_str().unwrap_or_default());
         let verdict = match row["outcome"].as_str() {
             Some("ok") if name == "exit-zero" => match row["exit"].as_u64() {
                 Some(0) => "PASS",
@@ -127,12 +128,29 @@ fn builtin(name: &str, view: &Value) -> Value {
             "outcome":row["outcome"],"missing":row["missing"]}),
         );
     }
+    // The current journal emits every stage for every trial. Even if a
+    // future projection is sparse, a peer's evidence cannot fill the gap.
+    for trial in missing {
+        findings.push(json!({"trial_id":trial,"status":"UNKNOWN","missing":"stage_absent"}));
+    }
     let verdict = if findings.is_empty() {
         "UNKNOWN"
     } else {
         status(&findings)
     };
     json!({"status":verdict,"findings":findings})
+}
+
+#[test]
+fn a_peer_cannot_supply_missing_cleanup() {
+    let view = json!({"complete":true, "events":[
+        {"trial_id":"0001","stage":"execute","outcome":"ok"},
+        {"trial_id":"0001","stage":"cleanup","outcome":"ok"},
+        {"trial_id":"0002","stage":"execute","outcome":"ok"}
+    ]});
+    let result = builtin("cleanup", &view);
+    assert_eq!(result["status"], "UNKNOWN");
+    assert_eq!(result["findings"][1]["trial_id"], "0002");
 }
 
 pub(crate) fn evaluate(root: &Path, view: &Value, options: &Options) -> io::Result<Value> {
