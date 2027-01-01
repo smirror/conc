@@ -113,6 +113,7 @@ fn compare(a: &Entry, b: &Entry, left: &Side, right: &Side) -> Value {
     let effects_changed = [
         "exit",
         "termination",
+        "service",
         "contents",
         "stdout_sha256",
         "stderr_sha256",

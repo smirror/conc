@@ -61,6 +61,7 @@ pub(super) fn block_signals() -> io::Result<libc::sigset_t> {
 pub(super) struct Observation<'a> {
     samples: Option<sampling::Sampler<'a>>,
     collector: Option<super::activity::Collector<'a>>,
+    client_stop: bool,
     kill_at: Option<Instant>,
     injected: bool,
     timed_out: bool,
@@ -75,6 +76,7 @@ impl<'a> Observation<'a> {
         pid: i32,
     ) -> Self {
         Self {
+            client_stop: executed && request.client_stop,
             collector: (executed && request.behavior.is_some())
                 .then(|| super::activity::Collector::new(pid, &request.config)),
             kill_at: request
@@ -179,6 +181,14 @@ pub(super) fn wait(
                     _ => return Err(err),
                 }
             }
+            signal
+        };
+        // Service protocol failure: SIGTERM from the outer verifier requests
+        // a bounded teardown, even for a namespace init without a handler.
+        // An ordinary run retains its signal forwarding semantics.
+        let signal = if signal == libc::SIGTERM && observation.client_stop {
+            libc::SIGKILL
+        } else {
             signal
         };
         // SAFETY: the pidfd remains owned throughout the call; no custom siginfo.

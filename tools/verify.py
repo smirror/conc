@@ -29,7 +29,7 @@ FULL = {
     'guest-build': 'cargo build --locked --target aarch64-unknown-linux-musl --bin terra',
     'vm': 'python3 -B tests/vm.py --skip-branch-benchmark busybox preflight limits constraints policy faults access branches replay trials oci containerd',
     'scenario': 'python3 -B tests/vm.py scenario apps stream checkpoint audit wire',
-    'effects': 'python3 -B tests/vm.py termination monitor checker managed managed-recovery activity',
+    'effects': 'python3 -B tests/vm.py termination monitor checker managed managed-recovery activity service',
     'durable': 'python3 -B tests/persistent.py',
     'upstream': 'python3 -B tests/vm.py --upstream-defaults containerd',
     'isolate': 'python3 -B tests/isolate_vm.py',

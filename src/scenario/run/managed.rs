@@ -148,6 +148,7 @@ impl Request {
         let mut checks = Vec::new();
         let mut srt = false;
         let mut behavior = false;
+        let mut lifecycle = None;
         loop {
             let flag = args.next().ok_or_else(invalid)?;
             let mut value = || {
@@ -159,6 +160,14 @@ impl Request {
                 Some("--") => break,
                 Some("--with-srt") if !srt => srt = true,
                 Some("--behavior") if !behavior => behavior = true,
+                Some("--scenario") if lifecycle.is_none() => {
+                    let item = value()?;
+                    let name = item.to_str().ok_or_else(invalid)?;
+                    lifecycle = Some(match name {
+                        "offline-service" => "offline-service",
+                        _ => return Err(invalid()),
+                    });
+                }
                 Some("--report") if report.is_none() => report = Some(PathBuf::from(value()?)),
                 Some("--profile" | "--skip" | "--plugin") => {
                     checks.push(flag);
@@ -169,7 +178,7 @@ impl Request {
         }
         // An SRT prerequisite probe is not a target run. Never silently
         // acknowledge (or launch) user checks against the probe instead.
-        if srt && (behavior || !checks.is_empty()) {
+        if srt && (behavior || lifecycle.is_some() || !checks.is_empty()) {
             return Err(invalid());
         }
         let checks = check::Options::parse(checks.into_iter())?;
@@ -200,7 +209,7 @@ impl Request {
             .to_vec();
         }
         let case: Case = serde_json::from_value(
-            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior,"expect":{"exit":0}}),
+            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior || lifecycle.is_some(),"lifecycle":lifecycle,"expect":{"exit":0}}),
         )?;
         case.validate()?;
         let automatic = report.is_none();
@@ -315,6 +324,13 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         if request.suite.cases[0].behavior {
             let activity = journal::activity(&root).map_err(|_| invalid())?;
             result["behavior_coverage"] = activity["trials"][0]["coverage"].clone();
+            if request.suite.cases[0].lifecycle.is_some() {
+                result["client_role"] = "test_client".into();
+                result["service"] = activity["trials"][0]["service"].clone();
+                if result["service"]["stopped"] != true && result["status"] == "PASS" {
+                    result["status"] = "FAIL".into();
+                }
+            }
             if activity["complete"] != true && result["status"] == "PASS" {
                 result["status"] = "UNKNOWN".into();
             }

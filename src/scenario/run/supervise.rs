@@ -1,6 +1,9 @@
 //! While workers overlap, each may signal only its own process group. Once
 //! all supervisors have finished or been stopped, also reap adopted children
 //! that changed group before inspecting or discarding any workspace.
+mod client;
+pub(super) use client::Client;
+
 use crate::{children, plan::Config, trials::uninterrupted};
 use std::{
     fs::{self, File},
@@ -118,7 +121,12 @@ pub(super) fn finish_batch() -> io::Result<bool> {
     Ok(true)
 }
 
-pub(super) fn execute(cmd: &mut Command, config: &Config, recording: bool) -> io::Result<Outcome> {
+pub(super) fn execute(
+    cmd: &mut Command,
+    config: &Config,
+    recording: bool,
+    client: Option<&mut Client>,
+) -> io::Result<Outcome> {
     let ms = config
         .timeout_ms
         .ok_or_else(|| io::Error::other("missing scenario deadline"))?;
@@ -131,7 +139,7 @@ pub(super) fn execute(cmd: &mut Command, config: &Config, recording: bool) -> io
     let end = Instant::now()
         + Duration::from_millis(ms.into())
         + Duration::from_secs(if recording { 4 } else { 2 });
-    wait(cmd, parent, recording, end)
+    wait(cmd, parent, recording, end, client)
 }
 
 fn wait(
@@ -139,8 +147,12 @@ fn wait(
     parent: Option<PathBuf>,
     recording: bool,
     end: Instant,
+    mut client: Option<&mut Client>,
 ) -> io::Result<Outcome> {
     let mut child = cmd.process_group(0).spawn()?;
+    if let Some(client) = client.as_deref_mut() {
+        client.start();
+    }
     let pid = child.id() as i32;
     let mut cancel_at = None;
     let mut pinned = None;
@@ -165,6 +177,9 @@ fn wait(
         // SAFETY: a nonzero si_pid identifies the child event returned above.
         if unsafe { info.si_pid() } == pid {
             if info.si_code == libc::CLD_EXITED {
+                if let Some(client) = client {
+                    client.exited();
+                }
                 // WNOWAIT still reserves the PID. A very short trial may
                 // finish before the first pin. Only absence proves cleanup
                 // then; a matching name is never authority to remove it.
@@ -215,6 +230,27 @@ fn wait(
             .saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break "supervisor deadline exceeded".to_string();
+        }
+        if let Some(active) = client.as_deref_mut() {
+            // Fail closed, leaving termination and reaping to the same
+            // bounded supervisor path as a run without a client.
+            if cancel_at.is_some()
+                || child
+                    .stdin
+                    .as_mut()
+                    .is_none_or(|stdin| active.poll(stdin).is_err())
+            {
+                child.stdin.take();
+                // SAFETY: WNOWAIT reserves our own live supervisor's PID.
+                // Only a service supervisor opts in to hard-stop the target
+                // via its pidfd; it must still finish observation and reap.
+                if unsafe { libc::kill(pid, libc::SIGTERM) } < 0
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
+                    break "service stop failed".to_string();
+                }
+                client = None;
+            }
         }
         std::thread::sleep(remaining.min(Duration::from_millis(5)));
     };
@@ -280,6 +316,7 @@ fn isolated_batch_recovery() -> io::Result<()> {
         Some(parent.clone()),
         false,
         Instant::now() + Duration::from_secs(3),
+        None,
     )?;
     assert_eq!(outcome.status.unwrap(), 0);
     let retained = outcome.recovery.err().expect("unverified cgroup");
@@ -298,7 +335,7 @@ fn isolated_batch_recovery() -> io::Result<()> {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "read line"]).stdin(Stdio::piped());
     let end = Instant::now() + Duration::from_millis(25);
-    let outcome = wait(&mut command, None, false, end)?;
+    let outcome = wait(&mut command, None, false, end, None)?;
     assert_eq!(outcome.status.unwrap_err(), "supervisor deadline exceeded");
     assert!(!super::sweep(true)?);
     assert!(Instant::now() >= end && end.elapsed() < GRACE);

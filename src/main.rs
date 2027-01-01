@@ -53,6 +53,7 @@ mod wire;
 const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        terra run ROOTFS --config FILE --behavior NEW_FILE -- /absolute/command [ARG ...]
        terra run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
+       terra run --scenario offline-service --report NEW_REPORT -- PROGRAM [ARG ...]
        terra run [--report NEW_REPORT] [--behavior] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
        terra plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        terra verify ROOTFS --pid HOST_PID [--config FILE] [--json]
@@ -102,6 +103,8 @@ struct Run {
     samples: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     behavior: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    client_stop: bool,
     #[cfg(target_os = "linux")]
     kill_after_ms: Option<u32>,
     config: plan::Config,
@@ -222,6 +225,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                     | "--skip"
                     | "--plugin"
                     | "--with-srt"
+                    | "--scenario"
                     | "--behavior"
             )
         )
@@ -234,6 +238,10 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         match args.next().as_deref().and_then(|v| v.to_str()) {
             Some("--config") => {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
+            }
+            #[cfg(target_os = "linux")]
+            Some("--client-stop") if verb == "run" && !request.client_stop => {
+                request.client_stop = true
             }
             #[cfg(target_os = "linux")]
             Some(flag @ ("--audit" | "--observe" | "--samples" | "--behavior"))

@@ -1,6 +1,6 @@
 //! Each trial gets a fresh OverlayFS view. Never run the namespace supervisor
 //! in this (possibly multithreaded) coordinator: it changes cwd and signals.
-use super::{checks, invalid, Case, Suite};
+use super::{checks, invalid, service, Case, Suite};
 use crate::artifact::digest;
 use crate::journal::Journal;
 use crate::report::{Execution, TimedTrial, Trial};
@@ -55,14 +55,16 @@ fn load(dir: &Path) -> io::Result<Value> {
         dir.join("result.json"),
     )?)?)
 }
+type Attempt = (supervise::Outcome, Option<service::Receipt>);
+
 enum Pending {
     PreparationFailed(io::Error),
-    Prepared(io::Result<supervise::Outcome>),
+    Prepared(io::Result<Attempt>),
 }
 
 impl Pending {
     fn failed(&self) -> bool {
-        !matches!(self, Self::Prepared(Ok(o)) if o.status.is_ok())
+        !matches!(self, Self::Prepared(Ok((o,_))) if o.status.is_ok())
     }
 }
 
@@ -119,7 +121,7 @@ fn finish(
         Pending::PreparationFailed(err) => Err(err),
         Pending::Prepared(outcome) => outcome,
     };
-    let result = outcome.and_then(|outcome| {
+    let result = outcome.and_then(|(outcome, receipt)| {
         if let Err(retained) = outcome
             .recovery
             .and_then(|g| g.map_or(Ok(()), |g| g.remove()))
@@ -134,7 +136,7 @@ fn finish(
         if matches!(sweep, Ok(true)) {
             return Err(io::Error::other("supervisor left an unexpected child"));
         }
-        inspect_result(&work, dir, case, replay, code)
+        inspect_result(&work, dir, case, replay, code, receipt)
     });
     let mut report = match result {
         Ok(report) => report,
@@ -238,10 +240,13 @@ fn failed_batch_recovery_retains_workspace() -> io::Result<()> {
                 &json!({"truncated":true,"samples":[{"elapsed_us":0}]}),
             )?;
         }
-        let pending = Pending::Prepared(Ok(supervise::Outcome {
-            status: Err("supervisor stopped; trials interrupted".into()),
-            recovery: Ok(None),
-        }));
+        let pending = Pending::Prepared(Ok((
+            supervise::Outcome {
+                status: Err("supervisor stopped; trials interrupted".into()),
+                recovery: Ok(None),
+            },
+            None,
+        )));
         let sweep = Err(io::Error::other("reap deadline exceeded"));
         let err = finish(pending, &dir, &case, None, &sweep, Some(&mut journal)).unwrap_err();
         journal.finish(&root, None)?;
@@ -291,10 +296,13 @@ fn failed_inspection_is_not_an_application_mismatch() -> io::Result<()> {
     File::create_new(dir.join("stderr"))?;
     // No branch descriptor: the diff checker must fail, even with a matching
     // command status. No real mount, process or cgroup is created here.
-    let pending = Pending::Prepared(Ok(supervise::Outcome {
-        status: Ok(0),
-        recovery: Ok(None),
-    }));
+    let pending = Pending::Prepared(Ok((
+        supervise::Outcome {
+            status: Ok(0),
+            recovery: Ok(None),
+        },
+        None,
+    )));
     let err = finish(pending, &dir, &case, None, &Ok(false), Some(&mut journal)).unwrap_err();
     assert!(err.to_string().contains("branch diff failed"));
     journal.finish(&root, None)?;
@@ -336,12 +344,7 @@ fn inspect(work: &Path, report: &mut Value) -> io::Result<()> {
     Ok(())
 }
 
-fn execute(
-    work: &Path,
-    dir: &Path,
-    case: &Case,
-    replay: Option<&Path>,
-) -> io::Result<supervise::Outcome> {
+fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<Attempt> {
     let mut cmd = Command::new("/proc/self/exe");
     let mode = match (case.record.is_some(), replay) {
         (_, Some(_)) => "replay",
@@ -354,6 +357,9 @@ fn execute(
         .arg(dir.join("config.json"));
     if case.audit {
         cmd.arg("--audit").arg(dir.join("audit.json"));
+    }
+    if case.lifecycle.is_some() {
+        cmd.arg("--client-stop");
     }
     if case.behavior {
         cmd.arg("--behavior").arg(dir.join("behavior.json"));
@@ -391,7 +397,15 @@ fn execute(
     cmd.stdin(Stdio::null())
         .stdout(File::create_new(&stdout)?)
         .stderr(File::create_new(&stderr)?);
-    supervise::execute(&mut cmd, &case.config, mode != "run")
+    let mut client = if case.lifecycle.is_some() {
+        cmd.stdin(Stdio::piped());
+        Some(supervise::Client::new(dir)?)
+    } else {
+        None
+    };
+    let outcome = supervise::execute(&mut cmd, &case.config, mode != "run", client.as_mut())?;
+    let receipt = client.map(|c| c.finish(matches!(&outcome.status, Ok(0))));
+    Ok((outcome, receipt))
 }
 
 fn inspect_result(
@@ -400,6 +414,7 @@ fn inspect_result(
     case: &Case,
     replay: Option<&Path>,
     code: i32,
+    receipt: Option<service::Receipt>,
 ) -> io::Result<Value> {
     let stdout = dir.join("stdout");
     let mut matched = true;
@@ -447,6 +462,10 @@ fn inspect_result(
             matched &= effect.fired(&evidence, code as u8)?;
             report["termination"] = evidence;
         }
+    }
+    if let Some(receipt) = receipt {
+        report["service"] = json!(receipt);
+        matched &= service::verify(dir, &report, case.lifecycle)?;
     }
     if let Some(n) = case.expect.fired_count {
         // A failed recorder or a mismatch is not a valid application exit.

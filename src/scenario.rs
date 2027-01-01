@@ -6,6 +6,7 @@ use std::{fs, io, path::Path};
 mod checks;
 #[cfg(target_os = "linux")]
 mod run;
+mod service;
 #[cfg(target_os = "linux")]
 pub use run::cli;
 #[cfg(target_os = "linux")]
@@ -37,6 +38,8 @@ struct Case {
     monitor: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     behavior: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lifecycle: Option<service::Protocol>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -206,6 +209,20 @@ impl Case {
             return Err(invalid(
                 "expect.exit: 125..127 are reserved for runtime errors",
             ));
+        }
+        if self.lifecycle.is_some()
+            && (!self.audit
+                || !self.behavior
+                || !self.monitor
+                || self.termination.is_some()
+                || self.expect.exit != 0
+                || self.expect.stdout.is_some()
+                || self.config.timeout_ms.is_none_or(|ms| ms > 10000)
+                || self.config.access.as_ref().is_none_or(|a| a.synthetic_peer)
+                || self.config.service.is_some()
+                || self.config.limits.controls().count() != 3)
+        {
+            return Err(invalid("offline service requires bounded, audited, monitored execution without network grants"));
         }
         if self.behavior
             && (self.record.is_some()
@@ -539,10 +556,12 @@ pub(crate) fn verify_result(
     {
         changes.sort_by_key(Value::to_string);
     }
-    if case.audit_refused(dir, result)? {
+    let refused = case.audit_refused(dir, result)?;
+    let served = service::verify(dir, result, case.lifecycle.filter(|_| !refused))?;
+    if refused {
         return Ok(());
     }
-    let mut matched = case.verify_termination(dir, result)?;
+    let mut matched = case.verify_termination(dir, result)? && served;
     if let (Some(inputs), Some(n)) = (&case.record, expect.fired_count) {
         let recorded = case.verify_capture(dir, result, inputs)?;
         if !base.recording(recorded.initial) {
