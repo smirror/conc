@@ -65,6 +65,21 @@ impl Execution {
         matches!(self.exit, 125..=127)
     }
 
+    // A successful signal submission can race a voluntary exit. Never
+    // certify an ambiguous reserved status on capture or on readback.
+    pub fn confirm_reserved_exit(observation: &Value) -> io::Result<()> {
+        if observation.get("signal") != Some(&Value::Null)
+            || observation["timed_out"] != false
+            || observation["injected"] != false
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unconfirmed application exit",
+            ));
+        }
+        Ok(())
+    }
+
     // The marker disambiguates only a reserved application exit from a
     // supervisor failure. A failed branch inspection changes the verdict,
     // not this protocol. Older reports must not infer success from 125..127.
@@ -82,14 +97,10 @@ impl Execution {
             } else {
                 "observation.json"
             };
-            let observation: Value = crate::artifact::read_json(&dir.join(name))?;
-            if result["executed"] != true
-                || observation.get("signal") != Some(&Value::Null)
-                || observation["timed_out"] != false
-                || observation["injected"] != false
-            {
+            if result["executed"] != true {
                 return Err(invalid("unconfirmed application exit"));
             }
+            Self::confirm_reserved_exit(&crate::artifact::read_json(&dir.join(name))?)?;
         } else if result.get("executed").is_some() {
             return Err(invalid("unexpected application exit marker"));
         }

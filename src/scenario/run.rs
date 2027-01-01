@@ -5,6 +5,8 @@ use crate::artifact::digest;
 use crate::journal::Journal;
 use crate::report::{Execution, TimedTrial, Trial};
 use crate::trials::{defer_signals, uninterrupted};
+#[cfg(test)]
+mod confirmation;
 mod supervise;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -400,12 +402,13 @@ fn inspect_result(
             return Ok(report);
         };
         let evidence: Value = serde_json::from_reader(file)?;
+        if execution.reserved_status() {
+            Execution::confirm_reserved_exit(&evidence)?;
+            report["executed"] = true.into();
+        }
         if let Some(effect) = case.termination {
             matched &= effect.fired(&evidence, code as u8)?;
             report["termination"] = evidence;
-        }
-        if execution.reserved_status() {
-            report["executed"] = true.into();
         }
     }
     if let Some(n) = case.expect.fired_count {

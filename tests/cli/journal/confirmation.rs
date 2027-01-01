@@ -58,6 +58,7 @@ fn check(fixture: &str, exit: u8, marker: Option<Value>, damage: &str, valid: bo
             end["trials"][0]["samples_sha256"] = hash("{}").into();
         }
         "verdict" => result["change_mismatches"] = json!([]),
+        "other_content" => result["contents"]["data/value"] = hash("not the saved value").into(),
         "partial_diff" => {
             result.as_object_mut().unwrap().remove("contents");
         }
@@ -119,6 +120,8 @@ fn execution_confirmation_is_independent_of_the_checker() {
     check("diagnostic", 124, None, "deadline", true);
     check("diagnostic", 137, None, "kill", true);
     check("diagnostic", 124, None, "both", false);
+    check("recorder", 3, None, "no_diff", true);
+    check("recorder", 3, None, "other_content", false);
     check("command_diagnostic", 0, None, "no_diff", true);
     for damage in ["verdict", "partial_diff", "unexpected_samples"] {
         check("command_diagnostic", 0, None, damage, false);

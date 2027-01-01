@@ -284,6 +284,9 @@ impl Case {
             || result["application_exit"] != trace["code"]
             || result["files"] != trace["output"]
             || result["fired_count"] != event["fired_count"]
+            // Inspection errors may omit both maps. If present, the diff
+            // must agree with the recording regardless of the verdict.
+            || (result.get("changes").is_some() && !recorded.matches_diff(result))
         {
             return Err(invalid("inconsistent recording"));
         }
@@ -530,7 +533,7 @@ pub(crate) fn verify_result(
     let mut matched = case.verify_termination(dir, result)?;
     if let (Some(inputs), Some(n)) = (&case.record, expect.fired_count) {
         let recorded = case.verify_capture(dir, result, inputs)?;
-        if !recorded.matches_diff(result) || !base.recording(recorded.initial) {
+        if !base.recording(recorded.initial) {
             return Err(invalid("inconsistent recording"));
         }
         matched &= result["fired_count"] == n && result["application_exit"] == expect.exit;
