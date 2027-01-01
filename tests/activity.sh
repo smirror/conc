@@ -265,6 +265,23 @@ compare_behavior() {
         grep -Eq '"fields":\[[^]]*"'"$5"'"' "$view"
     fi
 }
+# Changing B's grants must not repartition the exact same base for A.
+mkdir "$base/cache"
+pair() {
+    cat > "$work/pair" <<JSON
+{"count":1,"parallel":1,"cases":[
+ {"name":"A","command":["/bin/probe","compare-quiet"],"behavior":true,"monitor":true,"audit":true,
+ "config":{"timeout_ms":5000,"limits":{"memory_bytes":67108864,"pids":32,"cpu_quota_us":50000},"access":{"read":["/input"],"write":["/out"],"execute":["/bin"]}},"expect":{"exit":0}},
+ {"name":"B","command":["/bin/probe","compare-quiet"],"behavior":true,"monitor":true,"audit":true,
+ "config":{"timeout_ms":5000,"limits":{"memory_bytes":67108864,"pids":32,"cpu_quota_us":50000},"access":{"read":["/input"],"write":[$2],"execute":["/bin"]}},"expect":{"exit":0}}]}
+JSON
+    "$terra" scenario test "$base" "$work/pair" "$reports/$1" > "$work/result" 2>> "$work/err"
+}
+pair pair-a '"/out"'
+pair pair-b '"/out","/cache"'
+compare_behavior pair-a pair-b 1 same
+grep -q '"status":"environment_changed"' "$view"
+rmdir "$base/cache"
 # Even the configured executable and managed settings are unavailable offline.
 mv "$base" "$work/offline"
 mv "$TERA_MANAGED" "$work/offline-settings"

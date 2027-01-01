@@ -128,14 +128,10 @@ impl ReportBase {
             if !first.same_platform(origin) || !first.same_runtime(origin) {
                 return false;
             }
-            match (&first.behavior, &origin.behavior) {
-                (None, None) => (),
-                (Some(a), Some(b))
-                    if a.model == b.model && a.initial_state_sha256 == b.initial_state_sha256 =>
-                {
-                    ()
-                }
-                _ => return false,
+            let shared =
+                |id: &BehaviorIdentity| (id.model.clone(), id.initial_state_sha256.clone());
+            if first.behavior.as_ref().map(shared) != origin.behavior.as_ref().map(shared) {
+                return false;
             }
         }
         self.commands.insert(path.to_owned(), origin.clone());
@@ -266,16 +262,9 @@ mod capture {
         base: &Path,
         commands: impl Iterator<Item = &'a str>,
         behavior: bool,
-        writes: impl Iterator<Item = &'a PathBuf>,
     ) -> io::Result<Vec<Origin>> {
         let mut entries = BTreeMap::new();
         walk(base, base, &mut entries)?;
-        // Use one partition for the entire suite, including repeated commands
-        // with different access grants or behavior settings.
-        let mut writable = vec![Path::new("out")];
-        if behavior {
-            writable.extend(writes.filter_map(|p| p.strip_prefix("/").ok()));
-        }
         let runtime = digest(&std::env::current_exe()?)?;
         let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")?;
         let mut cache = BTreeMap::new();
@@ -317,7 +306,9 @@ mod capture {
                                 model = Model::Unknown {};
                             }
                             // Keep path and mode even when bytes have a dedicated ID.
-                            if writable.iter().any(|dir| path.starts_with(dir)) && !is_model {
+                            // A fixed partition prevents a different case's write
+                            // grants from relabeling this case's input tree.
+                            if path.starts_with("out") {
                                 hash_entry(&mut seed, path, *mode, data);
                             } else {
                                 hash_entry(
@@ -395,9 +386,7 @@ mod tests {
         let app = root.join("app");
         let model = root.join("input/model.bin");
         fs::write(&app, "app")?;
-        let capture = || {
-            origins(&root, ["/app"].into_iter(), true, std::iter::empty()).map(|mut v| v.remove(0))
-        };
+        let capture = || origins(&root, ["/app"].into_iter(), true).map(|mut v| v.remove(0));
         let absent = capture()?;
         assert_eq!(absent.behavior_changes(&absent), Some(vec![]));
         fs::write(&model, "one")?;

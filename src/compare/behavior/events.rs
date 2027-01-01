@@ -93,9 +93,18 @@ fn collect(trial: &Value, mut emit: impl FnMut(Value)) {
     let mut nodes = BTreeMap::from([(root, Node::default())]);
     let mut births = vec![root];
     let mut projected = Vec::with_capacity(events.len());
-    for raw in events {
+    for (index, raw) in events.iter().enumerate() {
         let actor = raw["actor"].as_u64().unwrap();
         let mut event = project(raw);
+        // The v2 reader requires adjacent matching pairs. Count each rename
+        // as one directed edge, not as two unrelated endpoint frequencies.
+        if event["kind"] == "file" && event["action"] == "rename_to" {
+            continue;
+        }
+        if event["kind"] == "file" && event["action"] == "rename_from" {
+            event["action"] = json!("rename");
+            event["to_path_id"] = events[index + 1]["path_id"].clone();
+        }
         let depth = nodes[&actor].depth;
         if event["kind"] == "spawn" {
             let child = raw["child"].as_u64().unwrap();
@@ -119,7 +128,7 @@ fn collect(trial: &Value, mut emit: impl FnMut(Value)) {
                 .push(format!("replaces:{depth}"));
         }
         nodes.get_mut(&actor).unwrap().key.push(event.to_string());
-        projected.push((actor, event));
+        projected.push((actor, event, raw));
     }
 
     // Sort siblings by their entire unordered activity, including descendants.
@@ -147,7 +156,7 @@ fn collect(trial: &Value, mut emit: impl FnMut(Value)) {
         }
         generation = next;
     }
-    for ((actor, mut event), raw) in projected.into_iter().zip(events) {
+    for (actor, mut event, raw) in projected {
         let node = &nodes[&actor];
         event["lineage"] = json!(if actor == root { "root" } else { "descendant" });
         event["depth"] = json!(node.depth);
@@ -232,6 +241,20 @@ mod tests {
         let diff = compare(&a, &b);
         assert_eq!(diff["new_violations"], json!([]));
         assert_eq!(diff["persistent_violations"][0]["count"], 1);
+    }
+
+    #[test]
+    fn compare_rename_pairs_not_endpoint_counts() {
+        let run = |pairs: [(&str, &str); 2]| {
+            trial(pairs.into_iter().flat_map(|(from,to)| {
+            [("rename_from",from),("rename_to",to)].map(|(action,path)|json!({"kind":"file","actor":1,"action":action,"path_id":path.repeat(64),"outcome":"ok"}))
+        }).collect())
+        };
+        let original = run([("a", "c"), ("b", "d")]);
+        let reordered = run([("b", "d"), ("a", "c")]);
+        let swapped = run([("a", "d"), ("b", "c")]);
+        assert_eq!(compare(&original, &reordered)["changed"], false);
+        assert_eq!(compare(&original, &swapped)["changed"], true);
     }
 
     #[test]

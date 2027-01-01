@@ -513,11 +513,6 @@ fn run_report(
         base,
         suite.cases.iter().map(|c| c.command[0].as_str()),
         suite.cases.iter().any(|c| c.behavior),
-        suite
-            .cases
-            .iter()
-            .filter_map(|c| c.config.access.as_ref())
-            .flat_map(|a| &a.write),
     )?;
     defer_signals()?;
     supervise::prepare()?;
