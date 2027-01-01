@@ -8,21 +8,21 @@
 
 ```sh
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
-  cargo build --locked --offline --target aarch64-unknown-linux-musl --bin tera
+  cargo build --locked --offline --target aarch64-unknown-linux-musl --bin terra
 export TERA_MODEL=/path/to/qwen2.5-coder-0.5b-instruct-q4_k_m.gguf
 python3 -B tools/agent_trials.py --model "$TERA_MODEL" --jobs 2 --attempts 3 new-report
 # 独立した実機検証（成功例と負の対照）
 python3 -B tests/agent_trials.py new-test-report
 ```
 
-`CARGO_TARGET_DIR` を指定した場合、検証用の子プロセスもその配下の `aarch64-unknown-linux-musl/debug/tera` を使う。
+`CARGO_TARGET_DIR` を指定した場合、検証用の子プロセスもその配下の `aarch64-unknown-linux-musl/debug/terra` を使う。
 
 ## 試行と予算
 
 1. 元の関数と固定の[テスト](../fixtures/agent/check.go)を一度読み取り、初回の失敗を VM で確認する。両者は同じコードと失敗出力から始め、別のシードを使う。次の試行には自身のコードと直前の失敗出力を渡す。変更できるのは変数3項と演算子2個から成る `return` 式だけ。生成文法とは別に式を検査し、任意のシェル操作、外部依存、CGO、コード生成スクリプトは使わない。
 2. `--jobs` は同時実行数の上限（1か2、既定2）。2では両者の初回推論呼び出しの実測区間が重ならなければ採用しない。1は直列の対照で、並行性の証拠にはならない。`--attempts` は各自1〜3回（既定3）。指定範囲外は開始前に拒否する。
 3. 推論1回は CPU のみ、生成・バッチとも1スレッド（並行時も推論用に計2まで）、コンテキスト1024、生成32トークン、60秒まで。候補の Go ビルドは `GOMAXPROCS=1`、90秒まで。準備時の監督プログラムの Go ビルドとランチャーの Swift コンパイルは各90秒、署名（`codesign`）と各 ISO 作成（`tar`）は各30秒まで。ホストのツール全体の CPU 使用量や準備を含む総所要時間を制限するものではない。
-4. 初回と各候補を毎回新しいオフライン VM で実行する。VM は30秒、シリアル出力は64 KiB まで。ゲストのプロファイルは CPU 1個相当、メモリ256 MiB、最大64タスク、2秒、実行先 `/bin`、書込先 `/out`。ホストが格納したプロファイルを照合し、その起動専用の鍵で認証した監督プログラムの結果から `tera run --audit` の起動前検証と外部経路の不在を確認する。プロファイル自体のリモート証明ではない。ゲスト内でも `/key` の不可視性、`/bin` の書込拒否、`/out` の書込成功を検査する。
+4. 初回と各候補を毎回新しいオフライン VM で実行する。VM は30秒、シリアル出力は64 KiB まで。ゲストのプロファイルは CPU 1個相当、メモリ256 MiB、最大64タスク、2秒、実行先 `/bin`、書込先 `/out`。ホストが格納したプロファイルを照合し、その起動専用の鍵で認証した監督プログラムの結果から `terra run --audit` の起動前検証と外部経路の不在を確認する。プロファイル自体のリモート証明ではない。ゲスト内でも `/key` の不可視性、`/bin` の書込拒否、`/out` の書込成功を検査する。
 
 ## 比較と終了条件
 

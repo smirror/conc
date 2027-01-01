@@ -13,10 +13,10 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "Usage: tera wire direct
-       tera wire record TRACE
-       tera wire replay TRACE
-       tera wire pending";
+const USAGE: &str = "Usage: terra wire direct
+       terra wire record TRACE
+       terra wire replay TRACE
+       terra wire pending";
 const FORMAT: &str = "tera.wire.v1";
 const MAX_TRACE: u64 = 4096;
 const LIMIT: usize = 128;

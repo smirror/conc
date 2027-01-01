@@ -1,10 +1,10 @@
 # M7 — 同じ初期状態から3つの模擬タスクを試す
 
-`tera trials BASE REPORT_DIR` は、[M6 の保存テスト](replay.md)と静的リンク版 BusyBox だけを使う。破棄できるオフラインの Linux arm64 VM で、信頼できるプログラムを root で実行する。未信頼コードの隔離や任意のエージェントの実行には使えない。
+`terra trials BASE REPORT_DIR` は、[M6 の保存テスト](replay.md)と静的リンク版 BusyBox だけを使う。破棄できるオフラインの Linux arm64 VM で、信頼できるプログラムを root で実行する。未信頼コードの隔離や任意のエージェントの実行には使えない。
 
 ## 実行例
 
-Apple Silicon Mac では `python3 tests/vm.py trials` を使う。ゲストで `sh /tests/trials.sh /tera /bin/busybox` を実行すると、[統合テスト](../tests/trials.sh)が cgroup v2 の `cpu`・`memory`・`pids` を有効にし、実行中の制限、結果と後片付けを検査する。次はコントローラーが有効なゲストで個別に試す例。`tera trials` 自体は親の設定を変更しない。
+Apple Silicon Mac では `python3 tests/vm.py trials` を使う。ゲストで `sh /tests/trials.sh /terra /bin/busybox` を実行すると、[統合テスト](../tests/trials.sh)が cgroup v2 の `cpu`・`memory`・`pids` を有効にし、実行中の制限、結果と後片付けを検査する。次はコントローラーが有効なゲストで個別に試す例。`terra trials` 自体は親の設定を変更しない。
 
 ```sh
 set -eu
@@ -12,7 +12,7 @@ d=$(mktemp -d)
 cp -a /replay "$d/base"
 chmod u+w "$d/base/bin"
 cp /bin/busybox "$d/base/bin/busybox"
-/tera trials "$d/base" "$d/reports"
+/terra trials "$d/base" "$d/reports"
 cat "$d/reports/failure.json"
 cat "$d/reports/review/data/value"
 cat "$d/base/data/value"
@@ -33,4 +33,4 @@ cat "$d/base/data/value"
 - 保存失敗は別の新品の分岐で同じ制限をかけて再生する。`failure.json` の `replay` にその実行結果も残す。`matched: true` は初期状態、イベント、終了値、出力ハッシュが M6 の比較範囲で一致したことを示す。保存失敗時は `data/attempt` だけが増え、`data/value` は変わらない。
 - 全件が表の期待どおりなら CLI は 0 を返す。`review/data/value` に取り出すのは成功時の通常ファイルの内容だけ。試行記録の `data/attempt` は含めず、元には反映しない。
 
-中断（HUP・INT・QUIT・TERM）時は実行中の子の終了または期限まで待って回収し、後続の試行を打ち切る。異常時は非ゼロで終了し、回収できた場合は未完成のレポートを削除する。子の終了を確認できないときは `.work` を破棄せず、元の中断理由と回収失敗を併記する。強制終了（KILL）や破棄失敗で `.work` が残った場合はマウントを確認し、`tera branch discard REPORT_DIR/.work` で破棄する。マウントが残ったまま再帰削除しない。
+中断（HUP・INT・QUIT・TERM）時は実行中の子の終了または期限まで待って回収し、後続の試行を打ち切る。異常時は非ゼロで終了し、回収できた場合は未完成のレポートを削除する。子の終了を確認できないときは `.work` を破棄せず、元の中断理由と回収失敗を併記する。強制終了（KILL）や破棄失敗で `.work` が残った場合はマウントを確認し、`terra branch discard REPORT_DIR/.work` で破棄する。マウントが残ったまま再帰削除しない。

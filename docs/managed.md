@@ -1,10 +1,10 @@
 # Linux VM 内での管理実行（M48）
 
-初回に信頼するプログラムと入力を用意すると、`tera run -- …` が毎回、新しい OverlayFS、Linux 名前空間、資源制限、起動監査、観測、記録、回収を管理する。既存の `tera run ROOTFS …` は従来どおり。Mac からの VM 自動起動や、任意のホストコマンドの取り込みは行わない。
+初回に信頼するプログラムと入力を用意すると、`terra run -- …` が毎回、新しい OverlayFS、Linux 名前空間、資源制限、起動監査、観測、記録、回収を管理する。既存の `terra run ROOTFS …` は従来どおり。Mac からの VM 自動起動や、任意のホストコマンドの取り込みは行わない。
 
 ## 初回設定
 
-外部経路のない**破棄可能な Linux VM** 内で、信頼済みの合成入力だけを使う。OverlayFS、Landlock ABI 4 以上、cgroup v2 の cpu・memory・pids を有効にした専用ゲストで操作する。ハードリンク対応の書き込み先が必要。以下はゲストに `tera` と静的 `/bin/busybox` がある場合の例。ホスト上では実行しない。
+外部経路のない**破棄可能な Linux VM** 内で、信頼済みの合成入力だけを使う。OverlayFS、Landlock ABI 4 以上、cgroup v2 の cpu・memory・pids を有効にした専用ゲストで操作する。ハードリンク対応の書き込み先が必要。以下はゲストに `terra` と静的 `/bin/busybox` がある場合の例。ホスト上では実行しない。
 
 ```sh
 umask 077
@@ -28,11 +28,11 @@ JSON
 ## 実行と再検査
 
 ```sh
-tera run -- demo cat /input/value
-tera run --report "$work/reports/v1" -- demo cat /input/value
-tera inspect "$work/reports/v1"
-tera export "$work/reports/v1" --format jsonl
-tera check "$work/reports/v1" --profile lifecycle
+terra run -- demo cat /input/value
+terra run --report "$work/reports/v1" -- demo cat /input/value
+terra inspect "$work/reports/v1"
+terra export "$work/reports/v1" --format jsonl
+terra check "$work/reports/v1" --profile lifecycle
 ```
 
 - `programs` に登録した名前だけを解決する。設定、実行物、必須の制約が欠けた場合は拒否する。ホストの PATH 検索や自動取得に切り替えない。入力はベースに配置し、読み取り専用領域と書き込み先を分ける。対象の標準入力は空で、環境変数、ホーム、資格情報、ホストのソケットを自動で渡さない。

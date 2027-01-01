@@ -6,18 +6,18 @@
 
 ## VM 全体の一時分岐
 
-[分岐ツール](../tools/vm_branch.py)は、QEMU の移行機能で **仮想マシン全体** のメモリ・CPU・デバイス状態を保存する。`tera checkpoint` と異なり、アプリにチェックポイント用 API は不要。代わりに、信頼できる Linux/arm64 カーネルと、読み取り専用 ISO 上の `/init`、入出力が止まる行の指定が必要になる。稼働中の任意プロセスを取り出して別の OS に移す仕組みではない。
+[分岐ツール](../tools/vm_branch.py)は、QEMU の移行機能で **仮想マシン全体** のメモリ・CPU・デバイス状態を保存する。`terra checkpoint` と異なり、アプリにチェックポイント用 API は不要。代わりに、信頼できる Linux/arm64 カーネルと、読み取り専用 ISO 上の `/init`、入出力が止まる行の指定が必要になる。稼働中の任意プロセスを取り出して別の OS に移す仕組みではない。
 
 ```sh
 # Apple Silicon Mac。QEMU 11 の qemu-system-aarch64 が PATH にあること
 # 事前取得した固定版 APK があれば export TERA_BUSYBOX_APK=/path/to/busybox-static.apk
-cargo build --locked --bin tera
-python3 -B tests/vm_branch.py --tera target/debug/tera
+cargo build --locked --bin terra
+python3 -B tests/vm_branch.py --terra target/debug/terra
 ```
 
 ### CLI で同じ保存点から比較する
 
-`tera vm-branch KERNEL ISO PLAN` はホストで動かす。組み込みの分岐ツールを実行するため、信頼できる `python3`（3.11 以降）と QEMU を `PATH` に用意する。`KERNEL` と `ISO` はローカルの読み取り専用入力。上の試験はゲスト用 ISO を一時作成し、CLI を実際に呼ぶ。`TERA_BUSYBOX_APK` が未指定ならホストで [固定版 APK](../tests/vm.py) を取得する。指定の有無によらず SHA-256 を照合し、ゲストに NIC は付けない。自分の ISO なら `PLAN` に次の形式の UTF-8 JSON を渡す（例は下記 `awk` 用）。
+`terra vm-branch KERNEL ISO PLAN` はホストで動かす。組み込みの分岐ツールを実行するため、信頼できる `python3`（3.11 以降）と QEMU を `PATH` に用意する。`KERNEL` と `ISO` はローカルの読み取り専用入力。上の試験はゲスト用 ISO を一時作成し、CLI を実際に呼ぶ。`TERA_BUSYBOX_APK` が未指定ならホストで [固定版 APK](../tests/vm.py) を取得する。指定の有無によらず SHA-256 を照合し、ゲストに NIC は付けない。自分の ISO なら `PLAN` に次の形式の UTF-8 JSON を渡す（例は下記 `awk` 用）。
 
 ```json
 {"ready":"READY","split":"2 53","done":"DONE","prefix":"41\n12\n","tails":["5\n","-17\n","5\n"]}
@@ -47,15 +47,15 @@ before, results = branch(kernel, image, b'41\n12\n', [b'5\n', b'-17\n'],
 
 ## M11 — 実行中の処理をメモリとファイルごと分岐する
 
-`tera checkpoint BASE OUT -- /absolute/program [ARG ...]`
+`terra checkpoint BASE OUT -- /absolute/program [ARG ...]`
 
-**破棄できる Linux VM で信頼できる協調型アプリだけを使う。** `tera` はアプリを1回だけ起動し、処理の途中でメモリを保持する子プロセス（keeper）とファイルのコピーを作る。元のプロセスの正常終了を待ってから、同じ地点で `a`、`b` の順に別々のプロセスを再開する。入力の再生やアプリの再起動は行わない。
+**破棄できる Linux VM で信頼できる協調型アプリだけを使う。** `terra` はアプリを1回だけ起動し、処理の途中でメモリを保持する子プロセス（keeper）とファイルのコピーを作る。元のプロセスの正常終了を待ってから、同じ地点で `a`、`b` の順に別々のプロセスを再開する。入力の再生やアプリの再起動は行わない。
 
 これは **1回の CLI 実行内だけ** 有効なメモリ上のチェックポイント。keeper を終了すると復元できない。`snapshot/` だけからの再開、VM 再起動後の復元、任意のプロセスへの後付け、CRIU 形式での保存には対応しない。
 
 ## 使い方
 
-Linux VM で `tera` と `rustc` を用意し、リポジトリ直下で[サンプル](../fixtures/checkpoint/counter.rs)をビルドする例。VM ハーネスでは同じプログラムを `/counter` に用意する。
+Linux VM で `terra` と `rustc` を用意し、リポジトリ直下で[サンプル](../fixtures/checkpoint/counter.rs)をビルドする例。VM ハーネスでは同じプログラムを `/counter` に用意する。
 
 ```sh
 set -eu
@@ -64,7 +64,7 @@ trap 'rm -rf "$d"' EXIT
 rustc --edition=2021 fixtures/checkpoint/counter.rs -o "$d/counter"
 mkdir -p "$d/base/data"
 echo 40 > "$d/base/data/count"
-tera checkpoint "$d/base" "$d/out" -- "$d/counter"
+terra checkpoint "$d/base" "$d/out" -- "$d/counter"
 for root in base out/snapshot out/original out/a out/b; do
     echo "$root: $(cat "$d/$root/data/count")"
 done
@@ -86,7 +86,7 @@ done
 `--split` を使う場合は、履歴を `BASE` の外に置く。以下は `tests/vm.py checkpoint` が用意するゲスト内の例。各 `orders/*.tsv` も同じ形式のファイルを用意する。
 
 ```sh
-/tera checkpoint BASE NEW_OUT -- /invoice --split /tmp/history.tsv
+/terra checkpoint BASE NEW_OUT -- /invoice --split /tmp/history.tsv
 /invoice /tmp/history.tsv BASE/orders/a.tsv > expected.tsv
 cmp expected.tsv NEW_OUT/a/invoice.tsv
 ```
@@ -95,15 +95,15 @@ cmp expected.tsv NEW_OUT/a/invoice.tsv
 
 ## アプリ側の契約と仕組み
 
-- Linux の `/proc` と `CAP_SYS_CHROOT` が必要。VM 内で root を使う。`program` は VM 側の絶対パス。初期の作業ディレクトリは `BASE` の全コピー `OUT/original`。環境変数は空、標準入力は制御ソケット専用、標準出力は `/dev/null`、標準エラーは診断用に継承する。**チェックポイント前は chroot しない**。アプリは相対パスでこの作業ツリーだけを使う。これは `tera run` の隔離や権限管理を適用するコマンドではなく、`chroot` もセキュリティ境界ではない。
+- Linux の `/proc` と `CAP_SYS_CHROOT` が必要。VM 内で root を使う。`program` は VM 側の絶対パス。初期の作業ディレクトリは `BASE` の全コピー `OUT/original`。環境変数は空、標準入力は制御ソケット専用、標準出力は `/dev/null`、標準エラーは診断用に継承する。**チェックポイント前は chroot しない**。アプリは相対パスでこの作業ツリーだけを使う。これは `terra run` の隔離や権限管理を適用するコマンドではなく、`chroot` もセキュリティ境界ではない。
 - [アプリ用モジュール](../src/checkpoint/point.rs) を組み込み、単一スレッドのまま書き込みを完了し、バッファをフラッシュしてファイルを閉じ、`let branch = unsafe { point::checkpoint()? };` を1回呼ぶ。エラー時は異常終了する。作業ディレクトリを変えない。`fork` 後も安全に実行できるアプリに限る。子プロセス、プロセスグループの変更、共有メモリ、データファイルのメモリマップ、非同期処理、通信、外部の書き手は不可。PID、時刻、乱数源、シグナル待ちなどのカーネル状態は復元しない。
-- アプリがソケットで待つ間に、`tera` は `/proc` でスレッド数・標準入出力以外の FD の不在・作業ディレクトリを検査し、ツリーを `snapshot` に全コピーする。アプリ側は処理を進めずに `fork` し、プライベートなメモリ（スタック・ヒープなど）をコピーオンライトで保持する。元のプロセスだけがまず `"original"` を受け取る。
-- `tera` は子孫を引き取る subreaper になり、元の PID を `waitpid` で回収して keeper が直接の子になったことを確認する。分岐ごとに `snapshot` を新規コピーし、keeper に `fork` を要求する。新しい子だけが同じ呼び出しから `"a"` または `"b"` を受け取る。どの場合も戻る前に専用のツリーへ `chroot` し、作業ディレクトリを `/` にする。keeper はアプリの続きを実行せず、各子の終了を待って PID と終了状態を報告する。ソケットには制御信号、PID、終了状態しか流さない。
+- アプリがソケットで待つ間に、`terra` は `/proc` でスレッド数・標準入出力以外の FD の不在・作業ディレクトリを検査し、ツリーを `snapshot` に全コピーする。アプリ側は処理を進めずに `fork` し、プライベートなメモリ（スタック・ヒープなど）をコピーオンライトで保持する。元のプロセスだけがまず `"original"` を受け取る。
+- `terra` は子孫を引き取る subreaper になり、元の PID を `waitpid` で回収して keeper が直接の子になったことを確認する。分岐ごとに `snapshot` を新規コピーし、keeper に `fork` を要求する。新しい子だけが同じ呼び出しから `"a"` または `"b"` を受け取る。どの場合も戻る前に専用のツリーへ `chroot` し、作業ディレクトリを `/` にする。keeper はアプリの続きを実行せず、各子の終了を待って PID と終了状態を報告する。ソケットには制御信号、PID、終了状態しか流さない。
 - `OUT` は `BASE` 外の信頼できる親の下に新規作成する。小さなローカルツリーを使い、途中で外から変更しない。マウントの入れ子や別名を使わない。ディレクトリと単一リンクの通常ファイルだけをコピーし、リンクや特殊ファイルは拒否する。対象は内容とモードで、所有者、時刻、拡張属性やクラッシュ時の永続性は保証しない。
 
-元のプロセスや分岐の異常終了、keeper の消失、期限超過、`tera` への TERM・INT・HUP・QUIT では子を停止・回収し、作成した `OUT` を削除して失敗する。既存の `OUT` には触れない。実行中に `OUT` の移動や置換を検出した場合は、移動先を追跡せず、置換先も削除せずに失敗を報告する。移動した出力は利用者が確認する。
+元のプロセスや分岐の異常終了、keeper の消失、期限超過、`terra` への TERM・INT・HUP・QUIT では子を停止・回収し、作成した `OUT` を削除して失敗する。既存の `OUT` には触れない。実行中に `OUT` の移動や置換を検出した場合は、移動先を追跡せず、置換先も削除せずに失敗を報告する。移動した出力は利用者が確認する。
 
-実行中の分岐と永続化のどちらも、子の終了待ちを含む期限は10秒で、最後の250ミリ秒は失敗時の回収用に確保する。コピーと保存物の検査は項目ごとに期限を確認し、準備中に期限を過ぎたらアプリを起動しない。`/proc/thread-self/children` を開けない環境では起動しない。回収時は引き取った子も含め、直接の子と確認した PID に停止を指示し、期限内で終了を確認する。別のプロセスグループに移った子を検出した場合や、回収・削除に失敗した場合は、元のエラーを残して診断を追記する。個々のファイルコピーやカーネル処理を途中で打ち切るものではない。`tera` 自体の SIGKILL や VM の障害は回収保証の対象外。
+実行中の分岐と永続化のどちらも、子の終了待ちを含む期限は10秒で、最後の250ミリ秒は失敗時の回収用に確保する。コピーと保存物の検査は項目ごとに期限を確認し、準備中に期限を過ぎたらアプリを起動しない。`/proc/thread-self/children` を開けない環境では起動しない。回収時は引き取った子も含め、直接の子と確認した PID に停止を指示し、期限内で終了を確認する。別のプロセスグループに移った子を検出した場合や、回収・削除に失敗した場合は、元のエラーを残して診断を追記する。個々のファイルコピーやカーネル処理を途中で打ち切るものではない。`terra` 自体の SIGKILL や VM の障害は回収保証の対象外。
 
 ## 永続チェックポイント（M25）
 
@@ -114,7 +114,7 @@ cmp expected.tsv NEW_OUT/a/invoice.tsv
 ```sh
 mkdir base
 printf 'berry\t3\t30\napple\t1\t120\nberry\t-1\t25\n' > history.tsv
-tera checkpoint save base saved -- /invoice "$PWD/history.tsv"
+terra checkpoint save base saved -- /invoice "$PWD/history.tsv"
 ```
 
 `save` は `BASE` を `saved/snapshot/` に複製し、そこでアプリを `--tera-save` 付きで起動する。アプリは SKU ごとの数量・金額の集計表と128ビットの識別値を `state` に、処理済み行数と同じ識別値を `progress` に書いて終了する。履歴そのものは保存しない。保存物は、ファイルを閉じて終了した後に作る `manifest.json` と `snapshot/` の両方。アプリ・保存物の取り扱いは次のとおり。
@@ -125,7 +125,7 @@ tera checkpoint save base saved -- /invoice "$PWD/history.tsv"
 
 ```sh
 printf 'apple\t2\t110\nplum\t7\t45\n' > extra.tsv
-tera checkpoint restore saved new-result -- /invoice "$PWD/extra.tsv"
+terra checkpoint restore saved new-result -- /invoice "$PWD/extra.tsv"
 cat new-result/restored/invoice.tsv
 ```
 

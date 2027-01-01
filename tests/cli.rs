@@ -5,8 +5,8 @@ mod compare;
 #[path = "cli/journal.rs"]
 mod journal;
 
-fn tera(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tera"))
+fn terra(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_terra"))
         .args(args)
         .output()
         .unwrap()
@@ -14,14 +14,14 @@ fn tera(args: &[&str]) -> Output {
 
 #[test]
 fn help_requires_no_privileges() {
-    let output = tera(&["--help"]);
+    let output = terra(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    assert!(help.starts_with("Usage: tera run ROOTFS [--config FILE] --"));
+    assert!(help.starts_with("Usage: terra run ROOTFS [--config FILE] --"));
     assert!(help
         .lines()
         .skip(1)
-        .all(|line| line.trim_start().starts_with("tera ")));
+        .all(|line| line.trim_start().starts_with("terra ")));
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn closed_pipes_do_not_panic_or_mask_usage_errors() {
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let result = Command::new(env!("CARGO_BIN_EXE_tera"))
+        let result = Command::new(env!("CARGO_BIN_EXE_terra"))
             .args(args)
             .stdout(writer)
             .output()
@@ -48,7 +48,7 @@ fn closed_pipes_do_not_panic_or_mask_usage_errors() {
     }
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let result = Command::new(env!("CARGO_BIN_EXE_tera"))
+    let result = Command::new(env!("CARGO_BIN_EXE_terra"))
         .stderr(writer)
         .output()
         .unwrap();
@@ -57,13 +57,13 @@ fn closed_pipes_do_not_panic_or_mask_usage_errors() {
 
 #[test]
 fn planning_does_not_require_a_live_rootfs() {
-    let output = tera(&["plan", "/does/not/exist", "--", "/app"]);
+    let output = terra(&["plan", "/does/not/exist", "--", "/app"]);
     assert!(output.status.success());
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan[0]["operation"], "clone3");
     assert_eq!(plan[1]["target"], "/proc");
     assert_eq!(plan[2]["target"], "/does/not/exist");
-    let explanation = tera(&["explain", "/does/not/exist", "--", "/app"]);
+    let explanation = terra(&["explain", "/does/not/exist", "--", "/app"]);
     assert!(explanation.status.success());
     assert!(String::from_utf8_lossy(&explanation.stdout).contains("execve /app:"));
 }
@@ -77,7 +77,7 @@ fn rejects_ambiguous_commands_before_setup() {
         &["run", "rootfs", "--", "sh"],
         &["run", "", "--", "/bin/sh"],
     ] {
-        let output = tera(args);
+        let output = terra(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty());
     }
@@ -97,7 +97,7 @@ fn configuration_errors_are_not_runtime_failures() {
     let tmp = Scratch(root);
     let path = tmp.0.join("config.json");
     let file = path.to_str().unwrap();
-    assert_eq!(tera(&["scenario", "check", file]).status.code(), Some(2));
+    assert_eq!(terra(&["scenario", "check", file]).status.code(), Some(2));
     for config in [
         None,
         Some("{"),
@@ -110,7 +110,7 @@ fn configuration_errors_are_not_runtime_failures() {
             std::fs::write(&path, text).unwrap();
         }
         for verb in ["plan", "explain", "run"] {
-            let result = tera(&[verb, "/", "--config", file, "--", "/app"]);
+            let result = terra(&[verb, "/", "--config", file, "--", "/app"]);
             assert_eq!(result.status.code(), Some(2), "{config:?} {result:?}");
             assert!(result.stdout.is_empty());
         }
@@ -120,7 +120,7 @@ fn configuration_errors_are_not_runtime_failures() {
         r#"{"access":{},"service":{"port":80,"dns":true,"dns_expect":"127.0.0.1"}}"#,
     )
     .unwrap();
-    let missing_audit = tera(&["run", "/", "--config", file, "--", "/app"]);
+    let missing_audit = terra(&["run", "/", "--config", file, "--", "/app"]);
     assert_eq!(missing_audit.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing_audit.stderr).contains("dns_expect requires audit"));
 }
@@ -136,7 +136,7 @@ fn check_only_validates_spec() {
     let spec = include_str!("../examples/scratch.json");
     fs::write(&file, spec).unwrap();
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_tera"))
+        Command::new(env!("CARGO_BIN_EXE_terra"))
             .current_dir(&tmp.0)
             .args(["scenario", "check", "suite.json"])
             .output()
@@ -252,7 +252,7 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
     let before = tmp.0.join("before");
     let after = tmp.0.join("after");
     let run = || {
-        tera(&[
+        terra(&[
             "scenario",
             "compare",
             before.to_str().unwrap(),
@@ -325,7 +325,7 @@ fn compare_is_offline_and_does_not_execute_recorded_commands() {
     let diff: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
     assert_eq!(diff["differences"][0]["fields"], json!(["stdout_sha256"]));
     assert!(!diff.to_string().contains("private text"));
-    let gate = tera(&[
+    let gate = terra(&[
         "scenario",
         "compare",
         "--regressions-only",
@@ -354,7 +354,7 @@ fn compare_recomputes_verdict_and_ignores_assertion_order() {
     fs::create_dir(&root).unwrap();
     let tmp = Scratch(root);
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_tera"))
+        Command::new(env!("CARGO_BIN_EXE_terra"))
             .current_dir(&tmp.0)
             .args([
                 "scenario",
@@ -406,7 +406,7 @@ fn compare_recomputes_verdict_and_ignores_assertion_order() {
 
 #[test]
 fn never_falls_back_to_running_on_the_host() {
-    let output = tera(&["run", "/", "--", "/bin/echo", "must not run"]);
+    let output = terra(&["run", "/", "--", "/bin/echo", "must not run"]);
     assert_eq!(output.status.code(), Some(125));
     assert!(output.stdout.is_empty());
     let message = String::from_utf8_lossy(&output.stderr);

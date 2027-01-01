@@ -19,7 +19,8 @@ use std::{
 };
 
 mod durable;
-const USAGE: &str = "Usage: tera checkpoint [save|restore] BASE OUT -- /absolute/program [ARG ...]";
+const USAGE: &str =
+    "Usage: terra checkpoint [save|restore] BASE OUT -- /absolute/program [ARG ...]";
 // Reserve the end of the ten-second session for reaping, even on timeout.
 const REAP_BUDGET: Duration = Duration::from_millis(250);
 use crate::children::CHILDREN;

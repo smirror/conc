@@ -6,7 +6,7 @@
 
 Apple Silicon Mac の [VM ハーネス](../tests/vm.py)では `python3 tests/vm.py replay trials` で障害注入・記録再生と M7 の呼び出しを検査する。[準備スクリプト](../tests/replay-assets.py)は、ホストで Alpine 3.22 の `musl` と `musl-dev`（1.2.5-r14）の SHA-256 を確認し、Clang と Rust の `rust-lld` でビルドする。別の ISO 作成手順に組み込む場合は `python3 tests/replay-assets.py ISO_ROOT` で `ISO_ROOT/replay/` を新規作成する。ゲストにはコンパイラや Python は不要。
 
-ゲストでは `sh /tests/replay.sh /tera` が[一連の検査](../tests/replay.sh)を行う。次は個別に確認する例。実行ごとに書き込み可能な新品のコピーを使い、記録先には rootfs の外の新しいファイルを指定する。
+ゲストでは `sh /tests/replay.sh /terra` が[一連の検査](../tests/replay.sh)を行う。次は個別に確認する例。実行ごとに書き込み可能な新品のコピーを使い、記録先には rootfs の外の新しいファイルを指定する。
 
 ```sh
 set -eu
@@ -16,13 +16,13 @@ for name in normal failure again miss short repeat; do
     cp -a /replay "$d/$name"
     chmod u+w "$d/$name" "$d/$name/data"
 done
-/tera record "$d/normal" "$d/ok.json" --time 1700000000 --random 42
-/tera record "$d/failure" "$d/fail.json" --time 1700000000 --random 42 --enospc 2 || test "$?" = 28
-/tera replay "$d/again" "$d/fail.json" || test "$?" = 28
-/tera inject "$d/miss" --time 1700000000 --random 42 --enospc 3 || test "$?" = 3
+/terra record "$d/normal" "$d/ok.json" --time 1700000000 --random 42
+/terra record "$d/failure" "$d/fail.json" --time 1700000000 --random 42 --enospc 2 || test "$?" = 28
+/terra replay "$d/again" "$d/fail.json" || test "$?" = 28
+/terra inject "$d/miss" --time 1700000000 --random 42 --enospc 3 || test "$?" = 3
 echo '{"target":"/data/value.tmp","nth_write":2,"fault":"short_write","count":2}' >"$d/rule.json"
-/tera record "$d/short" "$d/short.json" --time 1700000000 --random 42 --scenario "$d/rule.json"
-/tera replay "$d/repeat" "$d/short.json" --scenario "$d/rule.json"
+/terra record "$d/short" "$d/short.json" --time 1700000000 --random 42 --scenario "$d/rule.json"
+/terra replay "$d/repeat" "$d/short.json" --scenario "$d/rule.json"
 ```
 
 `inject` と `record` には `--time`（Unix 秒、符号なし 32 ビット、ナノ秒は 0）と `--random`（0–255）を明示する。`inject` は末尾に `--scenario FILE` または `--enospc N` のどちらかを指定し、記録ファイルを作らない。`record` はどちらも省略すると障害を注入しない。`replay ROOTFS TRACE` は記録したシナリオを使う。末尾に `--scenario FILE` を指定すると、実行前に記録との一致も検査する。上書きはしない。

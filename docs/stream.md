@@ -1,6 +1,6 @@
 # M10 — ファイルの読み取り結果を記録・再生する
 
-`tera stream` は、入力ファイルがなくなった後でも、同じプログラムをもう一度起動して集計結果を検証する。[`/bin/count`](../fixtures/stream/count.c) は、ファイルごとに改行数、空白で区切った単語数、バイト数、パスを出力する。通常実行も記録・再生も同じバイナリを使う。[保存テスト](replay.md)と異なり、時刻や乱数の指定値ではなく、実際に読み取ったバイト列やエラーを記録する。
+`terra stream` は、入力ファイルがなくなった後でも、同じプログラムをもう一度起動して集計結果を検証する。[`/bin/count`](../fixtures/stream/count.c) は、ファイルごとに改行数、空白で区切った単語数、バイト数、パスを出力する。通常実行も記録・再生も同じバイナリを使う。[保存テスト](replay.md)と異なり、時刻や乱数の指定値ではなく、実際に読み取ったバイト列やエラーを記録する。
 
 ## 試す
 
@@ -13,12 +13,12 @@ trap 'rm -rf "$d"' EXIT
 cp -a /stream "$d/root"
 chmod u+w "$d/root" "$d/root/data"
 printf 'A B\nC' >"$d/root/data/a"
-/tera run "$d/root" -- /bin/count /data/a
-/tera stream record "$d/root" "$d/trace.json" -- /bin/count /data/a
+/terra run "$d/root" -- /bin/count /data/a
+/terra stream record "$d/root" "$d/trace.json" -- /bin/count /data/a
 rm "$d/root/data/a"
-/tera stream replay "$d/root" "$d/trace.json"
+/terra stream replay "$d/root" "$d/trace.json"
 echo changed >"$d/root/data/a"
-/tera stream replay "$d/root" "$d/trace.json"
+/terra stream replay "$d/root" "$d/trace.json"
 ```
 
 上の例では、どちらの再生でも次の JSON を出力する。`events` は `openat`、5 バイトの `read`、EOF の `read`、`close` の計 4 件。記録時は `replay_match` が `null` になる。
@@ -33,9 +33,9 @@ echo changed >"$d/root/data/a"
 
 ```sh
 printf 'A B\nC' >"$d/root/data/a"
-/tera stream record "$d/root" "$d/offset.json" -- /bin/count --offset 2 /data/a
+/terra stream record "$d/root" "$d/offset.json" -- /bin/count --offset 2 /data/a
 rm "$d/root/data/a"
-/tera stream replay "$d/root" "$d/offset.json"
+/terra stream replay "$d/root" "$d/offset.json"
 ```
 
 `--offset` 指定時だけ `tera.stream.v2` を使う。`inputs` はオプションと値を含む引数列になる。`read` の代わりに `pread` を記録し、要求ごとに絶対位置 `offset` も照合する。次の位置は実際に返ったバイト数だけ進む。再生時に位置が違えば入力を渡さずに終了する。オプションなしでは従来どおり `tera.stream.v1` を読み書きする。以前の記録を再生するには記録時と同じバイナリとアダプターが必要。
@@ -46,19 +46,19 @@ rm "$d/root/data/a"
 
 ```sh
 printf '%0300d\n' 0 >"$d/root/data/b"
-/tera run "$d/root" -- /bin/count --readv /data/b
-/tera stream record "$d/root" "$d/scatter.json" -- /bin/count --readv /data/b
+/terra run "$d/root" -- /bin/count --readv /data/b
+/terra stream record "$d/root" "$d/scatter.json" -- /bin/count --readv /data/b
 rm "$d/root/data/b"
-/tera stream replay "$d/root" "$d/scatter.json"
+/terra stream replay "$d/root" "$d/scatter.json"
 ```
 
 この例では `readv` が順に 256、45、0 バイトを返し、集計は `1 1 301 /data/b` になる。`--readv` 専用の `tera.stream.v3` は、アドレスではなく要求順の長さ `lengths:[32,224]` と、実際に返った分だけをつないだ `bytes` を保存する。再生時は fd と各領域の長さ・順序を照合してから、同じ順で書き戻す。長さは正の整数 2 個、合計 256 以下に限定し、合計が同じでも内訳が違えば要求の不一致とする。さらにイベント列を正規化した JSON の SHA-256（`events_sha256`）を最後に照合し、集計値が変わらないバイトの変更も検出する。記録自体の改ざんを防ぐ署名ではない。
 
 ## 記録するものと照合の順序
 
-1. `tera stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] /data/NAME ...` はプログラム、アダプター、musl ローダーの SHA-256 と引数列を保存する。`TRACE` は rootfs 外の新しいファイルに限定する。**どの形式の JSON も読み取ったデータそのものを含む**。権限は最大 `0600`。秘密情報を入力しないこと。
+1. `terra stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] /data/NAME ...` はプログラム、アダプター、musl ローダーの SHA-256 と引数列を保存する。`TRACE` は rootfs 外の新しいファイルに限定する。**どの形式の JSON も読み取ったデータそのものを含む**。権限は最大 `0600`。秘密情報を入力しないこと。
 2. 子だけに `LD_PRELOAD` で渡す[アダプター](../fixtures/stream/adapter.c)が、動的リンクされた `open`、`read`・`pread`・`readv`、`close` に対して `openat(AT_FDCWD, path, O_RDONLY)`、`read`・`pread64`・`readv`、`close` を実行する。`events` に要求と実際の返り値を順に残す。失敗は負の errno。各読み取りは要求長と返されたバイト列も保存し、短い読み取りと EOF を区別する。
-3. `tera stream replay ROOTFS TRACE` はハッシュを照合し、記録した引数で再実行する。元の入力ファイルを開いたり復元したりしない。次の操作と要求が一致した場合だけ、記録した結果をアプリに渡す。`openat` ではパスとフラグ、`read` では fd と要求長、`pread` ではさらに位置、`readv` では fd と各領域の長さ、`close` では fd を照合する。fd はアダプター内だけで通用する。失敗は `-1` と `errno` に戻す。
+3. `terra stream replay ROOTFS TRACE` はハッシュを照合し、記録した引数で再実行する。元の入力ファイルを開いたり復元したりしない。次の操作と要求が一致した場合だけ、記録した結果をアプリに渡す。`openat` ではパスとフラグ、`read` では fd と要求長、`pread` ではさらに位置、`readv` では fd と各領域の長さ、`close` では fd を照合する。fd はアダプター内だけで通用する。失敗は `-1` と `errno` に戻す。
 4. イベントの過不足と内容、子の終了値、実際の標準出力を照合する。標準エラーは比較しない。一致時は子と同じ終了値（成功 0、ファイル処理失敗 1）を返す。最初の差異は `first discrepancy:` とともに標準エラーに出して 4 を返す。引数の誤りは 2、記録形式の不備、上限超過、起動失敗などは 125。
 
 ## 範囲と検証

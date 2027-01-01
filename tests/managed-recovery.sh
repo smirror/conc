@@ -1,7 +1,7 @@
 #!/bin/sh
 # Trusted, disposable offline Linux guest only. Never delete from a reported name.
 set -eu
-tera=$1
+terra=$1
 work=$(mktemp -d)
 trap 'if [ $? = 0 ]; then rm -rf "$work"; else echo "managed recovery diagnostics: $work" >&2; fi' EXIT
 base=$work/base
@@ -23,7 +23,7 @@ for mode in unsealed blocked mixed replaced; do
     out=$work/$mode
     branch=$report/0001/.branch
     [ -z "$(find /sys/fs/cgroup -type d -name 'conc-*')" ]
-    "$tera" run --report "$report" -- demo sh -c 'echo ready; echo private-canary >&2; exec busybox sleep 2' > "$out" 2>> "$work/err" &
+    "$terra" run --report "$report" -- demo sh -c 'echo ready; echo private-canary >&2; exec busybox sleep 2' > "$out" 2>> "$work/err" &
     runner=$!
     for i in $(seq 1 150); do
         [ ! -s "$report/0001/stdout" ] || break
@@ -82,7 +82,7 @@ for mode in unsealed blocked mixed replaced; do
         if ! grep -q '"recovery_required"' "$out"; then echo 'managed recovery: missing locator on seal failure'; exit 1; fi
     else
         code=0
-        "$tera" inspect "$report" > "$work/inspect" 2>> "$work/err" || code=$?
+        "$terra" inspect "$report" > "$work/inspect" 2>> "$work/err" || code=$?
         [ "$code" = 1 ]
         grep -q '"missing":"cleanup_failed"' "$work/inspect"
     fi
@@ -94,7 +94,7 @@ for mode in unsealed blocked mixed replaced; do
     if [ "$mode" = mixed ]; then
         grep -qx preserve "$branch/foreign"
         rm "$branch/foreign"
-        "$tera" branch discard "$branch"
+        "$terra" branch discard "$branch"
     fi
     [ ! -e "$branch" ]
     if [ "$mode" = replaced ]; then

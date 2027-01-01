@@ -1,7 +1,7 @@
 #!/bin/sh
 # Disposable Linux guest only. The report and the checker have separate roots.
 set -eu
-tera=$1
+terra=$1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 base=$work/base
@@ -13,7 +13,7 @@ echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
 cat > "$work/suite" <<'JSON'
 {"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","echo","private-report-text"],"config":{"timeout_ms":3000},"expect":{"exit":0}}]}
 JSON
-"$tera" scenario test "$base" "$work/suite" "$report" > /dev/null
+"$terra" scenario test "$base" "$work/suite" "$report" > /dev/null
 fingerprint() {
     find "$report" | sort
     find "$report" -type f -exec sha256sum {} \; | sort
@@ -31,7 +31,7 @@ JSON
 check() {
     want=$1; shift
     code=0
-    "$@" "$tera" check "$report" --plugin "$spec" > "$work/out" 2> "$work/err" || code=$?
+    "$@" "$terra" check "$report" --plugin "$spec" > "$work/out" 2> "$work/err" || code=$?
     case $want in
         PASS) [ "$code" = 0 ];;
         *) [ "$code" = 1 ];;

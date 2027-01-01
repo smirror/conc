@@ -1,4 +1,4 @@
-"""Run one static Linux/arm64 executable under tera in a disposable offline VM."""
+"""Run one static Linux/arm64 executable under terra in a disposable offline VM."""
 import argparse
 import hmac
 import json
@@ -19,7 +19,7 @@ import time
 REPO = Path(__file__).resolve().parents[1]
 KERNEL = Path('/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR', REPO / 'target')).resolve()
-TERA = TARGET / 'aarch64-unknown-linux-musl/debug/tera'
+TERRA = TARGET / 'aarch64-unknown-linux-musl/debug/terra'
 # Includes boot messages and the signed JSON (up to six bytes per escaped byte).
 MAX_CONSOLE_BYTES = 64 * 1024
 OUT_BYTES = 1024 * 1024
@@ -60,7 +60,7 @@ def stage(directory, env, app, args, key, *, timeout_ms=None, out_bytes=OUT_BYTE
         with (root / 'app').open('wb') as dst:
             dst.write(header)
             shutil.copyfileobj(src, dst)
-    for source, dest in [(TERA, 'tera'), (directory / 'init', 'bin/sh')]:
+    for source, dest in [(TERRA, 'terra'), (directory / 'init', 'bin/sh')]:
         shutil.copyfile(source, root / dest)
         (root / dest).chmod(0o755)
     (root / 'key').write_bytes(key)
@@ -115,8 +115,8 @@ def isolate(options):
     if sys.platform != 'darwin' or platform.machine() != 'arm64':
         raise ValueError('requires Apple Silicon macOS and Virtualization.framework')
     kernel = options.kernel.resolve(strict=True)
-    if not kernel.is_file() or not TERA.is_file():
-        raise ValueError('missing Linux kernel or Linux/arm64 tera build')
+    if not kernel.is_file() or not TERRA.is_file():
+        raise ValueError('missing Linux kernel or Linux/arm64 terra build')
     if not 1 <= options.timeout <= 300:
         raise ValueError('VM timeout must be 1..300 seconds')
     with tempfile.TemporaryDirectory(prefix='tera-isolate-') as tmp:

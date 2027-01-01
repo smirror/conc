@@ -18,12 +18,12 @@ python3 tests/vm.py oci containerd
 python3 tests/oci-assets.py PATH_TO_FRESH_ISO_ROOT
 
 # 作成した読み取り専用 ISO から起動したゲスト内
-sh /tests/containerd.sh /tera
+sh /tests/containerd.sh /terra
 ```
 
 [ビルドスクリプト](../tests/oci-assets.py) は [containerd v2.2.10](https://github.com/containerd/containerd/tree/v2.2.10) と [opencontainers/runtime-tools bd3b0bd00f44](https://github.com/opencontainers/runtime-tools/tree/bd3b0bd00f44/validation) の Go モジュールの版と `h1:` チェックサムを固定する。依存関係には各モジュールの `go.mod` と `go.sum` を使う。初回はホストからダウンロードし、以後は通常の Go キャッシュを再利用する。キャッシュだけでの再ビルドは `GOPROXY=off` を付けて確認できる。`CGO_ENABLED=0` の Linux/arm64 向けで、CRI、devmapper、ZFS、トレーシングをビルドから外す。Go 1.27.5 で追加分は約 74 MiB。
 
-ゲストには `/tera`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sed`、`stat`（`-c %a`）、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は cgroup v2 の pids・memory コントローラーと `hostname`、`mv`、`readlink`、`rmdir`、`wc` も必要。
+ゲストには `/terra`、静的リンク版 `/bin/busybox`、実行可能な `/tmp` と書き込み可能な `/run`・`/var`（tmpfs）、`/dev`（devtmpfs、`/dev/null` を含む）、`/proc`、`/sys`、`/sys/fs/cgroup`（v2）が必要。`clone3`、pidfd、Namespace、`pivot_root` を利用できること。上流の既定設定と `oci` の試験には、さらに cgroup v2 の子の作成、デバイス用 BPF プログラムのロードとアタッチ、seccomp フィルター、devpts・mqueue・sysfs が必要。BusyBox は `sh`、`[`、`awk`、`cat`、`cmp`、`cp`、`grep`、`gzip`、`kill`、`ln`、`ls`、`mkdir`、`mktemp`、`rm`、`sed`、`stat`（`-c %a`）、`sleep`（小数秒）、`tar`（`-czf` と `-xf` での gzip 自動判別）、`timeout`、`true` を用意し、アプレットのリンクを `PATH` に入れる。`tar` は runtime-tools が直接呼び出す。`oci` も実行する場合は cgroup v2 の pids・memory コントローラーと `hostname`、`mv`、`readlink`、`rmdir`、`wc` も必要。
 
 `oci` の `process.user.umask` 試験では、`create` のマスクを `0027`、`start` を `0077` に固定する。実行後に新規ファイルとディレクトリのモードを `stat` で照合する。省略時は `0640/0750`、十進数の `0`、`63`、`511` では順に `0666/0777`、`0600/0700`、`0000/0000` を期待する。さらに `umask` システムコールを許可しない seccomp 設定でも、`23` を指定して `mkdirat` が許可されたときに `0750` になることを検査する。`512`、負数、`null`、文字列、小数、重複指定は PID ファイルも状態ディレクトリも残さず拒否することを確認する。
 
@@ -42,7 +42,7 @@ sh /tests/containerd.sh /tera
 
 ### runtime-tools：上流の既定設定と BusyBox 用入力
 
-`RUNTIME=/tera` で上流の `validation` 実行ファイルを呼ぶ。ゲストで `rootfs-arm64.tar.gz` を作り、上流の `PrepareBundle` に展開させる。各テストは `root.path` を `.` に変更し、テストごとに引数を指定する。
+`RUNTIME=/terra` で上流の `validation` 実行ファイルを呼ぶ。ゲストで `rootfs-arm64.tar.gz` を作り、上流の `PrepareBundle` に展開させる。各テストは `root.path` を `.` に変更し、テストごとに引数を指定する。
 
 | 上流のテスト | 期待する TAP 件数 | 主な対象 |
 | --- | ---: | --- |
@@ -59,16 +59,16 @@ TAP は終了コードだけでなく、予定件数、連番、全件の `ok` �
 
 ### containerd：単体実行との比較
 
-専用のソケットと状態ディレクトリで containerd を起動する。`ctr run --rm --config ... --runtime io.containerd.runc.v2 --runc-binary=/tera` で実際の `containerd-shim-runc-v2` に渡す。OCI 1.0.2 の入力は書き込み可能な絶対パスの rootfs、uid/gid 0、非端末、`cwd=/`、PID・Mount・UTS・IPC Namespace と `/proc`。スナップショットや `ctr run --rootfs` の既定設定は検証しない。
+専用のソケットと状態ディレクトリで containerd を起動する。`ctr run --rm --config ... --runtime io.containerd.runc.v2 --runc-binary=/terra` で実際の `containerd-shim-runc-v2` に渡す。OCI 1.0.2 の入力は書き込み可能な絶対パスの rootfs、uid/gid 0、非端末、`cwd=/`、PID・Mount・UTS・IPC Namespace と `/proc`。スナップショットや `ctr run --rootfs` の既定設定は検証しない。
 
-上流 4 スイートの終了後にだけ、shim 用の入力を別ファイルに生成する。`process.user.umask` が `512` の場合は `ctr` の失敗だけでなく、`tera` の範囲エラー、PID ファイル・準備完了ファイル・ランタイム状態が残らないことを要求する。同じ ID で `23`（`0027`）に変更し、`/ready` のモードが単体の `0644`（マスク `0022`）に対して `0640` になることを検査する。`ctr` での JSON 再符号化を経るため、型や重複の拒否は単体で検査する。これらの追加検査は上記の実測件数には含めない。
+上流 4 スイートの終了後にだけ、shim 用の入力を別ファイルに生成する。`process.user.umask` が `512` の場合は `ctr` の失敗だけでなく、`terra` の範囲エラー、PID ファイル・準備完了ファイル・ランタイム状態が残らないことを要求する。同じ ID で `23`（`0027`）に変更し、`/ready` のモードが単体の `0644`（マスク `0022`）に対して `0640` になることを検査する。`ctr` での JSON 再符号化を経るため、型や重複の拒否は単体で検査する。これらの追加検査は上記の実測件数には含めない。
 
-単体の `/tera run` と同じ `/bin/sh /probe` を使う。ゲスト側の PID と rootfs を照合し、shim 側では `ctr tasks list`、PID ファイル、`tera state` の実行中 PID も照合する。準備完了後に単体では監督プロセスに、shim 側では `ctr tasks kill` で TERM を送る。標準出力は `pid=1` と `stopped` の 2 行、終了コードは 37。両方で子 PID とマウントが残らず、`--rm` 後はタスク・コンテナ一覧が空で、ランタイムの ID が消え、`state` が不存在を返すことを確認する。
+単体の `/terra run` と同じ `/bin/sh /probe` を使う。ゲスト側の PID と rootfs を照合し、shim 側では `ctr tasks list`、PID ファイル、`terra state` の実行中 PID も照合する。準備完了後に単体では監督プロセスに、shim 側では `ctr tasks kill` で TERM を送る。標準出力は `pid=1` と `stopped` の 2 行、終了コードは 37。両方で子 PID とマウントが残らず、`--rm` 後はタスク・コンテナ一覧が空で、ランタイムの ID が消え、`state` が不存在を返すことを確認する。
 
 shim が使う CLI は次の形。`create` は標準入出力を init に引き継ぎ、ゲストから見た init の PID を改行なしの十進数で保存して戻る。`start` 前にはアプリを実行せず、終了時は shim が直接 init を回収できること。`--root` には `--runc-root` に containerd の名前空間 `conc` を追加したパスが渡る。
 
 ```text
-/tera --root DIR/conc --log BUNDLE/log.json --log-format json COMMAND ...
+/terra --root DIR/conc --log BUNDLE/log.json --log-format json COMMAND ...
   create --bundle BUNDLE --pid-file BUNDLE/init.pid probe
   start probe
   kill probe 15

@@ -15,7 +15,7 @@
 ```sh
 cargo build --locked
 cargo test --locked
-sudo sh tests/busybox.sh target/debug/tera /bin/busybox
+sudo sh tests/busybox.sh target/debug/terra /bin/busybox
 ```
 
 [BusyBox の統合試験](../tests/busybox.sh) は一時的な `rootfs` を用意し、シェルなしの直接起動、PID 1、ホスト名とルートの分離、終了ステータスと子の回収を確認する。
@@ -29,9 +29,9 @@ demo=$(mktemp -d)
 mkdir -p "$demo/base/bin" "$demo/base/proc" "$demo/base/scratch"
 cp /bin/busybox "$demo/base/bin/busybox"
 dd if=/dev/zero of="$demo/base/input" bs=1024 count=128
-tera=./target/debug/tera
-sudo "$tera" scenario test "$demo/base" examples/scratch.json "$demo/report"
-sudo "$tera" scenario diff "$demo/report" 0001 0002
+terra=./target/debug/terra
+sudo "$terra" scenario test "$demo/base" examples/scratch.json "$demo/report"
+sudo "$terra" scenario diff "$demo/report" 0001 0002
 sudo grep 'No space left on device' "$demo/report/0002/stderr"
 ```
 
@@ -44,8 +44,8 @@ sudo grep 'No space left on device' "$demo/report/0002/stderr"
 
 ```sh
 # 同じ条件でもう一度実行し、実行間の差分がないことを確認する。
-sudo "$tera" scenario test "$demo/base" examples/scratch.json "$demo/repeat"
-sudo "$tera" scenario compare "$demo/report" "$demo/repeat"
+sudo "$terra" scenario test "$demo/base" examples/scratch.json "$demo/repeat"
+sudo "$terra" scenario compare "$demo/report" "$demo/repeat"
 ```
 
 レポートは実行したユーザーだけが読める。確認が済んだら実験用 VM ごと破棄する。詳細は [レポートの比較](scenarios.md#m16--実行前後のレポートを比較する) を参照。
@@ -55,7 +55,7 @@ sudo "$tera" scenario compare "$demo/report" "$demo/repeat"
 `rootfs` 直下に `proc/` を実ディレクトリとして作る。`--` 以降はコンテナ内の絶対パスと引数。シェルを補わないため、必要なライブラリがあれば `/bin/sh` のない環境でも起動できる。
 
 ```sh
-sudo ./target/debug/tera run ./rootfs -- /bin/busybox ps
+sudo ./target/debug/terra run ./rootfs -- /bin/busybox ps
 ```
 
 通常の `run` で渡す環境変数は `PATH` のみ。通常終了ならコマンドの終了コード、シグナル終了なら `128 + シグナル番号` を返す。PID 1 は一部のシグナルを既定で無視するため、`SIGTERM` で終了させるにはアプリ側のハンドラーが必要な場合がある。
@@ -76,16 +76,16 @@ sudo ./target/debug/tera run ./rootfs -- /bin/busybox ps
 
 ## 資源制限と障害の設定
 
-`--config FILE` は JSON を受け付ける。`limits.json` の例では、`parent` に CPU・メモリ・PID の各コントローラーを委譲した cgroup v2 ディレクトリを指定する。`tera` は親を変更せずに子を作り、`CLONE_INTO_CGROUP` で起動時から制限する。上限を指定するときは、実際のマウントと呼び出し元の所属を照合し、作成したグループが呼び出し元の階層内にあると確認できない場合は起動しない。統合 cgroup v2 が必要で、マウント情報でパスがエスケープされる構成は対象外。
+`--config FILE` は JSON を受け付ける。`limits.json` の例では、`parent` に CPU・メモリ・PID の各コントローラーを委譲した cgroup v2 ディレクトリを指定する。`terra` は親を変更せずに子を作り、`CLONE_INTO_CGROUP` で起動時から制限する。上限を指定するときは、実際のマウントと呼び出し元の所属を照合し、作成したグループが呼び出し元の階層内にあると確認できない場合は起動しない。統合 cgroup v2 が必要で、マウント情報でパスがエスケープされる構成は対象外。
 
 ```json
 {"limits":{"parent":"/sys/fs/cgroup/lab","cpu_quota_us":50000,"memory_bytes":536870912,"pids":8}}
 ```
 
 ```sh
-./target/debug/tera plan ./rootfs --config limits.json -- /bin/sh
-./target/debug/tera explain ./rootfs --config limits.json -- /bin/sh
-sudo ./target/debug/tera run ./rootfs --config limits.json -- /bin/sh
+./target/debug/terra plan ./rootfs --config limits.json -- /bin/sh
+./target/debug/terra explain ./rootfs --config limits.json -- /bin/sh
+sudo ./target/debug/terra run ./rootfs --config limits.json -- /bin/sh
 ```
 
 次は障害試験向けの設定例。単発の `run` では各項目を省略できるが、`scenario test` の各ケースには `timeout_ms` が必要。
@@ -103,7 +103,7 @@ sudo ./target/debug/tera run ./rootfs --config limits.json -- /bin/sh
 **実行中のプロセス**は別端末から調べる。`HOST_PID` は VM 側から見たコンテナの PID 1 のプロセス番号。`--json` なしではテキストで表示する。
 
 ```sh
-sudo ./target/debug/tera verify ./rootfs --config limits.json --pid "$HOST_PID" --json
+sudo ./target/debug/terra verify ./rootfs --config limits.json --pid "$HOST_PID" --json
 ```
 
 全項目 `match` なら終了0。`different`（差異）または `unknown`（確認不能）があれば1。Namespace、ルート、`/proc`、要求した上限を調べる。CPU は 100 ms 当たりの µs に換算し、見えている祖先を含めた最小の上限を示す。空き資源や性能を保証する値ではない。
@@ -111,7 +111,7 @@ sudo ./target/debug/tera verify ./rootfs --config limits.json --pid "$HOST_PID" 
 **起動前の監査**では、`rootfs` の外に新規の記録先を指定する。子がカーネルに設定した許可と、権限を落とした後の検査結果を親が照合する。差異・確認不能があればアプリを起動しない。
 
 ```sh
-sudo ./target/debug/tera run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app
+sudo ./target/debug/terra run ./rootfs --config policy.json --audit ./new-report.json -- /bin/app
 ```
 
 | 観測項目 | `verify` | `run --audit` |

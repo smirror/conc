@@ -1,7 +1,7 @@
 #!/bin/sh
 # Only in the disconnected guest. Observe a real stopped continuation via /proc.
 set -eu
-tera=${1:-/tera}
+terra=${1:-/terra}
 tmp=$(mktemp -d /tmp/tera-checkpoint.XXXXXX)
 runner=
 cleanup() {
@@ -17,8 +17,8 @@ base=$tmp/base
 out=$tmp/out
 mkdir -p "$base/data"
 echo 40 > "$base/data/count"
-"$tera" checkpoint --help > "$tmp/help"
-grep -Fq 'tera checkpoint BASE OUT' "$tmp/help"
+"$terra" checkpoint --help > "$tmp/help"
+grep -Fq 'terra checkpoint BASE OUT' "$tmp/help"
 
 # The same invoice utility supports normal batch use and continuation.
 # Only the count reaches the snapshot. The actual order history is outside
@@ -32,7 +32,7 @@ printf 'apple\t2\t110\nplum\t7\t45\n' > "$ledger/orders/a.tsv"
 printf 'pear\t-2\t250\n' > "$ledger/orders/b.tsv"
 invoice() {
     results=$tmp/$1
-    "$tera" checkpoint "$ledger" "$results" -- /invoice --split "$history"
+    "$terra" checkpoint "$ledger" "$results" -- /invoice --split "$history"
     [ "$(cat "$results/snapshot/progress")" = 3 ]
     [ ! -e "$results/snapshot/invoice.tsv" ]
     [ ! -e "$ledger/progress" ]
@@ -59,7 +59,7 @@ cmp "$tmp/sale/a/invoice.tsv" "$tmp/exchanged/b/invoice.tsv"
 cmp "$tmp/sale/b/invoice.tsv" "$tmp/exchanged/a/invoice.tsv"
 echo 'invoice: heap-only history, sale/returns after restore match full recomputation; swapped inputs swap results, late-only controls differ'
 echo malformed > "$ledger/orders/b.tsv"
-if "$tera" checkpoint "$ledger" "$tmp/invalid" -- /invoice --split "$history" > "$tmp/invoice-log" 2>&1; then exit 1; fi
+if "$terra" checkpoint "$ledger" "$tmp/invalid" -- /invoice --split "$history" > "$tmp/invoice-log" 2>&1; then exit 1; fi
 grep -q 'invalid order line' "$tmp/invoice-log"
 [ ! -e "$tmp/invalid" ]
 echo 'invoice: malformed order during second restore rolled back both branches'
@@ -84,7 +84,7 @@ stopped() {
 # Remove the actual exec path before any restore is authorized.
 inspect() {
     cp /counter "$tmp/app"
-    "$tera" checkpoint "$base" "$out" -- "$tmp/app" inspect > "$tmp/result" 2> "$tmp/log" &
+    "$terra" checkpoint "$base" "$out" -- "$tmp/app" inspect > "$tmp/result" 2> "$tmp/log" &
     runner=$!
     stopped original
     original=$pid
@@ -135,7 +135,7 @@ for root in original a b; do [ "$(cat "$out/$root/nonce")" = "$nonce" ]; done
 [ "$(cat "$base/data/count")" = 40 ]
 cat "$tmp/result"
 echo 'checkpoint: one startup, executable unlinked, original gone, same 128-bit heap nonce; base=40 snapshot=41 original=141 a=51 b=61'
-if "$tera" checkpoint "$base" "$out" -- /counter 2> "$tmp/collision"; then exit 1; fi
+if "$terra" checkpoint "$base" "$out" -- /counter 2> "$tmp/collision"; then exit 1; fi
 [ "$(cat "$out/a/data/count")" = 51 ]
 rm -rf "$out"
 
@@ -143,7 +143,7 @@ reject() {
     expected=$1
     shift
     code=0
-    "$tera" checkpoint "$base" "$out" -- "$@" > "$tmp/result" 2> "$tmp/log" || code=$?
+    "$terra" checkpoint "$base" "$out" -- "$@" > "$tmp/result" 2> "$tmp/log" || code=$?
     [ "$code" = 125 ]
     grep -Fq "$expected" "$tmp/log" || { cat "$tmp/log"; exit 1; }
     [ ! -s "$tmp/result" ]
@@ -197,7 +197,7 @@ grep -Fq 'checkpoint interrupted; checkpoint cleanup: remove OUT: checkpoint OUT
 # A successful durable writer must not publish a manifest in a replacement.
 out=$tmp/save-replaced
 code=0
-"$tera" checkpoint save "$base" "$out" -- /writer relocate > "$tmp/result" 2> "$tmp/log" || code=$?
+"$terra" checkpoint save "$base" "$out" -- /writer relocate > "$tmp/result" 2> "$tmp/log" || code=$?
 [ "$code" = 125 ]
 grep -Fq 'checkpoint OUT replaced' "$tmp/log"
 [ ! -s "$tmp/result" ]
@@ -216,7 +216,7 @@ changed_group() {
     shift 2
     start=$(uptime_seconds)
     code=0
-    "$tera" checkpoint "$@" "$base" "$out" -- /writer "$mode" > "$tmp/result" 2> "$tmp/log" || code=$?
+    "$terra" checkpoint "$@" "$base" "$out" -- /writer "$mode" > "$tmp/result" 2> "$tmp/log" || code=$?
     end=$(uptime_seconds)
     [ "$code" = 125 ]
     grep -Fq "$expected; checkpoint cleanup: child changed process group" "$tmp/log" || { cat "$tmp/log"; exit 1; }
@@ -238,7 +238,7 @@ changed_group normal 'unexpected checkpoint worker' save
 changed_group abnormal 'checkpoint save: exit status: 42' save
 changed_group stall 'checkpoint deadline exceeded'
 # Same output path remains usable after rollback.
-"$tera" checkpoint save "$base" "$out" -- /writer clean > "$tmp/result" 2> "$tmp/log"
+"$terra" checkpoint save "$base" "$out" -- /writer clean > "$tmp/result" 2> "$tmp/log"
 [ "$(cat "$out/snapshot/state")" = synthetic ]
 [ -s "$out/manifest.json" ]
 grep -Fq '"operation":"save"' "$tmp/result"

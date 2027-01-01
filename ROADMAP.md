@@ -33,7 +33,7 @@
 
 | 工程 | 実装内容 | 確認方法 |
 |---|---|---|
-| M26 | [実行中の CPU・メモリ・PID 上限](docs/scenarios.md#実行中の実効上限を検査するm26)を親階層込みで測定し、`tera scenario limits` で要求との差を検査 | `python3 -B tests/vm.py monitor` |
+| M26 | [実行中の CPU・メモリ・PID 上限](docs/scenarios.md#実行中の実効上限を検査するm26)を親階層込みで測定し、`terra scenario limits` で要求との差を検査 | `python3 -B tests/vm.py monitor` |
 | M27 | [隔離した HTTP サービスの最小遅延](docs/scenarios.md#http-の最小遅延を監査するm27)を提供側・利用側の両方で実測し、比較時にも検証 | `python3 -B tests/vm.py audit constraints` |
 
 ## M20.1〜M25：条件をそろえ、失敗を区別して途中から再開する
@@ -60,10 +60,10 @@ M16 までのレポート比較では、試行の並べ替えと条件変更を�
 
 ## 既存のシナリオから移行する場合
 
-1. `tera scenario check SUITE.json` で形式を確認する。既存の無名ケースは変更せずに使える。
+1. `terra scenario check SUITE.json` で形式を確認する。既存の無名ケースは変更せずに使える。
 2. 並べ替えが必要なら全ケースに一意の `name` を指定する。制約の実測が必要なケースには `audit: true` を付ける。例は [scratch.json](examples/scratch.json) を参照。
 3. 名前や監査条件を変更した場合は、変更前と変更後のアプリに同じ新しい定義を適用して両方のレポートを取り直す。古いレポートの番号を名前に読み替えない。
-4. `tera scenario compare --regressions-only BEFORE AFTER` で判定する。終了2なら通常の `compare` と `audit.json` を確認し、比較条件の違い・監査失敗・成果物の欠損を切り分ける。
+4. `terra scenario compare --regressions-only BEFORE AFTER` で判定する。終了2なら通常の `compare` と `audit.json` を確認し、比較条件の違い・監査失敗・成果物の欠損を切り分ける。
 
 ## 残る制約
 

@@ -332,9 +332,9 @@ def _run_cli(verb, success, trial):
         result = trial()
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
         if verb == 'vm-branch' and isinstance(error, InvalidPlan):
-            print('tera vm-branch: invalid plan', file=sys.stderr)
+            print('terra vm-branch: invalid plan', file=sys.stderr)
             return 2
-        print(f'tera {verb}:', type(error).__name__, file=sys.stderr)
+        print(f'terra {verb}:', type(error).__name__, file=sys.stderr)
         print(json.dumps(dict(status='incomplete')))
         return 125
     print(json.dumps(result))

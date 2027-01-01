@@ -14,8 +14,8 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: tera stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] /data/NAME ...
-       tera stream replay ROOTFS TRACE";
+    "Usage: terra stream record ROOTFS TRACE -- /bin/count [--offset N | --readv] /data/NAME ...
+       terra stream replay ROOTFS TRACE";
 const FORMAT: &str = "tera.stream.v1";
 const POSITIONED_FORMAT: &str = "tera.stream.v2";
 const SCATTER_FORMAT: &str = "tera.stream.v3";

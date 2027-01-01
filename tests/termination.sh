@@ -1,7 +1,7 @@
 #!/bin/sh
 # Disposable VM only. All memory loads are inside private, bounded cgroups.
 set -eu
-tera=$1
+terra=$1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 base=$work/base
@@ -9,12 +9,12 @@ mkdir -p "$base/bin" "$base/proc" "$base/data"
 cp "$2" "$base/bin/busybox"
 echo original > "$base/data/value"
 echo +memory > /sys/fs/cgroup/cgroup.subtree_control
-run() { "$tera" scenario "$@"; }
+run() { "$terra" scenario "$@"; }
 journal() (
-    code=0; "$tera" inspect "$1" > "$work/inspect" || code=$?
+    code=0; "$terra" inspect "$1" > "$work/inspect" || code=$?
     [ "$code" = "$2" ]
     grep -q "\"complete\":$3" "$work/inspect"
-    code=0; "$tera" export "$1" --format jsonl > "$work/events" || code=$?
+    code=0; "$terra" export "$1" --format jsonl > "$work/events" || code=$?
     [ "$code" = "$2" ]
 )
 cp /tests/termination.json "$work/load"
@@ -122,7 +122,7 @@ reject_journal() (
     for action in inspect export; do
         set -- "$action" "$report"
         if [ "$action" = export ]; then set -- "$@" --format jsonl; fi
-        code=0; "$tera" "$@" > "$work/partial" 2> "$work/error" || code=$?
+        code=0; "$terra" "$@" > "$work/partial" 2> "$work/error" || code=$?
         [ "$code" = 2 ] && [ ! -s "$work/partial" ] && [ -s "$work/error" ] || exit 1
     done
 )
@@ -140,7 +140,7 @@ cat > "$work/probe" <<'JSON'
 {"timeout_ms":4000,"service":{"port":9000,"delay_ms":1100},"access":{"execute":["/bin"]}}
 JSON
 for sig in TERM INT; do
-    "$tera" run "$base" --config "$work/probe" --audit "$work/audit-$sig" -- /bin/busybox echo unexpected > "$work/stdout" 2> "$work/error" &
+    "$terra" run "$base" --config "$work/probe" --audit "$work/audit-$sig" -- /bin/busybox echo unexpected > "$work/stdout" 2> "$work/error" &
     runner=$!
     i=0
     while :; do
@@ -180,7 +180,7 @@ scenario_clean() {
     [ -z "$(find /sys/fs/cgroup -name 'conc-*' -type d)" ]
 }
 stopped_trial() (
-    "$tera" scenario test "$base" "$suite" "$out" > /dev/null 2> "$work/error" &
+    "$terra" scenario test "$base" "$suite" "$out" > /dev/null 2> "$work/error" &
     coordinator=$!
     supervisor= pids=
     trap 'kill -KILL "$coordinator" $pids 2>/dev/null || :' EXIT

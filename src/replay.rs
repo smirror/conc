@@ -17,9 +17,9 @@ use std::{
 };
 
 const USAGE: &str =
-    "Usage: tera record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
-       tera inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
-       tera replay ROOTFS TRACE [--scenario FILE]";
+    "Usage: terra record ROOTFS TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
+       terra inject ROOTFS --time SECONDS --random BYTE (--scenario FILE | --enospc N)
+       terra replay ROOTFS TRACE [--scenario FILE]";
 
 impl Target {
     fn path(self) -> &'static str {

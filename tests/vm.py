@@ -31,17 +31,17 @@ def stage_executables(root, messages):
         if item.get('reason') == 'compiler-artifact' and item.get('executable'):
             key = (item['target']['name'], item['profile']['test'])
             artifacts[key] = Path(item['executable'])
-    targets = {'tera': ('tera', False), 'unit': ('tera', True), 'cli': ('cli', True)}
+    targets = {'terra': ('terra', False), 'unit': ('terra', True), 'cli': ('cli', True)}
     for name, key in targets.items():
         path = artifacts.get(key)
         if not path or not path.is_absolute() or '..' in path.parts or not path.is_file():
             raise RuntimeError(f'missing or invalid Cargo executable: {name}')
     for name, key in targets.items():
         shutil.copy(artifacts[key], root / name)
-    # The integration test embeds the absolute CARGO_BIN_EXE_tera path.
-    link = root / artifacts[targets['tera']].relative_to('/')
+    # The integration test embeds the absolute CARGO_BIN_EXE_terra path.
+    link = root / artifacts[targets['terra']].relative_to('/')
     link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to('/tera')
+    link.symlink_to('/terra')
 
 
 def stage(root, suites, upstream):

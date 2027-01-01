@@ -34,7 +34,7 @@ fn main() -> io::Result<()> {
         None
     };
     // SAFETY: single-threaded, no shared mappings or children, stdin reserved.
-    // The negative `open` test must be rejected by tera before fork.
+    // The negative `open` test must be rejected by terra before fork.
     let branch = unsafe { point::checkpoint()? };
     assert_eq!(fs::read_to_string("/data/count")?, count.to_string());
     fs::write("/nonce", format!("{:032x}", u128::from_ne_bytes(*nonce)))?;

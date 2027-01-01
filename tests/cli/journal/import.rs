@@ -15,7 +15,7 @@ fn fixture(label: &str) -> (Report, Value) {
 
 fn import(report: &Report, code: i32) -> Value {
     let before = report.artifacts();
-    let output = Command::new(env!("CARGO_BIN_EXE_tera"))
+    let output = Command::new(env!("CARGO_BIN_EXE_terra"))
         .arg("import")
         .arg(&report.0)
         .arg("--srt")

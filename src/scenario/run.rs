@@ -22,7 +22,7 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "tera scenario check SPEC | test BASE SPEC NEW_REPORT | diff REPORT ID ID | compare [--regressions-only] BEFORE AFTER | replay BASE REPORT ID NEW_REPORT";
+const USAGE: &str = "terra scenario check SPEC | test BASE SPEC NEW_REPORT | diff REPORT ID ID | compare [--regressions-only] BEFORE AFTER | replay BASE REPORT ID NEW_REPORT";
 
 fn new_report(base: &Path, out: &str) -> io::Result<PathBuf> {
     let path = std::path::absolute(out)?;

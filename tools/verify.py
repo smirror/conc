@@ -21,12 +21,12 @@ HOST = {
     'fmt': 'cargo fmt --check',
     'clippy-host': 'cargo clippy --locked --all-targets -- -D warnings',
     'cli': 'cargo test --locked',
-    'scratch': 'cargo run --locked --bin tera -- scenario check examples/scratch.json',
-    'termination-example': 'cargo run --locked --bin tera -- scenario check examples/termination.json',
+    'scratch': 'cargo run --locked --bin terra -- scenario check examples/scratch.json',
+    'termination-example': 'cargo run --locked --bin terra -- scenario check examples/termination.json',
 }
 FULL = {
     'clippy-linux': 'cargo clippy --locked --target aarch64-unknown-linux-musl --all-targets -- -D warnings',
-    'guest-build': 'cargo build --locked --target aarch64-unknown-linux-musl --bin tera',
+    'guest-build': 'cargo build --locked --target aarch64-unknown-linux-musl --bin terra',
     'vm': 'python3 -B tests/vm.py --skip-branch-benchmark busybox preflight limits constraints policy faults access branches replay trials oci containerd',
     'scenario': 'python3 -B tests/vm.py scenario apps stream checkpoint audit wire',
     'effects': 'python3 -B tests/vm.py termination monitor checker managed managed-recovery',
@@ -35,10 +35,10 @@ FULL = {
     'isolate': 'python3 -B tests/isolate_vm.py',
 }
 QEMU = {
-    'branch': 'python3 -B tests/vm_branch.py --tera target/debug/tera',
+    'branch': 'python3 -B tests/vm_branch.py --terra target/debug/terra',
     'sqlite': 'python3 -B tests/vm_sqlite.py',
-    'faults': 'python3 -B tests/vm_faults.py --tera target/debug/tera',
-    'http': 'python3 -B tests/vm_http.py --tera target/debug/tera --guest target/aarch64-unknown-linux-musl/debug/tera',
+    'faults': 'python3 -B tests/vm_faults.py --terra target/debug/terra',
+    'http': 'python3 -B tests/vm_http.py --terra target/debug/terra --guest target/aarch64-unknown-linux-musl/debug/terra',
 }
 BENCH = {
     'branch-performance': 'python3 -B tests/vm.py branches',

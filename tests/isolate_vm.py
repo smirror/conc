@@ -17,7 +17,7 @@ sys.path.insert(0, str(REPO / 'tools'))
 import isolate
 
 
-# This program only runs inside tera. Require ENOENT, not just a failed read,
+# This program only runs inside terra. Require ENOENT, not just a failed read,
 # and exercise the actual post-exec socket filter independently of the VM check.
 PROBE = r'''
 package main
@@ -216,7 +216,7 @@ if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('run without -O: tests require assertions')
     check_authentication()
-    for path in (isolate.TERA, isolate.KERNEL):
+    for path in (isolate.TERRA, isolate.KERNEL):
         print(f'{path.name} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}')
     with tempfile.TemporaryDirectory(prefix='tera-m14-') as directory:
         run(Path(directory))

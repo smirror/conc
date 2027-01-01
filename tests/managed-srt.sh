@@ -1,7 +1,7 @@
 #!/bin/sh
 # Explicit real-SRT suite; the separate offline fixture must be staged.
 set -eu
-tera=$1
+terra=$1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 base=$work/base
@@ -25,7 +25,7 @@ chmod 600 "$TERA_MANAGED"
 cat > "$base/etc/tera-srt.json" <<'JSON'
 {"network":{"allowedDomains":[],"deniedDomains":["*"],"strictAllowlist":true},"filesystem":{"denyRead":[],"allowWrite":["/tmp"],"denyWrite":[]}}
 JSON
-if "$tera" run --with-srt --report "$work/reports/missing" -- demo echo forbidden > "$work/out" 2> "$work/error"; then exit 1; fi
+if "$terra" run --with-srt --report "$work/reports/missing" -- demo echo forbidden > "$work/out" 2> "$work/error"; then exit 1; fi
 [ ! -e "$work/reports/missing" ]
 [ -x /srt/usr/bin/srt ]
 cp -R /srt/. "$base/"
@@ -45,21 +45,21 @@ for (const name of ['rg','bwrap','socat']) {
   console.log(name, r.error.code);
 }
 JS
-"$tera" run --report "$work/reports/tools" -- demo sh -ec 'which rg socat bwrap; rg --version; socat -V; bwrap --version' > "$work/tools"
+"$terra" run --report "$work/reports/tools" -- demo sh -ec 'which rg socat bwrap; rg --version; socat -V; bwrap --version' > "$work/tools"
 echo 'SRT: guest can find and run rg, socat and bwrap: OK'
 # Exercise the runtime's own Node child-process lookup, not just shell PATH.
-"$tera" run --report "$work/reports/node" -- demo sh -ec 'exec /usr/bin/node /etc/deps.cjs' > "$work/node"
+"$terra" run --report "$work/reports/node" -- demo sh -ec 'exec /usr/bin/node /etc/deps.cjs' > "$work/node"
 for name in rg socat bwrap; do grep -qx "$name EACCES" "$work/reports/node/0001/stdout"; done
 echo 'SRT: Node dependency lookup denied (EACCES), nodev retained'
 # Positive control: the actual distribution can initialize its CLI inside
 # the same restricted container. No guest path is fetched at run time.
 sed 's@"demo":"/bin/busybox"@"demo":"/usr/bin/srt"@' "$TERA_MANAGED" > "$work/cli"
-TERA_MANAGED=$work/cli "$tera" run --report "$work/reports/version" -- demo --help > "$work/version" || exit 1
+TERA_MANAGED=$work/cli "$terra" run --report "$work/reports/version" -- demo --help > "$work/version" || exit 1
 grep -q -- '--settings' "$work/reports/version/0001/stdout"
 echo 'SRT: actual CLI help inside managed container: OK'
 probe=$work/reports/probe
 code=0
-"$tera" run --with-srt --report "$probe" -- demo echo forbidden > "$work/result" || code=$?
+"$terra" run --with-srt --report "$probe" -- demo echo forbidden > "$work/result" || code=$?
 [ "$code" = 1 ]
 grep -q '"target_started":false' "$work/result"
 grep -q '"srt":"probe_failed"' "$work/result"

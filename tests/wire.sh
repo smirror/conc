@@ -1,17 +1,17 @@
 #!/bin/sh
 # Only in the disposable offline Linux guest. Never change its initial netns.
 set -eu
-tera=${1:-/tera}
+terra=${1:-/terra}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 trace=$tmp/wire.json
 
 live() {
-    unshare -n sh -ec 'ip link set lo up; exec "$@"' sh "$tera" wire "$@"
+    unshare -n sh -ec 'ip link set lo up; exec "$@"' sh "$terra" wire "$@"
 }
 offline() {
-    unshare -n "$tera" wire "$@"
+    unshare -n "$terra" wire "$@"
 }
 
 printf '%s\n' '{"http_body":"ok","dns_a":"127.0.0.1","raw_hex":"ff008021"}' >"$tmp/expected"

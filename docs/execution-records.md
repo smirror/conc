@@ -1,6 +1,6 @@
 # 実行記録を再実行せずに読む（M43・M44）
 
-`tera scenario test` は従来の形式 3 のレポートに、実行全体の ID と試行ごとのイベントを追加します。`inspect` は一覧を JSON で、`export` は同じイベントを 1 行ずつ JSONL で出力します。読み取りは macOS と Linux に対応し、実行時のルートファイルシステムや管理者権限は不要です。
+`terra scenario test` は従来の形式 3 のレポートに、実行全体の ID と試行ごとのイベントを追加します。`inspect` は一覧を JSON で、`export` は同じイベントを 1 行ずつ JSONL で出力します。読み取りは macOS と Linux に対応し、実行時のルートファイルシステムや管理者権限は不要です。
 
 ## 例
 
@@ -8,14 +8,14 @@
 
 ```sh
 printf '%s\n' '{"count":1,"parallel":1,"cases":[{"command":["/bin/busybox","true"],"config":{"timeout_ms":3000},"expect":{"exit":0}}]}' > suite.json
-tera scenario test "$BASE" suite.json report
+terra scenario test "$BASE" suite.json report
 ```
 
 以降は保存済みのレポートだけを指定します。`inspect` の `events` 配列の各要素が、`export` の各行に順に対応します。
 
 ```sh
-tera inspect report
-tera export report --format jsonl
+terra inspect report
+terra export report --format jsonl
 ```
 
 | 読み取りの終了値 | 意味 |
@@ -24,7 +24,7 @@ tera export report --format jsonl
 | 1 | 終了記録はあるが実行は未完了。確定した試行だけを表示する。`inspect` の `complete` は `false` |
 | 2 | 未対応の版、破損、必要な記録の欠落・不整合、または引数の誤り。標準出力にはイベントを出さず、標準エラーに診断を出す |
 
-JSONL にはヘッダーや集計行を混ぜません。パイプで利用するときも **`tera` 自身の終了値** を確認してください。入出力障害など、上記以外のエラーを成功と見なさないでください。
+JSONL にはヘッダーや集計行を混ぜません。パイプで利用するときも **`terra` 自身の終了値** を確認してください。入出力障害など、上記以外のエラーを成功と見なさないでください。
 
 ## イベントが表すこと
 

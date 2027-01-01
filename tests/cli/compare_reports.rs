@@ -1,5 +1,5 @@
 //! Exercise the public comparison contract with completed, host-only reports.
-use super::{hash, origin, tera, write_report, write_trial, Scratch, Variant};
+use super::{hash, origin, terra, write_report, write_trial, Scratch, Variant};
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
@@ -65,7 +65,7 @@ fn compare(left: &Path, right: &Path, gate: bool, code: i32, expected: Value) {
         args.push("--regressions-only");
     }
     args.extend([left.to_str().unwrap(), right.to_str().unwrap()]);
-    let output = tera(&args);
+    let output = terra(&args);
     assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
     if code == 2 {
         assert!(output.stdout.is_empty());

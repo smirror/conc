@@ -12,8 +12,8 @@ import vm
 
 def message(name, path):
     return json.dumps({'reason': 'compiler-artifact',
-                       'target': {'name': 'cli' if name == 'cli' else 'tera'},
-                       'profile': {'test': name != 'tera'},
+                       'target': {'name': 'cli' if name == 'cli' else 'terra'},
+                       'profile': {'test': name != 'terra'},
                        'executable': str(path) if path else None}).encode()
 
 
@@ -47,7 +47,7 @@ class CargoArtifacts(unittest.TestCase):
     def test_layouts_and_order(self):
         for layout in ('deps', 'build/terrarium/{}/out'):
             debug = self.base / layout.split('/')[0] / 'debug'
-            files = {'tera': debug / 'tera',
+            files = {'terra': debug / 'terra',
                      'cli': debug / layout.format('a') / 'cli-a',
                      'unit': debug / layout.format('b') / 'tera-b'}
             for name, path in files.items():
@@ -58,22 +58,22 @@ class CargoArtifacts(unittest.TestCase):
                     root = debug / '-'.join(order)
                     root.mkdir()
                     messages = [message(name, files[name]) for name in order]
-                    messages.extend([message('tera', None), b'{"reason":"build-finished"}'])
+                    messages.extend([message('terra', None), b'{"reason":"build-finished"}'])
                     vm.stage_executables(root, messages)
                     for name in files:
                         self.assertEqual((root / name).read_text(), name)
-                    link = root / files['tera'].relative_to('/')
-                    self.assertEqual(link.readlink(), Path('/tera'))
+                    link = root / files['terra'].relative_to('/')
+                    self.assertEqual(link.readlink(), Path('/terra'))
 
     def test_missing_artifact_or_missing_file(self):
         root = self.base / 'iso'
         root.mkdir()
         binary = self.base / 'present'
         binary.write_bytes(b'fixture')
-        for name in ('tera', 'unit', 'cli'):
+        for name in ('terra', 'unit', 'cli'):
             for reported in (False, True):
                 with self.subTest(missing=name, reported=reported):
-                    messages = [message(k, binary) for k in ('tera', 'unit', 'cli') if k != name]
+                    messages = [message(k, binary) for k in ('terra', 'unit', 'cli') if k != name]
                     if reported:
                         messages.append(message(name, self.base / 'absent'))
                     with self.assertRaisesRegex(RuntimeError, f': {name}$'):

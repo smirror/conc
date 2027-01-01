@@ -100,7 +100,7 @@ fn launch(
                 if let Some(init) = init {
                     init.setup_failed(&err);
                 }
-                eprintln!("tera: {err}");
+                eprintln!("terra: {err}");
                 RUNTIME_ERROR
             }
         };
@@ -239,11 +239,11 @@ fn start(
     }
     if let Some(child) = gate.as_mut() {
         if !startup::release(child, request, receipt, deadline)? {
-            eprintln!("tera: deadline exceeded before exec");
+            eprintln!("terra: deadline exceeded before exec");
             return Ok(124);
         }
     } else if expired(deadline) {
-        eprintln!("tera: deadline exceeded before exec");
+        eprintln!("terra: deadline exceeded before exec");
         return Ok(124);
     }
     let exec = |path: &std::ffi::CStr| {
@@ -261,7 +261,7 @@ fn start(
     if let Some(init) = init {
         init.exec_failed(&err);
     }
-    eprintln!("tera: exec {}: {err}", request.command.display());
+    eprintln!("terra: exec {}: {err}", request.command.display());
     Ok(if err.kind() == io::ErrorKind::NotFound {
         127
     } else {

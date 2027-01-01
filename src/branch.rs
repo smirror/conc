@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "Usage: tera branch create [--copy] BASE WORKSPACE\n       tera branch (diff|discard) WORKSPACE";
+const USAGE: &str = "Usage: terra branch create [--copy] BASE WORKSPACE\n       terra branch (diff|discard) WORKSPACE";
 const STATE: &str = ".conc-branch.json";
 
 pub fn cli(args: Vec<OsString>) -> io::Result<u8> {

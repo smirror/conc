@@ -1,7 +1,7 @@
 #!/bin/sh
 # Disposable Linux guest only. Keep private evidence off the console.
 set -eu
-tera=$1
+terra=$1
 work=$(mktemp -d)
 trap 'if [ $? = 0 ]; then rm -rf "$work"; else echo "managed diagnostics: $work" >&2; fi' EXIT
 base=$work/base
@@ -48,20 +48,20 @@ clean() {
     done
 }
 pass() {
-    "$tera" run "$@" > "$work/result" 2>> "$work/err"
+    "$terra" run "$@" > "$work/result" 2>> "$work/err"
     grep -q '"complete":true' "$work/result"
     grep -q '"status":"PASS"' "$work/result"
     if grep -Eq "$work|/sys/fs/cgroup|private-|host_pid" "$work/result"; then exit 1; fi
     clean
 }
 fail() {
-    if "$tera" "$@" >> "$work/rejected" 2>> "$work/err"; then exit 1; fi
+    if "$terra" "$@" >> "$work/rejected" 2>> "$work/err"; then exit 1; fi
     clean
 }
 # A missing option argument must not swallow a required isolation option.
 for opt in --plugin --report --skip --profile; do
     code=0
-    "$tera" run "$opt" --with-srt -- demo echo forbidden-launch > "$work/invalid" 2>> "$work/err" || code=$?
+    "$terra" run "$opt" --with-srt -- demo echo forbidden-launch > "$work/invalid" 2>> "$work/err" || code=$?
     [ "$code" = 2 ] && [ ! -s "$work/invalid" ] || exit 1
     [ -z "$(ls -A "$reports")" ]
 done
@@ -74,9 +74,9 @@ grep -q '"verified":true' "$report/0001/audit.json"
 grep -q '"samples":\[' "$report/0001/samples.json"
 grep -qx private-stdout "$report/0001/stdout"
 grep -qx private-stderr "$report/0001/stderr"
-"$tera" inspect "$report" > "$work/inspect" 2>> "$work/err"
-"$tera" export "$report" --format jsonl > "$work/export" 2>> "$work/err"
-"$tera" check "$report" > "$work/check" 2>> "$work/err"
+"$terra" inspect "$report" > "$work/inspect" 2>> "$work/err"
+"$terra" export "$report" --format jsonl > "$work/export" 2>> "$work/err"
+"$terra" check "$report" > "$work/check" 2>> "$work/err"
 pass --report "$reports/repeat" -- demo sh /bin/test
 grep -qx private-stdout "$reports/repeat/0001/stdout"
 fail run --report "$reports/nonzero" -- demo sh -c 'echo started; exit 7'
@@ -92,7 +92,7 @@ fail run --report "$reports/startup" -- demo true
 mv "$base/bin/absent" "$base/bin/busybox"
 
 interrupt=$reports/interrupt
-"$tera" run --report "$interrupt" -- demo sh -c 'echo ready; exec busybox sleep 30' > "$work/interrupted" 2>> "$work/err" &
+"$terra" run --report "$interrupt" -- demo sh -c 'echo ready; exec busybox sleep 30' > "$work/interrupted" 2>> "$work/err" &
 runner=$!
 for i in $(seq 1 150); do
     [ ! -s "$interrupt/0001/stdout" ] || break
@@ -106,7 +106,7 @@ clean
 # Cancellation during digest verification must not leave a passing command.
 late=$reports/late
 dd if=/dev/zero of="$base/input/block" bs=65536 count=64 2>/dev/null
-"$tera" run --report "$late" -- demo dd if=/input/block bs=65536 count=64 > "$work/late" 2>> "$work/err" &
+"$terra" run --report "$late" -- demo dd if=/input/block bs=65536 count=64 > "$work/late" 2>> "$work/err" &
 runner=$!
 while [ ! -f "$late/summary.json" ]; do kill -0 "$runner"; sleep 0.01; done
 kill -TERM "$runner"
@@ -119,7 +119,7 @@ clean
 # workspace. Do not delete it on behalf of the runner. Verify a safe locator
 # and the failed cleanup receipt before explicitly recovering this fixture.
 retained=$reports/retained
-"$tera" run --report "$retained" -- demo sh -c 'echo ready; busybox sleep 1' > "$work/failed-cleanup" 2>> "$work/err" &
+"$terra" run --report "$retained" -- demo sh -c 'echo ready; busybox sleep 1' > "$work/failed-cleanup" 2>> "$work/err" &
 runner=$!
 for i in $(seq 1 150); do
     [ ! -s "$retained/0001/stdout" ] || break
@@ -132,11 +132,11 @@ if wait "$runner"; then exit 1; fi
 grep -qx preserve "$branch/foreign"
 grep -q '"recovery_required":{"resource":"branch","trial_id":"0001"}' "$work/failed-cleanup"
 code=0
-"$tera" inspect "$retained" > "$work/inspect-failure" || code=$?
+"$terra" inspect "$retained" > "$work/inspect-failure" || code=$?
 [ "$code" = 1 ]
 grep -q '"missing":"cleanup_failed"' "$work/inspect-failure"
 rm "$branch/foreign"
-"$tera" branch discard "$branch"
+"$terra" branch discard "$branch"
 clean
 echo 'managed: failed recovery retained foreign entry, reported trial and recovered explicitly: OK'
 
