@@ -516,10 +516,18 @@ fn run_report(
     let sealed = journal.finish(out, result.as_ref().ok().map(|(summary, _)| summary));
     let (summary, ok) = match (result, sealed) {
         (Ok(summary), Ok(())) => summary,
-        (Err(primary), Err(extra)) => {
-            return Err(io::Error::other(format!(
-                "{primary}; saving run end: {extra}"
-            )))
+        (Err(mut primary), Err(extra)) => {
+            // A missing seal makes disk evidence unusable. Keep the original
+            // in-memory resource identity available to the managed caller.
+            let detail = format!("; saving run end: {extra}");
+            if let Some(failure) = primary
+                .get_mut()
+                .and_then(|e| e.downcast_mut::<CleanupFailure>())
+            {
+                failure.message.push_str(&detail);
+                return Err(primary);
+            }
+            return Err(io::Error::other(format!("{primary}{detail}")));
         }
         (Err(err), _) | (_, Err(err)) => return Err(err),
     };

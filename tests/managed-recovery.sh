@@ -18,7 +18,7 @@ cat > "$TERA_MANAGED" <<JSON
 JSON
 chmod 600 "$TERA_MANAGED"
 identity() { stat -Lc '%d:%i' "$1"; }
-for mode in blocked mixed replaced; do
+for mode in unsealed blocked mixed replaced; do
     report=$reports/$mode
     out=$work/$mode
     branch=$report/0001/.branch
@@ -62,6 +62,9 @@ for mode in blocked mixed replaced; do
     else
         mkdir "$group/blocker"
         blocker=$(identity "$group/blocker")
+        # Refuse result publication and the final seal at the same time.
+        # The recovery handle must still come from the in-memory pin.
+        if [ "$mode" = unsealed ]; then mkdir "$report/0001/result.json"; fi
         if [ "$mode" = mixed ]; then
             echo preserve > "$branch/foreign"
             resource=branch
@@ -73,15 +76,21 @@ for mode in blocked mixed replaced; do
     grep -q '"status":"ERROR"' "$out"
     grep -q '"complete":false' "$out"
     if grep -Eq "$work|/sys/fs/cgroup|private-|host_pid|\"policy\"" "$out" "$work/err"; then exit 1; fi
-    code=0
-    "$tera" inspect "$report" > "$work/inspect" 2>> "$work/err" || code=$?
-    [ "$code" = 1 ]
-    grep -q '"missing":"cleanup_failed"' "$work/inspect"
+    if [ "$mode" = unsealed ]; then
+        [ -d "$report/0001/result.json" ] && [ ! -e "$report/run-end.json" ] || exit 1
+        grep -q '"error":"unverified_report"' "$out"
+        if ! grep -q '"recovery_required"' "$out"; then echo 'managed recovery: missing locator on seal failure'; exit 1; fi
+    else
+        code=0
+        "$tera" inspect "$report" > "$work/inspect" 2>> "$work/err" || code=$?
+        [ "$code" = 1 ]
+        grep -q '"missing":"cleanup_failed"' "$work/inspect"
+    fi
     grep -qx 'populated 0' "$group/cgroup.events"
     if grep -q '"resource":"trial_resources"' "$out"; then echo 'managed recovery: generic trial_resources for retained cgroup' >&2; exit 1; fi
     locator="{\"dev\":${id%:*},\"ino\":${id#*:},\"name\":\"$name\",\"verified\":$verified}"
     grep -Fq "\"recovery_required\":{\"cgroup\":$locator,\"resource\":\"$resource\",\"trial_id\":\"0001\"}" "$out"
-    grep -Fq "\"cgroup_recovery\":$locator" "$report/0001/result.json"
+    if [ "$mode" != unsealed ]; then grep -Fq "\"cgroup_recovery\":$locator" "$report/0001/result.json"; fi
     if [ "$mode" = mixed ]; then
         grep -qx preserve "$branch/foreign"
         rm "$branch/foreign"
@@ -100,5 +109,5 @@ for mode in blocked mixed replaced; do
     fi
     exec 9<&-
     [ -z "$(find /sys/fs/cgroup -type d -name 'conc-*')" ]
-    echo "managed recovery: $mode: non-success, sealed cleanup failure, explicit recovery: OK"
+    echo "managed recovery: $mode: non-success, verified locator, explicit recovery: OK"
 done

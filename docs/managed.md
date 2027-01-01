@@ -42,7 +42,7 @@ tera check "$work/reports/v1" --profile lifecycle
 
 ### 回収失敗の扱い
 
-`recovery_required.cgroup` は生成名 `conc-数字` と、確保時に確認できたデバイス番号 `dev`・inode `ino`、失敗後の一致確認 `verified` を返す。試行の非公開 `result.json` にも `cgroup_recovery` として残す。名前や過去の `verified:true` だけを根拠に削除しない。
+`recovery_required.cgroup` は生成名 `conc-数字` と、確保時に確認できたデバイス番号 `dev`・inode `ino`、失敗後の一致確認 `verified` を返す。保存できた場合は試行の非公開 `result.json` にも `cgroup_recovery` として残す。保存や封印に失敗した場合も、端末には保持した識別情報と `unverified_report` を返す。名前や過去の `verified:true` だけを根拠に削除しない。
 
 `tests/managed-recovery.sh` では実行中にゲスト内で対象のディレクトリを開き、管理プロセスの保持する実体と照合する。試験専用の空の子を作って回収を妨げ、失敗後に `cgroup.events` の `populated 0`、保持した実体と現在の `stat -Lc '%d:%i'`、子の同一性を再確認し、試験で作成した子・親の順に空ディレクトリだけを明示的に回収する。同名で別の実体に置き換わった場合は `verified:false` となり、自動削除しない。実体の未確認・入れ替わり・`children_unconfirmed` の場合は、名前から削除操作やシグナル送信をせず、専用ゲストごと破棄する。
 
