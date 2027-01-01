@@ -84,9 +84,11 @@ pub(super) fn events(
     let refused = case["audit"] == true
         && result.get("audit").is_some()
         && result["audit"]["outcome"] != "verified";
+    if refused || result["preparation_failed"] == true {
+        crate::scenario::verify_unlaunched(dir, result)?;
+    }
     if (recorded && !case["record"].is_object())
-        || ((refused || recorded || !case["termination"].is_null())
-            && present(&dir.join("execution.json"))?)
+        || ((recorded || !case["termination"].is_null()) && present(&dir.join("execution.json"))?)
     {
         return Err(super::invalid());
     }

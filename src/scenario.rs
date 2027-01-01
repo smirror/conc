@@ -295,6 +295,87 @@ fn claims_recording(result: &serde_json::Value) -> bool {
         .any(|key| result.get(*key).is_some())
 }
 
+/// A refusal is evidence of *no target*, not just permission to skip the
+/// normal checks. Neither a failed inspection nor a fresh digest can make
+/// target evidence consistent with that state. Check before projecting it.
+pub(crate) fn verify_unlaunched(dir: &Path, result: &serde_json::Value) -> io::Result<()> {
+    use crate::artifact::present;
+    if claims_recording(result)
+        || ["termination", "executed", "change_mismatches"]
+            .iter()
+            .any(|k| result.get(*k).is_some())
+        || ["changes", "contents"].iter().any(|k| {
+            result
+                .get(*k)
+                .is_some_and(|v| !v.as_object().is_some_and(|m| m.is_empty()))
+        })
+    {
+        return Err(invalid("target results without a launch"));
+    }
+    for name in [
+        "execution.json",
+        "observation.json",
+        "samples.json",
+        "trace.json",
+    ] {
+        if present(&dir.join(name))? {
+            return Err(invalid("target evidence without a launch"));
+        }
+    }
+    Ok(())
+}
+
+impl Case {
+    // Completed and diagnostic trials must agree about the launch boundary.
+    // A stopped supervisor may have produced no audit snapshot at all. That
+    // is an unconfirmed launch, never evidence of an audit refusal.
+    fn audit_refused(&self, dir: &Path, result: &serde_json::Value) -> io::Result<bool> {
+        use crate::artifact::{input, present};
+        if !self.audit {
+            if result.get("audit").is_some() || present(&dir.join("audit.json"))? {
+                return Err(invalid("unexpected audit"));
+            }
+            return Ok(false);
+        }
+        let Some(snapshot) = result.get("audit") else {
+            if result.get("trial_error").is_some() && result.get("exit").is_none() {
+                return Ok(false);
+            }
+            return Err(invalid("missing audit result"));
+        };
+        if *snapshot != crate::audit::snapshot(dir, &self.config)? {
+            return Err(invalid("inconsistent audit result"));
+        }
+        if snapshot["outcome"] == "verified" {
+            return Ok(false);
+        }
+        verify_unlaunched(dir, result)?;
+        if result["matched"] != false
+            || result.get("trial_error").is_some()
+            || !matches!(result["exit"].as_u64(), Some(124 | 125))
+            || input(&dir.join("stdout"))?.metadata()?.len() != 0
+        {
+            return Err(invalid("inconsistent blocked execution"));
+        }
+        Ok(true)
+    }
+
+    // Return whether the requested effect fired. Evidence must agree even
+    // when checking the branch diff itself failed and no verdict is usable.
+    fn verify_termination(&self, dir: &Path, result: &serde_json::Value) -> io::Result<bool> {
+        let observation = dir.join("observation.json");
+        match (self.termination, result.get("termination")) {
+            (None, None) if !crate::artifact::present(&observation)? => Ok(true),
+            (Some(effect), Some(evidence))
+                if *evidence == crate::artifact::read_json::<serde_json::Value>(&observation)? =>
+            {
+                effect.fired(evidence, u8::deserialize(&result["exit"])?)
+            }
+            _ => Err(invalid("missing or inconsistent termination evidence")),
+        }
+    }
+}
+
 /// Failed trials do not have a comparable verdict. Recheck the evidence
 /// they did collect without requiring streams from an unstarted supervisor.
 pub(crate) fn verify_diagnostic(
@@ -315,36 +396,28 @@ pub(crate) fn verify_diagnostic(
     {
         crate::report::Execution::verify(dir, result)?;
     }
-    if let Some(snapshot) = result.get("audit") {
-        if !case.audit || *snapshot != crate::audit::snapshot(dir, &case.config)? {
-            return Err(invalid("inconsistent diagnostic audit"));
-        }
-    } else if case.audit && result.get("trial_error").is_none() {
-        // A supervisor may stop before the audit runs. But a completed
-        // inspection (even an unsuccessful diff) must have its snapshot.
-        return Err(invalid("missing diagnostic audit"));
+    if case.audit_refused(dir, result)? {
+        return Ok(());
     }
-    if let Some(observed) = result.get("termination") {
-        let effect = case
-            .termination
-            .ok_or_else(|| invalid("unexpected diagnostic termination"))?;
-        if *observed != read_json::<Value>(&dir.join("observation.json"))? {
-            return Err(invalid("inconsistent diagnostic observation"));
+    if result.get("trial_error").is_some() {
+        // The supervisor could have stopped before finishing the evidence
+        // files. Do not promote an unconfirmed attempt into a target result.
+        if claims_recording(result)
+            || result.get("termination").is_some()
+            || result.get("executed").is_some()
+        {
+            return Err(invalid("target results without execution confirmation"));
         }
-        effect.fired(observed, u8::deserialize(&result["exit"])?)?;
+        return Ok(());
     }
-    let blocked = case.audit && result["audit"]["outcome"] != "verified";
-    if let Some(inputs) = case
-        .record
-        .as_ref()
-        .filter(|_| !blocked && result.get("trial_error").is_none())
-    {
+    case.verify_termination(dir, result)?;
+    if let Some(inputs) = &case.record {
         case.verify_rule(dir)?;
         if result["trace_sha256"] != digest(&dir.join("trace.json"))? {
             return Err(invalid("inconsistent diagnostic trace"));
         }
         case.verify_capture(dir, result, inputs)?;
-    } else if claims_recording(result) {
+    } else if claims_recording(result) || crate::artifact::present(&dir.join("trace.json"))? {
         return Err(invalid("unexpected recording"));
     }
     Ok(())
@@ -359,7 +432,7 @@ pub(crate) fn verify_result(
     origin: Option<&crate::provenance::Origin>,
     base: &mut crate::provenance::ReportBase,
 ) -> io::Result<()> {
-    use crate::artifact::{input, present};
+    use crate::artifact::present;
     use serde_json::Value;
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
@@ -383,39 +456,10 @@ pub(crate) fn verify_result(
     {
         changes.sort_by_key(Value::to_string);
     }
-    if case.audit && result["audit"] != crate::audit::snapshot(dir, &case.config)? {
-        return Err(invalid("inconsistent audit result"));
-    }
-    let blocked = case.audit && result["audit"]["outcome"] != "verified";
-    let observation = dir.join("observation.json");
-    if present(&observation)? != (!blocked && case.termination.is_some()) {
-        return Err(invalid("missing or unexpected termination evidence"));
-    }
-    if blocked {
-        if result["matched"] != false
-            || !matches!(result["exit"].as_u64(), Some(124 | 125))
-            || claims_recording(result)
-            || result.get("termination").is_some()
-            || result.get("change_mismatches").is_some()
-            || result["changes"] != serde_json::json!({})
-            || result["contents"] != serde_json::json!({})
-            || input(&dir.join("stdout"))?.metadata()?.len() != 0
-            || present(&dir.join("trace.json"))?
-        {
-            return Err(invalid("inconsistent blocked execution"));
-        }
+    if case.audit_refused(dir, result)? {
         return Ok(());
     }
-    let mut matched = true;
-    if let Some(effect) = case.termination {
-        let evidence: Value = serde_json::from_reader(input(&observation)?)?;
-        if evidence != result["termination"] {
-            return Err(invalid("inconsistent termination evidence"));
-        }
-        matched &= effect.fired(&evidence, u8::deserialize(&result["exit"])?)?;
-    } else if result.get("termination").is_some() {
-        return Err(invalid("unexpected termination evidence"));
-    }
+    let mut matched = case.verify_termination(dir, result)?;
     if let (Some(inputs), Some(n)) = (&case.record, expect.fired_count) {
         let recorded = case.verify_capture(dir, result, inputs)?;
         if !recorded.matches_diff(result) || !base.recording(recorded.initial) {

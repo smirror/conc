@@ -1,4 +1,7 @@
 //! Offline inspection and JSONL export of fixed scenario reports.
+#[path = "journal/audit.rs"]
+mod audit;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
