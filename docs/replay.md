@@ -4,7 +4,7 @@
 
 ## 試す
 
-Apple Silicon Mac の [VM ハーネス](../tests/vm.py)では `python3 tests/vm.py replay trials` で障害注入・記録再生と M7 の呼び出しを検査する。[準備スクリプト](../tests/replay-assets.py)は、ホストで Alpine 3.22 の `musl` と `musl-dev`（1.2.5-r13）の SHA-256 を確認し、Clang と Rust の `rust-lld` でビルドする。別の ISO 作成手順に組み込む場合は `python3 tests/replay-assets.py ISO_ROOT` で `ISO_ROOT/replay/` を新規作成する。ゲストにはコンパイラや Python は不要。
+Apple Silicon Mac の [VM ハーネス](../tests/vm.py)では `python3 tests/vm.py replay trials` で障害注入・記録再生と M7 の呼び出しを検査する。[準備スクリプト](../tests/replay-assets.py)は、ホストで Alpine 3.22 の `musl` と `musl-dev`（1.2.5-r14）の SHA-256 を確認し、Clang と Rust の `rust-lld` でビルドする。別の ISO 作成手順に組み込む場合は `python3 tests/replay-assets.py ISO_ROOT` で `ISO_ROOT/replay/` を新規作成する。ゲストにはコンパイラや Python は不要。
 
 ゲストでは `sh /tests/replay.sh /tera` が[一連の検査](../tests/replay.sh)を行う。次は個別に確認する例。実行ごとに書き込み可能な新品のコピーを使い、記録先には rootfs の外の新しいファイルを指定する。
 

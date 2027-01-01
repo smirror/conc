@@ -20,6 +20,7 @@ mod artifact;
 mod audit;
 #[cfg(target_os = "linux")]
 mod branch;
+mod check;
 #[cfg(target_os = "linux")]
 mod checkpoint;
 #[cfg(target_os = "linux")]
@@ -44,10 +45,13 @@ mod stream;
 #[cfg(target_os = "linux")]
 mod trials;
 #[cfg(target_os = "linux")]
+mod trusted;
+#[cfg(target_os = "linux")]
 mod wire;
 
 const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        tera run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
+       tera run [--report NEW_REPORT] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
        tera plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        tera verify ROOTFS --pid HOST_PID [--config FILE] [--json]
        tera record ROOTFS [--config FILE] [--audit NEW_FILE] TRACE --time SECONDS --random BYTE [--scenario FILE | --enospc N]
@@ -61,6 +65,8 @@ const USAGE: &str = "Usage: tera run ROOTFS [--config FILE] -- /absolute/command
        tera branch create [--copy] BASE WORKSPACE
        tera branch diff|discard WORKSPACE
        tera trials BASE REPORT_DIR
+       tera check REPORT [--profile standard|strict|lifecycle] [--skip CHECK]... [--srt FILE] [--plugin SPEC]
+       tera import REPORT --srt FILE
        tera inspect REPORT
        tera export REPORT --format jsonl
        tera scenario check SPEC
@@ -107,6 +113,7 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             println!("{USAGE}");
             return Ok(0);
         }
+        "check" | "import" => return check::cli(verb, args),
         "inspect" | "export" => {
             let root = args.next().filter(|s| !s.is_empty()).ok_or_else(usage)?;
             let jsonl = verb == "export";
@@ -192,6 +199,15 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             .into(),
         ..Run::default()
     };
+    #[cfg(target_os = "linux")]
+    if verb == "run"
+        && matches!(
+            request.rootfs.to_str(),
+            Some("--" | "--report" | "--profile" | "--skip" | "--plugin" | "--with-srt")
+        )
+    {
+        return scenario::managed(std::iter::once(request.rootfs.into_os_string()).chain(args));
+    }
     let mut pid = None;
     let mut json = false;
     loop {

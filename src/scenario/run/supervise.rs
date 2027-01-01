@@ -24,7 +24,25 @@ pub(super) fn prepare() -> io::Result<()> {
 
 // Do not remove a cgroup merely because its name resembles the supervisor's.
 // The trusted launcher holds the exact directory fd across clone and wait.
-pub(super) struct Recovery(PathBuf, File);
+pub(super) struct Recovery {
+    pid: i32,
+    path: PathBuf,
+    dir: File,
+}
+
+pub(super) struct Retained {
+    pub error: io::Error,
+    pub locator: serde_json::Value,
+}
+
+impl Retained {
+    fn unverified(pid: i32, error: io::Error) -> Self {
+        Self {
+            error,
+            locator: serde_json::json!({"name":format!("conc-{pid}"),"verified":false}),
+        }
+    }
+}
 
 impl Recovery {
     fn pin(parent: &std::path::Path, pid: i32, recording: bool) -> io::Result<Option<Self>> {
@@ -48,7 +66,7 @@ impl Recovery {
                 if fs::metadata(entry?.path())
                     .is_ok_and(|m| (m.dev(), m.ino()) == (id.dev(), id.ino()))
                 {
-                    return Ok(Some(Self(path, dir)));
+                    return Ok(Some(Self { pid, path, dir }));
                 }
             }
         }
@@ -57,22 +75,34 @@ impl Recovery {
         ))
     }
 
-    pub(super) fn remove(self) -> io::Result<()> {
-        let id = self.1.metadata()?;
-        let current = match fs::symlink_metadata(&self.0) {
+    pub(super) fn remove(self) -> Result<(), Retained> {
+        let id = self
+            .dir
+            .metadata()
+            .map_err(|e| Retained::unverified(self.pid, e))?;
+        let same = |m: &fs::Metadata| (m.dev(), m.ino()) == (id.dev(), id.ino());
+        let error = match self.path.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            other => other?,
+            Err(e) => e,
+            Ok(current) if !same(&current) => io::Error::other("supervisor cgroup replaced"),
+            Ok(_) => match fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            },
         };
-        if (current.dev(), current.ino()) != (id.dev(), id.ino()) {
-            return Err(io::Error::other("supervisor cgroup replaced"));
-        }
-        fs::remove_dir(self.0)
+        // Always describe the pin, never a replacement at the generated name.
+        let verified = self.path.symlink_metadata().as_ref().is_ok_and(same);
+        Err(Retained {
+            error,
+            locator: serde_json::json!({"name":format!("conc-{}",self.pid),
+                "dev":id.dev(),"ino":id.ino(),"verified":verified}),
+        })
     }
 }
 
 pub(super) struct Outcome {
     pub status: Result<i32, String>,
-    pub recovery: io::Result<Option<Recovery>>,
+    pub recovery: Result<Option<Recovery>, Retained>,
 }
 
 // Call only after every worker has joined. The coordinator has no unrelated
@@ -125,20 +155,40 @@ fn wait(
             if err.kind() != io::ErrorKind::Interrupted {
                 return Ok(Outcome {
                     status: Err(format!("supervisor wait: {err}")),
-                    recovery: Ok(pinned),
+                    recovery: match (pinned, parent) {
+                        (None, Some(_)) => Err(Retained::unverified(pid, err)),
+                        (proof, _) => Ok(proof),
+                    },
                 });
             }
         }
         // SAFETY: a nonzero si_pid identifies the child event returned above.
         if unsafe { info.si_pid() } == pid {
             if info.si_code == libc::CLD_EXITED {
-                let code = child
-                    .try_wait()?
-                    .and_then(|s| s.code())
-                    .ok_or_else(|| io::Error::other("missing supervisor exit"))?;
+                // WNOWAIT still reserves the PID. A very short trial may
+                // finish before the first pin. Only absence proves cleanup
+                // then; a matching name is never authority to remove it.
+                let recovery = match (pinned, parent.as_deref()) {
+                    (None, Some(dir)) => {
+                        match crate::artifact::present(&dir.join(format!("conc-{pid}"))) {
+                            Ok(false) => Ok(None),
+                            Ok(true) => {
+                                Err(io::Error::other("unverified supervisor cgroup remains"))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    (proof, _) => Ok(proof),
+                };
+                let status = match child.try_wait() {
+                    Ok(exit) => exit
+                        .and_then(|s| s.code())
+                        .ok_or_else(|| "missing supervisor exit".to_owned()),
+                    Err(err) => Err(format!("supervisor wait: {err}")),
+                };
                 return Ok(Outcome {
-                    status: Ok(code),
-                    recovery: Ok(pinned),
+                    status,
+                    recovery: recovery.map_err(|e| Retained::unverified(pid, e)),
                 });
             }
             if info.si_code == libc::CLD_STOPPED || info.si_code == libc::CLD_TRAPPED {
@@ -187,7 +237,7 @@ fn wait(
     }
     Ok(Outcome {
         status: Err(message),
-        recovery,
+        recovery: recovery.map_err(|e| Retained::unverified(pid, e)),
     })
 }
 
@@ -217,6 +267,33 @@ fn isolated_batch_recovery() -> io::Result<()> {
         Some(libc::ECHILD)
     );
     assert!(!super::sweep(false)?);
+    // Simulate a very short successful supervisor leaving a directory it
+    // never held open. Its name is not authority for us to delete it.
+    let parent = std::env::temp_dir().join(format!("tera-unpinned-{}", std::process::id()));
+    fs::create_dir(&parent)?;
+    let mut short = Command::new("/bin/sh");
+    short
+        .args(["-c", "mkdir \"$1/conc-$$\"", "test"])
+        .arg(&parent);
+    let outcome = wait(
+        &mut short,
+        Some(parent.clone()),
+        false,
+        Instant::now() + Duration::from_secs(3),
+    )?;
+    assert_eq!(outcome.status.unwrap(), 0);
+    let retained = outcome.recovery.err().expect("unverified cgroup");
+    let mut entries = fs::read_dir(&parent)?;
+    let entry = entries.next().unwrap()?;
+    let name = entry.file_name().into_string().unwrap();
+    assert!(name.starts_with("conc-"));
+    assert_eq!(
+        retained.locator,
+        serde_json::json!({"name":name,"verified":false})
+    );
+    assert!(entries.next().is_none());
+    fs::remove_dir(entry.path())?;
+    fs::remove_dir(parent)?;
     // Neither STOP nor cancellation is needed to enforce the outer clock.
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "read line"]).stdin(Stdio::piped());

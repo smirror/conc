@@ -11,7 +11,7 @@ import tarfile
 SOURCES = Path(__file__).resolve().parents[1] / 'fixtures/apps'
 ALPINE = 'https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/'
 PACKAGES = {
-    'musl-1.2.5-r13': 'd616c430bcbe0bf452b7f6ea2669f2cad14e85644a7599f4f495115d021742ef',
+    'musl-1.2.5-r14': 'de806fea5ac826f4afbdb66419b089bf449027efa11df442359d90d0f846df59',
     'python3-3.12.16-r0': 'd21dd05b578d14c84a735d66d8623e9454bdc18a1b3841815b37948ce3e2aa92',
     'nodejs-22.24.0-r0': '8964b07e17cb5ff49a5f95f1f582cccd02b085ef2f760949dcb543d4c2cb1e4d',
     'ada-libs-2.9.2-r4': '58147891c4ae32752fd81792dfec19c71b8d88661c4aa30db3f26600df33bb28',

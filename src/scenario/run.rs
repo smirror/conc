@@ -7,6 +7,8 @@ use crate::report::{Execution, TimedTrial, Trial};
 use crate::trials::{defer_signals, uninterrupted};
 #[cfg(test)]
 mod confirmation;
+mod managed;
+pub(crate) use managed::managed;
 mod supervise;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -80,6 +82,24 @@ fn launch(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Re
     Ok(Pending::Prepared(execute(&work, dir, case, replay)))
 }
 
+// Keep generated recovery data separate from private diagnostics. Managed
+// callers must never parse error text or echo paths from the report.
+#[derive(Debug)]
+struct CleanupFailure {
+    message: String,
+    cgroup: Option<Value>,
+    branch: bool,
+    children: bool,
+}
+
+impl std::fmt::Display for CleanupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CleanupFailure {}
+
 fn finish(
     pending: Pending,
     dir: &Path,
@@ -90,6 +110,7 @@ fn finish(
 ) -> io::Result<bool> {
     let work = dir.join(".branch");
     let mut cleanup_errors = Vec::new();
+    let mut cgroup = None;
     if let Err(err) = sweep {
         cleanup_errors.push(format!("batch recovery: {err}"));
     }
@@ -99,11 +120,12 @@ fn finish(
         Pending::Prepared(outcome) => outcome,
     };
     let result = outcome.and_then(|outcome| {
-        if let Err(err) = outcome
+        if let Err(retained) = outcome
             .recovery
             .and_then(|g| g.map_or(Ok(()), |g| g.remove()))
         {
-            cleanup_errors.push(format!("supervisor cgroup: {err}"));
+            cleanup_errors.push(format!("supervisor cgroup: {}", retained.error));
+            cgroup = Some(retained.locator);
         }
         let code = outcome.status.map_err(io::Error::other)?;
         if !cleanup_errors.is_empty() {
@@ -126,6 +148,7 @@ fn finish(
         let captured = j.capture(dir, &json!(case), &report);
         (j, captured)
     });
+    let before_branch = cleanup_errors.len();
     if !prepared {
         // Never discard a path we could not exclusively acquire. The only
         // confirmation of rollback is absence, including no dangling link.
@@ -162,6 +185,9 @@ fn finish(
             let detail = cleanup_errors.join("; ");
             message.push_str(&format!("; {detail}"));
             report["cleanup_error"] = detail.into();
+            if let Some(locator) = &cgroup {
+                report["cgroup_recovery"] = locator.clone();
+            }
         } else if prepared {
             message.push_str("; branch discarded");
         } else {
@@ -172,6 +198,14 @@ fn finish(
         }
         if let Err(err) = save(dir.join("result.json"), &report) {
             message.push_str(&format!("; saving result: {err}"));
+        }
+        if !cleanup_errors.is_empty() {
+            return Err(io::Error::other(CleanupFailure {
+                message,
+                cgroup,
+                branch: cleanup_errors.len() != before_branch,
+                children: sweep.is_err(),
+            }));
         }
         return Err(io::Error::other(message));
     }
@@ -458,28 +492,48 @@ fn sweep(failed: bool) -> io::Result<bool> {
 
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
+    let (summary, ok) = run_report(base, &suite, out, &mut None)?;
+    println!("{summary}");
+    Ok(u8::from(!ok))
+}
+
+// Remember ownership immediately after exclusive creation. Only then may a
+// failed managed run read a finalized prefix or point at retained resources.
+fn run_report(
+    base: &Path,
+    suite: &Suite,
+    destination: &str,
+    owned: &mut Option<PathBuf>,
+) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
     let origins =
         crate::provenance::origins(base, suite.cases.iter().map(|c| c.command[0].as_str()))?;
     defer_signals()?;
     supervise::prepare()?;
-    let out = new_report(base, out)?;
-    let mut journal = Journal::start(&out, total)?;
-    let result = run_suite(base, &suite, &out, &origins, &mut journal);
-    let sealed = journal.finish(&out, result.as_ref().ok().map(|(summary, _)| summary));
+    let out = owned.insert(new_report(base, destination)?);
+    let mut journal = Journal::start(out, total)?;
+    let result = run_suite(base, suite, out, &origins, &mut journal);
+    let sealed = journal.finish(out, result.as_ref().ok().map(|(summary, _)| summary));
     let (summary, ok) = match (result, sealed) {
         (Ok(summary), Ok(())) => summary,
-        (Err(primary), Err(extra)) => {
-            return Err(io::Error::other(format!(
-                "{primary}; saving run end: {extra}"
-            )))
+        (Err(mut primary), Err(extra)) => {
+            // A missing seal makes disk evidence unusable. Keep the original
+            // in-memory resource identity available to the managed caller.
+            let detail = format!("; saving run end: {extra}");
+            if let Some(failure) = primary
+                .get_mut()
+                .and_then(|e| e.downcast_mut::<CleanupFailure>())
+            {
+                failure.message.push_str(&detail);
+                return Err(primary);
+            }
+            return Err(io::Error::other(format!("{primary}{detail}")));
         }
         (Err(err), _) | (_, Err(err)) => return Err(err),
     };
     // Preserve summary.json as the final completion marker for existing readers.
     save(out.join("summary.json"), &summary)?;
-    println!("{summary}");
-    Ok(u8::from(!ok))
+    Ok((summary, ok))
 }
 
 fn run_suite(

@@ -1,0 +1,325 @@
+//! Opt-in one-shot runs. The initial mapping belongs to the operator, not
+//! the working tree. All application execution goes through run_report.
+use super::{run_report, Case, Suite};
+use crate::{artifact, check, journal, plan::Config, trusted};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsString,
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    format_version: u8,
+    base: PathBuf,
+    reports: PathBuf,
+    #[serde(deserialize_with = "programs")]
+    programs: BTreeMap<String, String>,
+    config: Config,
+    network: Network,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Network {
+    external: bool,
+    loopback: bool,
+}
+
+// Refuse ambiguous bindings rather than silently choosing the last entry.
+fn programs<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    struct Names;
+    impl<'de> serde::de::Visitor<'de> for Names {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique program names")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut names = BTreeMap::new();
+            while let Some((name, path)) = map.next_entry::<String, String>()? {
+                if name.is_empty()
+                    || name.starts_with('-')
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    || names.insert(name, path).is_some()
+                {
+                    return Err(serde::de::Error::custom("invalid program binding"));
+                }
+            }
+            Ok(names)
+        }
+    }
+    d.deserialize_map(Names)
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "managed run refused: check TERA_MANAGED, program, limits, network and report destination",
+    )
+}
+
+impl Settings {
+    fn load() -> io::Result<Self> {
+        let path = PathBuf::from(env::var_os("TERA_MANAGED").ok_or_else(invalid)?);
+        let mut bytes = Vec::new();
+        trusted::file(&path)?.take(65537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 {
+            return Err(invalid());
+        }
+        let raw: Value = serde_json::from_slice(&bytes)?;
+        if !raw["network"].is_object()
+            || !raw["config"]["access"].is_object()
+            || !raw["config"]["limits"].is_object()
+        {
+            return Err(invalid());
+        }
+        let mut settings: Self = serde_json::from_slice(&bytes)?;
+        // Only the two explicit network switches select the topology. Never
+        // inherit a host route, even when the off-loopback fixture is enabled.
+        if raw["config"]["access"].get("synthetic_peer").is_some() {
+            return Err(invalid());
+        }
+        let config = &mut settings.config;
+        config.access.as_mut().ok_or_else(invalid)?.synthetic_peer = settings.network.external;
+        if settings.format_version != 1
+            || settings.network.loopback != config.service.is_some()
+            || config.limits.controls().count() != 3
+            || config.limits.parent.is_some()
+            || settings.base.starts_with(&settings.reports)
+            || settings.reports.starts_with(&settings.base)
+            || path.starts_with(&settings.base)
+            || path.starts_with(&settings.reports)
+        {
+            return Err(invalid());
+        }
+        for dir in [&settings.base, &settings.reports] {
+            trusted::parents(dir)?;
+            trusted::directory(dir)?;
+            if dir.parent().is_none() || dir.metadata()?.mode() & 0o022 != 0 {
+                return Err(invalid());
+            }
+        }
+        if settings.reports.metadata()?.mode() & 0o077 != 0 {
+            return Err(invalid());
+        }
+        Ok(settings)
+    }
+
+    fn executable(&self, program: &str) -> io::Result<()> {
+        let relative = program.strip_prefix('/').ok_or_else(invalid)?;
+        if relative
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(invalid());
+        }
+        let path = self.base.join(relative);
+        if trusted::file(&path)?.metadata()?.mode() & 0o111 == 0 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+struct Request {
+    base: PathBuf,
+    destination: PathBuf,
+    automatic: bool,
+    suite: Suite,
+    checks: check::Options,
+    srt: bool,
+}
+
+impl Request {
+    fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
+        let mut report = None;
+        let mut checks = Vec::new();
+        let mut srt = false;
+        loop {
+            let flag = args.next().ok_or_else(invalid)?;
+            let mut value = || {
+                args.next()
+                    .filter(|v| !v.is_empty() && !v.as_encoded_bytes().starts_with(b"--"))
+                    .ok_or_else(invalid)
+            };
+            match flag.to_str() {
+                Some("--") => break,
+                Some("--with-srt") if !srt => srt = true,
+                Some("--report") if report.is_none() => report = Some(PathBuf::from(value()?)),
+                Some("--profile" | "--skip" | "--plugin") => {
+                    checks.push(flag);
+                    checks.push(value()?);
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        // An SRT prerequisite probe is not a target run. Never silently
+        // acknowledge (or launch) user checks against the probe instead.
+        if srt && !checks.is_empty() {
+            return Err(invalid());
+        }
+        let checks = check::Options::parse(checks.into_iter())?;
+        let settings = Settings::load()?;
+        let alias = args.next().ok_or_else(invalid)?;
+        let program = settings
+            .programs
+            .get(alias.to_str().ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        settings.executable(program)?;
+        let mut command = vec![program.clone()];
+        for arg in args {
+            command.push(arg.into_string().map_err(|_| invalid())?);
+        }
+        if srt {
+            // Test the real nested runtime before allowing any user command.
+            // No argument, path or payload from the workload enters the shell.
+            settings.executable("/usr/bin/srt")?;
+            trusted::file(&settings.base.join("etc/tera-srt.json"))?;
+            command = [
+                "/usr/bin/srt",
+                "--settings",
+                "/etc/tera-srt.json",
+                "-c",
+                "printf TERA_SRT_READY",
+            ]
+            .map(String::from)
+            .to_vec();
+        }
+        let case: Case = serde_json::from_value(
+            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"expect":{"exit":0}}),
+        )?;
+        case.validate()?;
+        let automatic = report.is_none();
+        let destination = if let Some(path) = report {
+            let parent = std::path::absolute(&path)?
+                .parent()
+                .ok_or_else(invalid)?
+                .canonicalize()?;
+            if parent != settings.reports {
+                return Err(invalid());
+            }
+            parent.join(path.file_name().ok_or_else(invalid)?)
+        } else {
+            let mut nonce = [0u8; 16];
+            File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+            settings
+                .reports
+                .join(format!("run-{}", artifact::hex(&nonce)))
+        };
+        Ok(Self {
+            base: settings.base,
+            destination,
+            automatic,
+            suite: Suite {
+                cases: vec![case],
+                count: 1,
+                parallel: 1,
+            },
+            checks,
+            srt,
+        })
+    }
+}
+
+pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
+    let request = Request::parse(args).map_err(|_| invalid())?;
+    let destination = request.destination.to_str().ok_or_else(invalid)?;
+    let mut owned = None;
+    let run = run_report(&request.base, &request.suite, destination, &mut owned);
+    let root = owned.ok_or_else(|| io::Error::other("managed run: cannot prepare new report"))?;
+    let mut result = json!({"format_version":1,"complete":false,"status":"ERROR"});
+    if request.automatic {
+        // Only our own generated identifier may be printed, never a path
+        // supplied in the settings or on the command line.
+        result["report_name"] = json!(root.file_name().and_then(|s| s.to_str()));
+    }
+    let failure = run
+        .as_ref()
+        .err()
+        .and_then(io::Error::get_ref)
+        .and_then(|err| err.downcast_ref::<super::CleanupFailure>());
+    let branch = root.join("0001/.branch");
+    let absent = matches!(artifact::present(&branch), Ok(false));
+    let branch_pending = !absent || failure.is_some_and(|f| f.branch);
+    if branch_pending || failure.is_some() {
+        let resource = if branch_pending { "branch" } else { "cgroup" };
+        let mut recovery = json!({"trial_id":"0001","resource":resource});
+        if let Some(failure) = failure {
+            if let Some(locator) = &failure.cgroup {
+                recovery["cgroup"] = locator.clone();
+            }
+            if failure.children {
+                recovery["children_unconfirmed"] = true.into();
+            }
+        }
+        result["recovery_required"] = recovery;
+    }
+    if request.srt {
+        result["subject"] = "srt_preflight".into();
+        result["target_started"] = false.into();
+    }
+    let Ok(view) = journal::evidence(&root) else {
+        result["error"] = "unverified_report".into();
+        println!("{result}");
+        return Ok(1);
+    };
+    result["run_id"] = view["run_id"].clone();
+    result["complete"] = view["complete"].clone();
+    if view["events"].as_array().is_some_and(|events| {
+        events
+            .iter()
+            .any(|e| e["stage"] == "cleanup" && e["outcome"] != "ok")
+    }) && result.get("recovery_required").is_none()
+    {
+        // An inconsistent receipt is not authority to name or remove anything.
+        result["error"] = "unverified_recovery".into();
+        println!("{result}");
+        return Ok(1);
+    }
+    if request.srt {
+        // The tested nested runtime cannot establish a sandbox with the
+        // mandatory nodev and socket policies. Even a future CLI returning
+        // zero is not an enforcement receipt. Never fall back to bare exec.
+        result["srt"] = match run {
+            Ok((_, false)) => "probe_failed",
+            Ok((_, true)) => "enforcement_unconfirmed",
+            Err(_) => "probe_incomplete",
+        }
+        .into();
+        result["probe_events"] = view["events"].clone();
+    } else {
+        // Do not start a new checker supervisor while recovery is pending.
+        if result.get("recovery_required").is_none() {
+            let policy = check::evaluate(&root, &view, &request.checks)?;
+            result["status"] = match run {
+                Ok((_, true)) => policy["status"].clone(),
+                Ok((_, false)) => "FAIL".into(),
+                Err(_) => "ERROR".into(),
+            };
+            result["policy"] = policy;
+        }
+        result["events"] = view["events"].clone();
+    }
+    // Signals stay blocked until cleanup. A cancellation can arrive while
+    // rechecking the sealed report or running the selected checks.
+    if crate::trials::uninterrupted().is_err() {
+        result["interrupted"] = true.into();
+        result["status"] = "ERROR".into();
+    }
+    println!("{result}");
+    Ok(u8::from(
+        result["status"] != "PASS" || crate::trials::uninterrupted().is_err(),
+    ))
+}
