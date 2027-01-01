@@ -1,6 +1,6 @@
 //! Bounded, single-threaded sampling as part of the existing child wait loop.
 use super::{group::Group, verify::ceiling};
-use crate::{compare::limits::Reading, plan::Limits, report::SAMPLE_CAP};
+use crate::{behavior::Resources, compare::limits::Reading, plan::Limits, report::SAMPLE_CAP};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -47,6 +47,7 @@ impl Window {
 struct Sources<'a> {
     group: Option<&'a Group>,
     limits: &'a Limits,
+    behavior: bool,
 }
 
 pub(super) struct Sampler<'a> {
@@ -60,11 +61,49 @@ fn field(text: &str, prefix: &str) -> Option<u64> {
         .find_map(|line| line.strip_prefix(prefix)?.trim().parse().ok())
 }
 
+// A terminal leader status alone doesn't establish that descendants have
+// finished. cgroup.events covers the whole subtree, as do the counters.
+pub(super) fn resources(group: Option<&Group>, sampler: Option<&Sampler<'_>>) -> Resources {
+    let mut result = Resources::default();
+    let Some(group) = group else {
+        return result;
+    };
+    if let Some(sampler) = sampler.filter(|s| s.window.next.is_some()) {
+        if let Some(max) = sampled_max(sampler.samples.iter().map(|s| s.memory_bytes)) {
+            result.sampled_max_bytes = Some(max);
+            result.sample_count = sampler.samples.len() as u32; // bounded by SAMPLE_CAP
+        }
+    }
+    if group
+        .counter("cgroup.events")
+        .and_then(|s| field(&s, "populated "))
+        == Some(0)
+    {
+        result.cpu_total_us = group
+            .counter("cpu.stat")
+            .and_then(|s| field(&s, "usage_usec "));
+        result.memory_peak_bytes = group
+            .counter("memory.peak")
+            .and_then(|s| s.trim().parse().ok());
+    }
+    result
+}
+
+// Don't silently discard failed memory reads or add a terminal sample.
+fn sampled_max(mut samples: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    let first = samples.next()??;
+    samples.try_fold(first, |max, sample| Some(max.max(sample?)))
+}
+
 impl<'a> Sampler<'a> {
-    pub fn new(group: Option<&'a Group>, limits: &'a Limits) -> Self {
+    pub fn new(group: Option<&'a Group>, limits: &'a Limits, behavior: bool) -> Self {
         let start = Instant::now();
         Self {
-            sources: Sources { group, limits },
+            sources: Sources {
+                group,
+                limits,
+                behavior,
+            },
             window: Window {
                 start,
                 next: Some(start),
@@ -89,7 +128,14 @@ impl<'a> Sampler<'a> {
 
 impl Sources<'_> {
     fn capture(&self, pid: libc::pid_t, start: Instant) -> Sample {
-        let read = |key: &str| fs::read_to_string(self.group?.0.join(key)).ok();
+        let read = |key: &str| {
+            let group = self.group?;
+            if self.behavior {
+                group.counter(key)
+            } else {
+                fs::read_to_string(group.0.join(key)).ok()
+            }
+        };
         let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
         // Follow the same hierarchy and CPU normalization as the launch
         // audit. Do not export host paths or confuse a read error with max.
@@ -114,6 +160,17 @@ impl Sources<'_> {
                 .collect(),
         }
     }
+}
+
+#[test]
+fn sampled_max_requires_real_memory_readings() {
+    assert_eq!(sampled_max([].into_iter()), None);
+    assert_eq!(sampled_max([Some(0)].into_iter()), Some(0));
+    assert_eq!(
+        sampled_max([Some(3), Some(8), Some(5)].into_iter()),
+        Some(8)
+    );
+    assert_eq!(sampled_max([Some(3), None, Some(5)].into_iter()), None);
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{FromRawFd, IntoRawFd};
@@ -90,17 +91,67 @@ fn replace_fd() {
     assert_eq!(unsafe { connect(fd, addr.as_ptr(), 16) }, 0);
 }
 
+fn files() {
+    assert_eq!(
+        fs::read("/input/private-reference").unwrap(),
+        b"private-input-value"
+    );
+    let denied = File::open("/private-outside").unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(13)); // Linux EACCES
+    let missing = File::open("/input/private-missing").unwrap_err();
+    assert_eq!(missing.kind(), ErrorKind::NotFound);
+
+    let transient = "/out/private-transient";
+    let mut output = File::options();
+    output.write(true).create_new(true);
+    output
+        .open(transient)
+        .unwrap()
+        .write_all(b"private-transient-value")
+        .unwrap();
+    fs::remove_file(transient).unwrap();
+    output
+        .open("/out/private-retained")
+        .unwrap()
+        .write_all(b"private-retained-value")
+        .unwrap();
+
+    // A short burst may be missed by the periodic sampler. It must still
+    // count toward the kernel high water mark, independent of timer phase.
+    let burst = vec![0x6bu8; 6 * 1024 * 1024];
+    std::hint::black_box(&burst);
+    drop(burst);
+    let pages = vec![0x5au8; 2 * 1024 * 1024];
+    std::hint::black_box(&pages);
+    thread::sleep(Duration::from_millis(200));
+    std::hint::black_box(&pages);
+}
+
 fn flood() {
     let stop = Instant::now() + Duration::from_secs(4);
     println!("active");
+    // Exercise the syscall wait loop without consuming the separate file
+    // event budget; the loss case already exercises that cap.
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
     while Instant::now() < stop {
-        std::fs::metadata("/bin/probe").unwrap();
+        // SAFETY: getppid takes no arguments and returns a scalar.
+        std::hint::black_box(unsafe { getppid() });
     }
 }
 
 fn main() {
     match std::env::args().nth(1).unwrap().as_str() {
         "quiet" => println!("private-output"),
+        "files" => files(),
+        "relative" => {
+            std::env::set_current_dir("/input").unwrap();
+            assert_eq!(
+                fs::read("private-reference").unwrap(),
+                b"private-input-value"
+            );
+        }
         "exec-blocked" => {
             use std::os::fd::AsRawFd;
             use std::os::unix::process::CommandExt;

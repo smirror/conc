@@ -17,7 +17,20 @@ labels!(Gap {
     Unsupported,
     Interrupted,
     Truncated,
-    Lineage
+    Lineage,
+    Path
+});
+labels!(FileAction {
+    Read,
+    Write,
+    ReadWrite,
+    Create,
+    Inspect,
+    Remove,
+    RenameFrom,
+    RenameTo,
+    MakeDirectory,
+    Truncate
 });
 labels!(Family { Ipv4, Ipv6 });
 labels!(Protocol { Tcp, Udp, Unknown });
@@ -62,6 +75,12 @@ pub(crate) enum Event {
         code: Option<u8>,
         signal: Option<u8>,
     },
+    File {
+        actor: u32,
+        action: FileAction,
+        path_id: Option<String>,
+        outcome: ResultKind,
+    },
     Network {
         actor: u32,
         action: Action,
@@ -74,10 +93,23 @@ pub(crate) enum Event {
     },
 }
 
+/// Terminal cgroup counters are independent of the periodic sampler. Missing
+/// measurements stay null, including on a raw launch without resource limits.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Resources {
+    pub(crate) cpu_total_us: Option<u64>,
+    pub(crate) memory_peak_bytes: Option<u64>,
+    pub(crate) sampled_max_bytes: Option<u64>,
+    pub(crate) sample_count: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Report {
     format_version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resources: Option<Resources>,
     gaps: BTreeSet<Gap>,
     pub(crate) events: Vec<Event>,
 }
@@ -86,7 +118,8 @@ impl Report {
     #[cfg(target_os = "linux")]
     pub(crate) fn new() -> Self {
         Self {
-            format_version: 1,
+            format_version: 2,
+            resources: None,
             gaps: BTreeSet::new(),
             events: Vec::new(),
         }
@@ -106,14 +139,39 @@ impl Report {
         }
     }
 
+    pub(crate) fn version(&self) -> u8 {
+        self.format_version
+    }
+
     pub(crate) fn complete(&self) -> bool {
         self.gaps.is_empty()
+            && (self.format_version == 1
+                || self.resources.as_ref().is_some_and(|r| {
+                    r.cpu_total_us.is_some()
+                        && r.memory_peak_bytes.is_some()
+                        && r.sampled_max_bytes.is_some()
+                }))
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
         let invalid = || io::Error::other("invalid behavior record");
-        if self.format_version != 1
-            || self.events.len() > LIMIT
+        match (self.format_version, &self.resources) {
+            (1, None) if !self.gaps.contains(&Gap::Path) => (),
+            (2, Some(r)) => {
+                let impossible = r
+                    .sampled_max_bytes
+                    .zip(r.memory_peak_bytes)
+                    .is_some_and(|(value, peak)| value > peak);
+                if impossible
+                    || r.sample_count as usize > crate::report::SAMPLE_CAP
+                    || (r.sample_count != 0) != r.sampled_max_bytes.is_some()
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        if self.events.len() > LIMIT
             || !matches!(self.events.first(), Some(Event::Exec { actor: 1 }))
         {
             return Err(invalid());
@@ -135,6 +193,20 @@ impl Report {
                 } => {
                     actors.remove(&actor)
                         && matches!((code, signal), (Some(_), None) | (None, Some(1..=64)))
+                }
+                Event::File {
+                    actor,
+                    ref path_id,
+                    outcome,
+                    ..
+                } => {
+                    self.format_version == 2
+                        && actors.contains(&actor)
+                        && outcome != ResultKind::Pending
+                        && match path_id {
+                            Some(id) => crate::artifact::valid_digest(id),
+                            None => self.gaps.contains(&Gap::Path),
+                        }
                 }
                 Event::Network {
                     actor,
@@ -178,7 +250,7 @@ impl Report {
                 return Err(invalid());
             }
         }
-        if self.complete() && !actors.is_empty() {
+        if self.gaps.is_empty() && !actors.is_empty() {
             return Err(invalid());
         }
         Ok(())
@@ -190,6 +262,30 @@ pub(crate) fn cli(root: &Path) -> io::Result<u8> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid behavior evidence"))?;
     println!("{value}");
     Ok(u8::from(value["complete"] != true))
+}
+
+#[test]
+fn kernel_peak_is_not_a_substitute_for_sampling() {
+    let mut report: Report = serde_json::from_str(
+        r#"{"format_version":2,"gaps":[],"resources":{"cpu_total_us":10,"memory_peak_bytes":40,"sample_count":0},"events":[{"kind":"exec","actor":1},{"kind":"exit","actor":1,"code":0,"signal":null}]}"#,
+    ).unwrap();
+    assert!(report.validate().is_ok() && !report.complete());
+    report.resources.as_mut().unwrap().sample_count = 1;
+    assert!(report.validate().is_err());
+    report.resources.as_mut().unwrap().sampled_max_bytes = Some(41);
+    assert!(report.validate().is_err());
+    report.resources.as_mut().unwrap().sampled_max_bytes = Some(17);
+    assert!(report.validate().is_ok() && report.complete());
+    report.events.insert(
+        1,
+        Event::File {
+            actor: 1,
+            action: FileAction::Read,
+            path_id: Some("/not-an-id".into()),
+            outcome: ResultKind::Ok,
+        },
+    );
+    assert!(report.validate().is_err());
 }
 
 #[test]

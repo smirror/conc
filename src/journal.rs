@@ -124,7 +124,7 @@ impl Header {
 // A legacy summary can prove its own verdict, not journal identity or cleanup.
 fn legacy(
     root: &Path,
-    collect: &mut impl FnMut(&str, Option<crate::behavior::Report>),
+    collect: &mut impl FnMut(&str, Option<crate::behavior::Report>, &Value),
 ) -> io::Result<View> {
     let mut rows = Vec::new();
     for (index, (case, result)) in crate::compare::journal_trials(root)?
@@ -140,7 +140,7 @@ fn legacy(
         {
             return Err(invalid());
         }
-        collect(&id, None);
+        collect(&id, None, &result);
         rows.extend(events(&dir, None, index, &case, &result, Outcome::Unknown)?);
     }
     Ok(View {
@@ -152,12 +152,31 @@ fn legacy(
 }
 
 fn read(root: &Path) -> io::Result<View> {
-    read_with_activity(root, |_, _| {})
+    read_with_activity(root, |_, _, _| {})
+}
+
+// Hash exactly the input consumed by serde, including trailing whitespace.
+fn sealed_result<T: serde::de::DeserializeOwned>(path: &Path, expected: &str) -> io::Result<T> {
+    use sha2::{Digest, Sha256};
+    struct Reader(std::fs::File, Sha256);
+    impl io::Read for Reader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.update(&buf[..n]);
+            Ok(n)
+        }
+    }
+    let mut reader = Reader(crate::artifact::input(path)?, Sha256::new());
+    let result = serde_json::from_reader(io::BufReader::new(&mut reader))?;
+    if crate::artifact::hex(&reader.1.finalize()) != expected {
+        return Err(invalid());
+    }
+    Ok(result)
 }
 
 fn read_with_activity(
     root: &Path,
-    mut collect: impl FnMut(&str, Option<crate::behavior::Report>),
+    mut collect: impl FnMut(&str, Option<crate::behavior::Report>, &Value),
 ) -> io::Result<View> {
     if !root.symlink_metadata()?.is_dir() {
         return Err(invalid());
@@ -191,17 +210,33 @@ fn read_with_activity(
         let saved: Value = store::load(&path)?;
         if receipt.events_sha256 != digest(&path)?
             || receipt.case_sha256 != digest(&dir.join("case.json"))?
-            || receipt.result_sha256 != digest(&dir.join("result.json"))?
         {
             return Err(invalid());
         }
+        let result_path = dir.join("result.json");
         let (mut case, mut result) = if let Some(iter) = &mut completed {
-            iter.next().ok_or_else(invalid)?
+            let pair = iter.next().ok_or_else(invalid)?;
+            if receipt.behavior_sha256.is_some() {
+                // Comparison validated the diff in a separate pass. Bind that
+                // exact map to the bytes hashed for this receipt as well.
+                #[derive(Deserialize)]
+                struct Diff {
+                    #[serde(default)]
+                    changes: Value,
+                }
+                let sealed: Diff = sealed_result(&result_path, &receipt.result_sha256)?;
+                if sealed.changes != pair.1["changes"] {
+                    return Err(invalid());
+                }
+            } else if receipt.result_sha256 != digest(&result_path)? {
+                return Err(invalid());
+            }
+            pair
         } else {
             // Failed batches have no comparable summary. They may still
             // contain a finalized prefix, including earlier successful peers.
             let case: Value = read_json(&dir.join("case.json"))?;
-            let result: Value = read_json(&dir.join("result.json"))?;
+            let result: Value = sealed_result(&result_path, &receipt.result_sha256)?;
             let diagnostic = result
                 .get("trial_error")
                 .or_else(|| result.get("inspection_error"));
@@ -270,7 +305,7 @@ fn read_with_activity(
         if hash != receipt.behavior_sha256 {
             return Err(invalid());
         }
-        collect(&receipt.trial_id, report);
+        collect(&receipt.trial_id, report, &result);
         rows.extend(expected);
     }
     Ok(View {
