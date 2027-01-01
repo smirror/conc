@@ -41,6 +41,7 @@ cargo build --locked
 | 同じ実行で、正常系と障害系の結果はどう違ったか | `terra scenario diff REPORT 0001 0002` |
 | 変更前後で、どの試行の結果が変わったか | `terra scenario compare BEFORE AFTER` |
 | 以前は合格した試行が新たに失敗したか | `terra scenario compare --regressions-only BEFORE AFTER` |
+| 同じ条件で何を試みたか、拒否が継続していないか | [`terra scenario compare --behavior BEFORE AFTER`](docs/behavior.md#保存した振る舞いを比較する) |
 
 `compare` は macOS でも利用できます。アプリを再実行せず、完成したレポートを読み取ります。名前付きのケースは並べ替えても同じ名前と反復番号で比較します。実効上限が変わったときは `environment_changed`、監査で確認できない項目が生じたときは `audit_unknown` とし、アプリの回帰と区別します。[判定・終了値と CI での使い方](docs/scenarios.md#m16--実行前後のレポートを比較する)
 

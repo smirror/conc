@@ -15,6 +15,25 @@ pub(crate) struct Origin {
     runtime_sha256: String,
     pub(crate) application_sha256: Option<String>,
     inputs_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    behavior: Option<BehaviorIdentity>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct BehaviorIdentity {
+    version: u8,
+    model: Model,
+    inputs_sha256: String,
+    initial_state_sha256: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Model {
+    Absent {},
+    Unknown {},
+    Regular { sha256: String },
 }
 
 impl Origin {
@@ -26,6 +45,12 @@ impl Origin {
             && valid_digest(&self.runtime_sha256)
             && valid_digest(&self.inputs_sha256)
             && self.application_sha256.as_deref().is_none_or(valid_digest)
+            && self.behavior.as_ref().is_none_or(|id| {
+                id.version == 1
+                    && valid_digest(&id.inputs_sha256)
+                    && valid_digest(&id.initial_state_sha256)
+                    && !matches!(&id.model, Model::Regular { sha256 } if !valid_digest(sha256))
+            })
     }
 
     fn same_platform(&self, next: &Self) -> bool {
@@ -34,6 +59,37 @@ impl Origin {
 
     fn same_runtime(&self, next: &Self) -> bool {
         self.runtime == next.runtime && self.runtime_sha256 == next.runtime_sha256
+    }
+
+    pub fn behavior_changes(&self, other: &Self) -> Option<Vec<&'static str>> {
+        let (a, b) = (self.behavior.as_ref()?, other.behavior.as_ref()?);
+        let (app, next_app) = (
+            self.application_sha256.as_ref()?,
+            other.application_sha256.as_ref()?,
+        );
+        if matches!(a.model, Model::Unknown {}) || matches!(b.model, Model::Unknown {}) {
+            return None;
+        }
+        let mut changes = Vec::new();
+        if !self.same_platform(other) {
+            changes.push("platform");
+        }
+        if !self.same_runtime(other) {
+            changes.push("runtime");
+        }
+        if app != next_app {
+            changes.push("application");
+        }
+        if a.model != b.model {
+            changes.push("model");
+        }
+        if a.inputs_sha256 != b.inputs_sha256 {
+            changes.push("inputs");
+        }
+        if a.initial_state_sha256 != b.initial_state_sha256 {
+            changes.push("initial_state");
+        }
+        Some(changes)
     }
 
     pub fn changes(&self, next: &Self) -> Vec<&'static str> {
@@ -71,6 +127,15 @@ impl ReportBase {
         if let Some(first) = self.commands.values().next() {
             if !first.same_platform(origin) || !first.same_runtime(origin) {
                 return false;
+            }
+            match (&first.behavior, &origin.behavior) {
+                (None, None) => (),
+                (Some(a), Some(b))
+                    if a.model == b.model && a.initial_state_sha256 == b.initial_state_sha256 =>
+                {
+                    ()
+                }
+                _ => return false,
             }
         }
         self.commands.insert(path.to_owned(), origin.clone());
@@ -151,7 +216,7 @@ impl InputEvidence {
 
 #[cfg(target_os = "linux")]
 mod capture {
-    use super::Origin;
+    use super::{BehaviorIdentity, Model, Origin};
     use crate::artifact::digest;
     use sha2::{Digest, Sha256};
     use std::{
@@ -189,12 +254,28 @@ mod capture {
         Ok(())
     }
 
+    fn hash_entry(hash: &mut Sha256, path: &Path, mode: u32, data: &[u8]) {
+        hash.update(mode.to_be_bytes());
+        for field in [path.as_os_str().as_encoded_bytes(), data] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field);
+        }
+    }
+
     pub(crate) fn origins<'a>(
         base: &Path,
         commands: impl Iterator<Item = &'a str>,
+        behavior: bool,
+        writes: impl Iterator<Item = &'a PathBuf>,
     ) -> io::Result<Vec<Origin>> {
         let mut entries = BTreeMap::new();
         walk(base, base, &mut entries)?;
+        // Use one partition for the entire suite, including repeated commands
+        // with different access grants or behavior settings.
+        let mut writable = vec![Path::new("out")];
+        if behavior {
+            writable.extend(writes.filter_map(|p| p.strip_prefix("/").ok()));
+        }
         let runtime = digest(&std::env::current_exe()?)?;
         let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")?;
         let mut cache = BTreeMap::new();
@@ -206,15 +287,45 @@ mod capture {
                         let app = Path::new(cmd).strip_prefix("/").unwrap();
                         let mut inputs = Sha256::new();
                         let mut application = None;
+                        let mut remaining = Sha256::new();
+                        let mut seed = Sha256::new();
+                        let mut model = Model::Absent {};
                         for (path, (mode, data)) in &entries {
-                            if path == app && mode & libc::S_IFMT == libc::S_IFREG {
+                            let regular = mode & libc::S_IFMT == libc::S_IFREG;
+                            let executable = path == app && regular;
+                            if executable {
                                 application = String::from_utf8(data.clone()).ok();
+                            } else {
+                                hash_entry(&mut inputs, path, *mode, data);
+                            }
+                            if !behavior {
                                 continue;
                             }
-                            inputs.update(mode.to_be_bytes());
-                            for field in [path.as_os_str().as_encoded_bytes(), data.as_slice()] {
-                                inputs.update((field.len() as u64).to_be_bytes());
-                                inputs.update(field);
+                            let is_model = path == Path::new("input/model.bin");
+                            if is_model {
+                                model = if regular {
+                                    Model::Regular {
+                                        sha256: String::from_utf8(data.clone()).unwrap(),
+                                    }
+                                } else {
+                                    Model::Unknown {}
+                                };
+                            } else if path == Path::new("input")
+                                && mode & libc::S_IFMT != libc::S_IFDIR
+                            {
+                                // A link in the parent cannot establish absence either.
+                                model = Model::Unknown {};
+                            }
+                            // Keep path and mode even when bytes have a dedicated ID.
+                            if writable.iter().any(|dir| path.starts_with(dir)) && !is_model {
+                                hash_entry(&mut seed, path, *mode, data);
+                            } else {
+                                hash_entry(
+                                    &mut remaining,
+                                    path,
+                                    *mode,
+                                    if executable || is_model { &[] } else { data },
+                                );
                             }
                         }
                         Origin {
@@ -225,6 +336,12 @@ mod capture {
                             runtime_sha256: runtime.clone(),
                             application_sha256: application,
                             inputs_sha256: crate::artifact::hex(&inputs.finalize()),
+                            behavior: behavior.then(|| BehaviorIdentity {
+                                version: 1,
+                                model,
+                                inputs_sha256: crate::artifact::hex(&remaining.finalize()),
+                                initial_state_sha256: crate::artifact::hex(&seed.finalize()),
+                            }),
                         }
                     })
                     .clone()
@@ -234,3 +351,73 @@ mod capture {
 }
 #[cfg(target_os = "linux")]
 pub(crate) use capture::origins;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn behavior_needs_valid_complete_evidence() {
+        let hash = "a".repeat(64);
+        let mut raw = json!({"os":"linux", "architecture":"x", "kernel":"k", "runtime":"r",
+            "runtime_sha256":hash, "application_sha256":hash, "inputs_sha256":hash});
+        let legacy: Origin = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), raw);
+        raw["behavior"] = json!({"version":1, "model":{"kind":"absent"},
+            "inputs_sha256":hash, "initial_state_sha256":hash});
+        let known: Origin = serde_json::from_value(raw.clone()).unwrap();
+        assert!(known.validate());
+        assert_eq!(known.behavior_changes(&known), Some(vec![]));
+        assert_eq!(known.behavior_changes(&legacy), None);
+        let mut unknown = known.clone();
+        unknown.application_sha256 = None;
+        assert_eq!(unknown.behavior_changes(&unknown), None);
+        raw["behavior"]["model"] = json!({"kind":"regular", "sha256":"bad"});
+        assert!(!serde_json::from_value::<Origin>(raw.clone())
+            .unwrap()
+            .validate());
+        raw["behavior"]["model"] = json!({"kind":"regular"});
+        assert!(serde_json::from_value::<Origin>(raw).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn behavior_partitions_bytes_but_keeps_metadata() -> std::io::Result<()> {
+        use std::{
+            fs,
+            os::unix::fs::{symlink, PermissionsExt},
+        };
+        let root = std::env::temp_dir().join(format!("terra-origin-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        fs::create_dir(root.join("input"))?;
+        fs::create_dir(root.join("out"))?;
+        let app = root.join("app");
+        let model = root.join("input/model.bin");
+        fs::write(&app, "app")?;
+        let capture = || {
+            origins(&root, ["/app"].into_iter(), true, std::iter::empty()).map(|mut v| v.remove(0))
+        };
+        let absent = capture()?;
+        assert_eq!(absent.behavior_changes(&absent), Some(vec![]));
+        fs::write(&model, "one")?;
+        let before = capture()?;
+        fs::write(&model, "two")?;
+        let after = capture()?;
+        assert_eq!(before.behavior_changes(&after), Some(vec!["model"]));
+        assert_eq!(before.changes(&after), vec!["inputs"]);
+        fs::write(&app, "new")?;
+        let next = capture()?;
+        assert_eq!(after.behavior_changes(&next), Some(vec!["application"]));
+        fs::write(root.join("out/seed"), "state")?;
+        let seeded = capture()?;
+        assert_eq!(next.behavior_changes(&seeded), Some(vec!["initial_state"]));
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755))?;
+        assert_eq!(seeded.behavior_changes(&capture()?), Some(vec!["inputs"]));
+        fs::remove_file(&model)?;
+        symlink("../app", &model)?;
+        let unknown = capture()?;
+        assert_eq!(unknown.behavior_changes(&unknown), None);
+        fs::remove_dir_all(root)
+    }
+}
