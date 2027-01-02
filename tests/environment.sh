@@ -53,7 +53,7 @@ export TERA_ENVIRONMENTS=$registry
 
 pass() {
     _env=$1; _ver=$2; _sha=$3
-    "$terra" run "$_env" demo sh -c \
+    "$terra" run --rm "$_env" demo sh -c \
       'test $# = 6 &&
        test "$1" = "$(busybox cat /input/file)" &&
        test -z "$2" &&
@@ -114,7 +114,7 @@ sed 's/,"pins":\[.*$/}/' "$work/v1.json" > "$work/v1_old.env"
 export TERA_MANAGED="$work/v1_old.env"
 "$terra" run -- demo sh -c 'test "$(busybox cat /input/file)" = v1' > "$work/result"
 grep -q '"status":"PASS"' "$work/result"
-"$terra" run --behavior --report "$reports/named" alpha demo sh -c 'test "$(busybox cat /input/file)" = v2 && test -z "${TERA_MANAGED+x}${TERA_ENVIRONMENTS+x}"' > "$work/result"
+"$terra" run --rm --behavior --report "$reports/named" alpha demo sh -c 'test "$(busybox cat /input/file)" = v2 && test -z "${TERA_MANAGED+x}${TERA_ENVIRONMENTS+x}"' > "$work/result"
 grep -q '"status":"PASS"' "$work/result"
 ( cd "$base"; /terra run v1 -- /bin/busybox true )
 fail --with-srt alpha demo sh -c true

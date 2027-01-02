@@ -60,6 +60,7 @@ pub(super) struct Observation<'a> {
     samples: Option<sampling::Sampler<'a>>,
     collector: Option<super::activity::Collector<'a>>,
     client_stop: bool,
+    pub(super) control: Option<&'a std::path::Path>,
     pub(super) http: Option<super::http::Client<'a>>,
     kill_at: Option<Instant>,
     injected: bool,
@@ -76,6 +77,11 @@ impl<'a> Observation<'a> {
     ) -> Self {
         Self {
             client_stop: executed && request.client_stop,
+            control: if executed {
+                request.control.as_deref()
+            } else {
+                None
+            },
             http: None,
             collector: (executed && request.behavior.is_some())
                 .then(|| super::activity::Collector::new(pid, &request.config)),
@@ -118,6 +124,26 @@ impl<'a> Observation<'a> {
     }
 }
 
+fn publish_ready(control: &std::path::Path, pid: i32) -> io::Result<()> {
+    let starting = control.join("starting");
+    let ready = control.join("ready");
+    // Exclusively create; fails if exists (coordinator cleans before start).
+    let content = format!("{pid}\n");
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&starting)?;
+        f.write_all(content.as_bytes())?;
+        f.flush()?;
+    }
+    // Atomic promotion: hard_link then remove, never overwrites existing ready.
+    fs::hard_link(&starting, &ready)?;
+    fs::remove_file(&starting)?;
+    Ok(())
+}
+
 pub(super) fn wait(
     exec: Execution,
     signals: &libc::sigset_t,
@@ -125,6 +151,10 @@ pub(super) fn wait(
     observation: &mut Observation<'_>,
 ) -> io::Result<u8> {
     let pid = exec.pid();
+    let mut control_error: Option<io::Error> = observation
+        .control
+        .and_then(|p| publish_ready(p, pid).err());
+
     let mut killing = None;
     let status = loop {
         let mut more = false;
@@ -147,18 +177,35 @@ pub(super) fn wait(
             return Err(io::Error::other("workload reap deadline exceeded"));
         }
         let sample_at = observation.samples.as_mut().and_then(|s| s.tick(pid));
+        let control_stop = observation
+            .control
+            .is_some_and(|p| match p.join("stop").try_exists() {
+                Ok(exists) => exists,
+                Err(e) => {
+                    control_error = Some(e);
+                    false
+                }
+            });
         let client_stop = killing.is_none()
             && !expired(deadline)
-            && observation
-                .http
-                .as_mut()
-                .is_some_and(|client| client.poll(exec.pid()).unwrap_or(true));
+            && (control_error.is_some()
+                || control_stop
+                || observation
+                    .http
+                    .as_mut()
+                    .is_some_and(|client| client.poll(exec.pid()).unwrap_or(true)));
         let wake = killing
             .or(deadline)
             .into_iter()
             .chain(more.then(Instant::now))
             .chain(observation.kill_at)
             .chain(sample_at)
+            .chain(
+                observation
+                    .control
+                    .filter(|_| killing.is_none())
+                    .map(|_| Instant::now() + std::time::Duration::from_millis(20)),
+            )
             .chain(
                 observation
                     .http
@@ -231,6 +278,9 @@ pub(super) fn wait(
             break exec.after_kill(observation.timed_out)?;
         }
     };
+    if let Some(e) = control_error {
+        return Err(e);
+    }
     Ok(exit_code(status, observation))
 }
 

@@ -8,7 +8,7 @@ use crate::trials::{defer_signals, uninterrupted};
 #[cfg(test)]
 mod confirmation;
 mod managed;
-pub(crate) use managed::managed;
+pub(crate) use managed::{container, managed};
 mod supervise;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -68,11 +68,21 @@ impl Pending {
     }
 }
 
-fn launch(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<Pending> {
+fn launch(
+    base: &Path,
+    dir: &Path,
+    case: &Case,
+    replay: Option<&Path>,
+    retained: Option<&Path>,
+) -> io::Result<Pending> {
     save(dir.join("case.json"), case)?;
     save(dir.join("config.json"), &case.config)?;
-    let work = dir.join(".branch");
-    if let Err(err) = crate::branch::create_overlay(base, &work) {
+    let work = retained
+        .map(|r| r.to_path_buf())
+        .unwrap_or_else(|| dir.join(".branch"));
+    if retained.is_some() {
+        crate::branch::verify_overlay(base, &work)?;
+    } else if let Err(err) = crate::branch::create_overlay(base, &work) {
         // The overlay creator owns rollback. Keep replay's existing error
         // path, but finalize the failed trial in a journaled batch.
         if replay.is_some() {
@@ -81,7 +91,9 @@ fn launch(base: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Re
         return Ok(Pending::PreparationFailed(err));
     }
     // After creation even a launch error must pass through finish().
-    Ok(Pending::Prepared(execute(&work, dir, case, replay)))
+    Ok(Pending::Prepared(execute(
+        &work, dir, case, replay, retained,
+    )))
 }
 
 // Keep generated recovery data separate from private diagnostics. Managed
@@ -109,8 +121,11 @@ fn finish(
     replay: Option<&Path>,
     sweep: &io::Result<bool>,
     journal: Option<&mut Journal>,
+    retained: Option<&Path>,
 ) -> io::Result<bool> {
-    let work = dir.join(".branch");
+    let work = retained
+        .map(|r| r.to_path_buf())
+        .unwrap_or_else(|| dir.join(".branch"));
     let mut cleanup_errors = Vec::new();
     let mut cgroup = None;
     if let Err(err) = sweep {
@@ -161,8 +176,10 @@ fn finish(
         // A child may still be using its own view of this mount. Neither an
         // unmount in our namespace nor a supervisor exit proves quiescence.
         cleanup_errors.push("branch retained: child exit unconfirmed".into());
-    } else if let Err(err) = crate::branch::cli(vec!["discard".into(), work.into()]) {
-        cleanup_errors.push(format!("branch discard: {err}"));
+    } else if retained.is_none() {
+        if let Err(err) = crate::branch::cli(vec!["discard".into(), work.into()]) {
+            cleanup_errors.push(format!("branch discard: {err}"));
+        }
     }
     let journal_error = match snapshot {
         Some((j, Ok(hash))) => {
@@ -191,7 +208,9 @@ fn finish(
                 report["cgroup_recovery"] = locator.clone();
             }
         } else if prepared {
-            message.push_str("; branch discarded");
+            if retained.is_none() {
+                message.push_str("; branch discarded");
+            }
         } else {
             message.push_str("; no branch retained");
         }
@@ -248,7 +267,7 @@ fn failed_batch_recovery_retains_workspace() -> io::Result<()> {
             None,
         )));
         let sweep = Err(io::Error::other("reap deadline exceeded"));
-        let err = finish(pending, &dir, &case, None, &sweep, Some(&mut journal)).unwrap_err();
+        let err = finish(pending, &dir, &case, None, &sweep, Some(&mut journal), None).unwrap_err();
         journal.finish(&root, None)?;
         assert!(err.to_string().contains("branch retained"));
         let report = load(&dir)?;
@@ -303,7 +322,16 @@ fn failed_inspection_is_not_an_application_mismatch() -> io::Result<()> {
         },
         None,
     )));
-    let err = finish(pending, &dir, &case, None, &Ok(false), Some(&mut journal)).unwrap_err();
+    let err = finish(
+        pending,
+        &dir,
+        &case,
+        None,
+        &Ok(false),
+        Some(&mut journal),
+        None,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("branch diff failed"));
     journal.finish(&root, None)?;
     let rows = &crate::journal::test_view(&root)?["events"];
@@ -344,7 +372,13 @@ fn inspect(work: &Path, report: &mut Value) -> io::Result<()> {
     Ok(())
 }
 
-fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::Result<Attempt> {
+fn execute(
+    work: &Path,
+    dir: &Path,
+    case: &Case,
+    replay: Option<&Path>,
+    retained: Option<&Path>,
+) -> io::Result<Attempt> {
     let mut cmd = Command::new("/proc/self/exe");
     let mode = match (case.record.is_some(), replay) {
         (_, Some(_)) => "replay",
@@ -358,8 +392,15 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     if case.audit {
         cmd.arg("--audit").arg(dir.join("audit.json"));
     }
-    if case.lifecycle.is_some() {
+    if case.lifecycle.is_some() || retained.is_some() {
         cmd.arg("--client-stop");
+    }
+    if retained.is_some() {
+        let control = work
+            .parent()
+            .ok_or_else(|| invalid("missing container"))?
+            .join("control");
+        cmd.arg("--container-control").arg(control);
     }
     if case.behavior {
         cmd.arg("--behavior").arg(dir.join("behavior.json"));
@@ -533,7 +574,7 @@ fn sweep(failed: bool) -> io::Result<bool> {
 
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
-    let (summary, ok) = run_report(base, &suite, out, &mut None)?;
+    let (summary, ok) = run_report(base, &suite, out, &mut None, None)?;
     println!("{summary}");
     Ok(u8::from(!ok))
 }
@@ -545,8 +586,12 @@ fn run_report(
     suite: &Suite,
     destination: &str,
     owned: &mut Option<PathBuf>,
+    retained: Option<&Path>,
 ) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
+    if retained.is_some() && total != 1 {
+        return Err(invalid("retained layer requires one trial"));
+    }
     let origins = crate::provenance::origins(
         base,
         suite.cases.iter().map(|c| c.command[0].as_str()),
@@ -564,7 +609,7 @@ fn run_report(
     supervise::prepare()?;
     let out = owned.insert(new_report(base, destination)?);
     let mut journal = Journal::start(out, total)?;
-    let result = run_suite(base, suite, out, &origins, &mut journal);
+    let result = run_suite(base, suite, out, &origins, &mut journal, retained);
     let sealed = journal.finish(out, result.as_ref().ok().map(|(summary, _)| summary));
     let (summary, ok) = match (result, sealed) {
         (Ok(summary), Ok(())) => summary,
@@ -594,6 +639,7 @@ fn run_suite(
     out: &Path,
     origins: &[crate::provenance::Origin],
     journal: &mut Journal,
+    retained: Option<&Path>,
 ) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
     let started = Instant::now();
@@ -610,7 +656,7 @@ fn run_suite(
                 let worker = move || -> io::Result<_> {
                     fs::create_dir(&dir)?;
                     let start = started.elapsed().as_micros();
-                    let trial = launch(base, &dir, case, None)?;
+                    let trial = launch(base, &dir, case, None, retained)?;
                     Ok((trial, dir, id, i, start, started.elapsed().as_micros()))
                 };
                 workers.push(thread::Builder::new().spawn_scoped(scope, worker));
@@ -633,7 +679,7 @@ fn run_suite(
         for item in pending {
             batch.push(item.and_then(|(trial, dir, id, i, start, end)| {
                 let case = &suite.cases[i % suite.cases.len()];
-                let matched = finish(trial, &dir, case, None, &sweep, Some(journal))?;
+                let matched = finish(trial, &dir, case, None, &sweep, Some(journal), retained)?;
                 let sampled =
                     case.monitor && !(case.audit && load(&dir)?["audit"]["outcome"] != "verified");
                 let trial = Trial {
@@ -688,9 +734,9 @@ pub fn cli(args: &[String]) -> io::Result<u8> {
             defer_signals()?;
             supervise::prepare()?;
             let dest = new_report(&base, out)?;
-            let pending = launch(&base, &dest, &case, Some(&from))?;
+            let pending = launch(&base, &dest, &case, Some(&from), None)?;
             let sweep = sweep(pending.failed());
-            let matched = finish(pending, &dest, &case, Some(&from), &sweep, None)?;
+            let matched = finish(pending, &dest, &case, Some(&from), &sweep, None, None)?;
             uninterrupted()?;
             println!("{}", load(&dest)?);
             Ok(u8::from(!matched))

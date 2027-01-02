@@ -1,7 +1,9 @@
 //! Opt-in one-shot runs. The initial mapping belongs to the operator, not
 //! the working tree. All application execution goes through run_report.
+mod container;
 mod pins;
 mod registry;
+pub(crate) use container::container;
 
 use super::{run_report, service::Protocol, Case, Suite};
 use crate::{artifact, check, journal, plan::Config, trusted};
@@ -168,8 +170,12 @@ struct Request {
     checks: check::Options,
     srt: bool,
     selection: Option<registry::Selection>,
+    name: Option<String>,
+    detached: bool,
+    rm: bool,
+    argv: Vec<String>,
+    options: Vec<String>,
 }
-
 impl Request {
     fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let mut report = None;
@@ -177,6 +183,10 @@ impl Request {
         let mut srt = false;
         let mut behavior = false;
         let mut lifecycle = None;
+        let mut name = None;
+        let mut detached = false;
+        let mut rm = false;
+        let mut options = Vec::<String>::new();
         let selection = loop {
             let flag = args.next().ok_or_else(invalid)?;
             let mut value = || {
@@ -191,10 +201,23 @@ impl Request {
                 Some("--scenario") if lifecycle.is_none() => {
                     let item = value()?;
                     let name = item.to_str().ok_or_else(invalid)?;
+                    options.push("--scenario".to_string());
+                    options.push(name.to_owned());
                     lifecycle =
                         Some(Protocol::deserialize(Value::from(name)).map_err(|_| invalid())?);
                 }
                 Some("--report") if report.is_none() => report = Some(PathBuf::from(value()?)),
+                Some("--name") if name.is_none() => {
+                    let item = value()?;
+                    let n = item.into_string().map_err(|_| invalid())?;
+                    if !container::valid(&n) {
+                        return Err(invalid());
+                    }
+
+                    name = Some(n);
+                }
+                Some("--rm") if !rm => rm = true,
+                Some("-d") if !detached => detached = true,
                 Some("--profile" | "--skip" | "--plugin") => {
                     checks.push(flag);
                     checks.push(value()?);
@@ -203,6 +226,9 @@ impl Request {
                 _ => return Err(invalid()),
             }
         };
+        if selection.is_none() && (name.is_some() || detached || rm) {
+            return Err(invalid());
+        }
         // An SRT prerequisite probe is not a target run. Never silently
         // acknowledge (or launch) user checks against the probe instead.
         if srt && (behavior || lifecycle.is_some() || !checks.is_empty()) {
@@ -210,6 +236,12 @@ impl Request {
         }
         if srt && selection.is_some() {
             return Err(invalid());
+        }
+        if selection.is_some() {
+            for c in &checks {
+                let s = c.to_str().ok_or_else(invalid)?;
+                options.push(s.to_string());
+            }
         }
         let checks = check::Options::parse(checks.into_iter())?;
         let settings = Settings::load(selection.as_ref())?;
@@ -230,8 +262,12 @@ impl Request {
             .ok_or_else(invalid)?;
         settings.executable(program)?;
         let mut command = vec![program.clone()];
+        let mut argv = vec![alias.into_string().map_err(|_| invalid())?];
         for arg in args {
-            command.push(arg.into_string().map_err(|_| invalid())?);
+            let s = arg.into_string().map_err(|_| invalid())?;
+            command.push(s.clone());
+
+            argv.push(s);
         }
         if let Some(contract) = lifecycle {
             contract.validate_files(&settings.base)?;
@@ -252,7 +288,7 @@ impl Request {
             .to_vec();
         }
         let case: Case = serde_json::from_value(
-            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior || lifecycle.is_some(),"lifecycle":lifecycle,"expect":{"exit":lifecycle.map_or(0, Protocol::expected_exit)}}),
+            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior || lifecycle.is_some() || selection.is_some(),"lifecycle":lifecycle,"expect":{"exit":lifecycle.map_or(0, Protocol::expected_exit)}}),
         )?;
         case.validate()?;
         let automatic = report.is_none();
@@ -284,24 +320,46 @@ impl Request {
             checks,
             srt,
             selection,
+            name,
+            detached,
+            rm,
+            argv,
+            options,
         })
     }
 }
 
 pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let request = Request::parse(args).map_err(|_| invalid())?;
+    if request.selection.is_some() {
+        return container::new(request, false);
+    }
+    let (code, result) = perform(&request, None)?;
+    println!("{result}");
+    Ok(code)
+}
+
+fn perform(request: &Request, retained: Option<&std::path::Path>) -> io::Result<(u8, Value)> {
     let destination = request.destination.to_str().ok_or_else(invalid)?;
     let mut owned = None;
-    let run = run_report(&request.base, &request.suite, destination, &mut owned);
+    let run = run_report(
+        &request.base,
+        &request.suite,
+        destination,
+        &mut owned,
+        retained,
+    );
+
     let root = owned.ok_or_else(|| io::Error::other("managed run: cannot prepare new report"))?;
     let mut result = json!({"format_version":1,"complete":false,"status":"ERROR"});
     if let Some(sel) = &request.selection {
         result["environment_name"] = json!(sel.name);
         result["environment_sha256"] = json!(sel.sha256);
     }
+    if let Some(n) = &request.name {
+        result["container"] = json!(n);
+    }
     if request.automatic {
-        // Only our own generated identifier may be printed, never a path
-        // supplied in the settings or on the command line.
         result["report_name"] = json!(root.file_name().and_then(|s| s.to_str()));
     }
     let failure = run
@@ -331,8 +389,7 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     }
     let Ok(evidence) = journal::evidence(&root) else {
         result["error"] = "unverified_report".into();
-        println!("{result}");
-        return Ok(1);
+        return Ok((1, result));
     };
     let view = &evidence.view;
     result["run_id"] = view["run_id"].clone();
@@ -345,8 +402,7 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     {
         // An inconsistent receipt is not authority to name or remove anything.
         result["error"] = "unverified_recovery".into();
-        println!("{result}");
-        return Ok(1);
+        return Ok((1, result));
     }
     if request.srt {
         // The tested nested runtime cannot establish a sandbox with the
@@ -388,8 +444,6 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         result["interrupted"] = true.into();
         result["status"] = "ERROR".into();
     }
-    println!("{result}");
-    Ok(u8::from(
-        result["status"] != "PASS" || crate::trials::uninterrupted().is_err(),
-    ))
+    let code = u8::from(result["status"] != "PASS" || crate::trials::uninterrupted().is_err());
+    Ok((code, result))
 }

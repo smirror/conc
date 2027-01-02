@@ -100,6 +100,21 @@ pub(crate) fn create_overlay(base: &Path, work: &Path) -> io::Result<()> {
     create(base.as_os_str(), work.as_os_str(), false).map(|_| ())
 }
 
+pub(crate) fn verify_overlay(base: &Path, work: &Path) -> io::Result<()> {
+    let dir = workspace(work.as_os_str())?;
+    let (branch, mounted) = Branch::open(&dir, false)?;
+    if !mounted {
+        return Err(io::Error::other("overlay is not mounted"));
+    }
+    if branch.base != base {
+        return Err(io::Error::other("branch base mismatch"));
+    }
+    if directory(base)? != branch.lower {
+        return Err(io::Error::other("branch lower mismatch"));
+    }
+    Ok(())
+}
+
 pub(crate) fn changes(work: &Path) -> io::Result<serde_json::Value> {
     Ok(serde_json::to_value(diff(work.as_os_str())?)?)
 }

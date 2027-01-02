@@ -30,7 +30,16 @@ fn reserved_exit_confirmation_depends_on_kill_injection() -> io::Result<()> {
             },
             None,
         )));
-        finish(pending, &dir, &case, None, &Ok(false), Some(&mut journal)).unwrap_err();
+        finish(
+            pending,
+            &dir,
+            &case,
+            None,
+            &Ok(false),
+            Some(&mut journal),
+            None,
+        )
+        .unwrap_err();
         journal.finish(&root, None)?;
         let report = load(&dir)?;
         let view = crate::journal::test_view(&root)?;

@@ -71,9 +71,31 @@ terra run --behavior "example@$v1" demo printf '%s\n' 'two words' '' -- --port
 
 `example` は `current:true` の版、`example@` に続く小文字16進64桁は設定ファイルのバイト列を固定した版。更新時はベースと設定を別に用意し、同名の旧版は `current:false` として残し、新版のみ `true` にする。旧版は明示指定で使える。指定版がなければ最新版には切り替えない。結果 JSON の `environment_name` と `environment_sha256` で選択を確認する。名前は英数字で始まる ASCII 1〜64文字（以降は英数字、`.`、`_`、`-`）。同名同版の重複、同名の複数の現行版は不可。登録簿と各設定はそれぞれ最大64 KiB、登録数と各版のピンは各1〜64件、ベース探索は256項目、ファイル合計2 GiB まで。
 
-未登録、設定やファイルの不一致、必須項目の欠落、管理上限超過は起動・レポート作成前に終了値2で拒否する。`scratch_bytes` は指定時に照合する。名前付き実行では `external`・従来の合成 `service`・SRT は使わない。待受は既定拒否で、対応するシナリオと明示した隔離内の1ポートだけを許可する。ここでは従来の管理実行と同じく一時作業層で検証する。停止後の保持や再起動は後続の工程。
+未登録、設定やファイルの不一致、必須項目の欠落、管理上限超過は起動・レポート作成前に終了値2で拒否する。`scratch_bytes` は指定時に照合する。名前付き実行では `external`・従来の合成 `service`・SRT は使わない。待受は既定拒否で、対応するシナリオと明示した隔離内の1ポートだけを許可する。名前付き実行は終了後も作業層を保持する。単発の検査にするには `--rm` を付ける。
 
 `terra run ROOTFS … -- /command` と `terra run [OPTIONS] -- PROGRAM …` は従来どおり。後者は引き続き `TERA_MANAGED` を使う。再現試験は `python3 -B tests/vm.py environment managed`。環境を切り替えた後も旧版を選び、両方の旧構文、引数、起動前拒否、作業層の回収を確認する。
+
+## 停止してもファイルを残す（#46 ⑦）
+
+上記の登録を済ませた同じ専用 VM で試す。OCI 用の `create` や `start` と区別するため、管理操作は `terra container` にまとめている。例の環境の期限は起動準備を含め3秒なので、次の例は続けて実行する。
+
+```sh
+terra container create --name demo1 example demo sh -c 'echo start >> /out/history; exec busybox sleep 2'
+terra container status demo1
+terra container start demo1
+terra container status demo1
+terra container stop demo1
+terra container start demo1
+terra container stop demo1
+terra container rm demo1
+```
+
+- `create` は名前と初回の作業層を確保する。`start` は新しいプロセスを起動し、実行開始を確認してから戻る。アプリ固有の準備完了は意味しない。`stop` はその世代の監督に終了を要求し、回収の確認を待つ。実行中の二重起動や削除は拒否する。`status` の `generation` は起動のたびに増え、`exit` はアプリそのものではなく管理実行の終了値。明示停止はアプリの正常終了や検査 PASS を意味しない。
+- 上の例では `/out/history` が残る。メモリ、プロセス、ソケット、一時マウントは復元しない。再起動は元の環境の固定版を再照合する。登録を外した版は起動しない。`--profile`、`--skip`、`--scenario` を保存し、プラグイン指定付き実行の自動再起動は拒否する。`create` に実行単位の `--report`、`--plugin`、`--rm`、`-d` は使えない。
+- `terra run -d --name demo2 example demo sleep 2` は作成してバックグラウンドで起動する。期限は解除されない。終了後は `terra container rm demo2` で削除できる。`-d` なしなら手前で終了と検査を待つ。`--name` の省略時は自動生成し、結果の `container` に示す。名前の文字制限は環境と同じ。アプリの出力は端末に中継しない。
+- `terra run --rm --report "$work/reports/once" example demo true` なら、正常に検査・回収まで終えたときだけ自動削除する。異常終了は保全し、停止と回収を確認できたものは明示的に削除できる。削除後も `terra check "$work/reports/once"` で保存した証拠を再検査できる。各再起動は別レポートで、以前のレポートを起動定義には使わない。
+
+登録簿のパスに `.containers` を付けた専用ディレクトリを使う。設定・ベース・レポートから分離し、所有者以外に開放しない。起動定義には引数を保存するので秘密を渡さない。登録簿、定義、作業層を他から取り込んだり、実行中に書き換えたりしない。マウントが残る同じ VM 内での再利用に限り、VM の再作成や異なるマウント名前空間への移動は対象外。`recovery`、未確認の終了、未知のファイルやマウントでは、削除・再利用を強行せず、必要な記録を保全して専用 VM を破棄する。検証は `python3 -B tests/vm.py environment container`。テスト用の起動失敗例は回収不能状態の保全を確かめてから VM ごと回収する。
 
 ## 実行と再検査
 
