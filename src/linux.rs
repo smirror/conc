@@ -15,6 +15,8 @@ use std::{
 
 mod access;
 mod activity;
+mod budget;
+pub(crate) use budget::Budget;
 mod execution;
 mod group;
 mod http;
@@ -180,13 +182,17 @@ fn prepare(request: &Run) -> io::Result<Option<access::Mapping>> {
         if canonical_control.starts_with(&canonical_rootfs) {
             return Err(io::Error::other("control path must be outside rootfs"));
         }
-        let parent = canonical_control
-            .parent()
-            .ok_or_else(|| io::Error::other("control path has no parent"))?;
         let merged = request.rootfs.canonicalize()?;
-        if canonical_control.file_name() != Some(std::ffi::OsStr::new("control"))
-            || parent.join("layer/merged") != merged
+        let root = merged
+            .parent()
+            .and_then(|v| v.parent())
+            .ok_or_else(|| io::Error::other("invalid control path"))?;
+        if canonical_control != root.join("control")
+            && canonical_control != root.join("control/extra")
         {
+            return Err(io::Error::other("invalid control path"));
+        }
+        if root.join("layer/merged") != merged {
             return Err(io::Error::other("invalid control path"));
         }
         let meta = std::fs::metadata(&canonical_control)?;

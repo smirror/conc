@@ -79,7 +79,7 @@ fn delegated_limits_stay_under_caller() {
 
 // Retain a directory reference throughout setup and teardown, not just
 // across clone. A supervising coordinator can pin the same identity.
-pub(super) struct Group(pub(super) PathBuf, File);
+pub(super) struct Group(pub(super) PathBuf, File, bool);
 
 impl Group {
     pub fn create(limits: &Limits) -> io::Result<Option<Self>> {
@@ -96,7 +96,7 @@ impl Group {
         let dir = File::open(&path).inspect_err(|_| {
             let _ = fs::remove_dir(&path);
         })?;
-        let group = Self(path, dir);
+        let group = Self(path, dir, true);
         for (key, value) in limits.controls() {
             let line = if key == "cpu.max" {
                 format!("{value} 100000")
@@ -151,7 +151,7 @@ fn terminal_resources_follow_the_quiescent_clone_directory() -> io::Result<()> {
     fs::create_dir(&root)?;
     let path = root.join("group");
     fs::create_dir(&path)?;
-    let group = Group(path.clone(), File::open(&path)?);
+    let group = Group(path.clone(), File::open(&path)?, true);
     let moved = root.join("moved");
     fs::rename(&path, &moved)?;
     fs::create_dir(&path)?;
@@ -187,8 +187,17 @@ fn terminal_resources_follow_the_quiescent_clone_directory() -> io::Result<()> {
     fs::remove_dir(root)
 }
 
+impl Group {
+    pub(super) fn retain(mut self) {
+        self.2 = false;
+    }
+}
+
 impl Drop for Group {
     fn drop(&mut self) {
+        if !self.2 {
+            return;
+        }
         let remove = || {
             let owned = self.1.metadata()?;
             let current = self.0.symlink_metadata()?;

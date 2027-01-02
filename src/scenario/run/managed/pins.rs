@@ -31,6 +31,19 @@ fn guest(path: &str) -> io::Result<&Path> {
 }
 
 pub(super) fn verify(settings: &Settings, pins: &[Pin]) -> io::Result<()> {
+    verify_at(settings, pins, &settings.base, false)
+}
+
+pub(super) fn retained(settings: &Settings, base: &Path) -> io::Result<()> {
+    verify_at(
+        settings,
+        settings.pins.as_deref().ok_or_else(invalid)?,
+        base,
+        true,
+    )
+}
+
+fn verify_at(settings: &Settings, pins: &[Pin], base: &Path, merged: bool) -> io::Result<()> {
     let access = settings.config.access.as_ref().ok_or_else(invalid)?;
     if access.read.len() != 1
         || access.read[0].as_os_str() != "/input"
@@ -73,8 +86,7 @@ pub(super) fn verify(settings: &Settings, pins: &[Pin]) -> io::Result<()> {
 
     // Bound empty directory trees as well as total hashing work. Avoid recursion
     // and hash the checked descriptor, not a second open by name.
-    let base = &settings.base;
-    let mut pending = vec![base.clone()];
+    let mut pending = vec![base.to_path_buf()];
     let mut required: BTreeSet<_> = access
         .read
         .iter()
@@ -97,6 +109,9 @@ pub(super) fn verify(settings: &Settings, pins: &[Pin]) -> io::Result<()> {
                 trusted::directory(&path)?;
                 if meta.mode() & 0o022 != 0 {
                     return Err(invalid());
+                }
+                if merged && name == Path::new("/out") {
+                    continue;
                 }
                 pending.push(path);
                 continue;

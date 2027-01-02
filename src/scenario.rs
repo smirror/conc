@@ -10,7 +10,7 @@ pub(crate) mod service;
 #[cfg(target_os = "linux")]
 pub use run::cli;
 #[cfg(target_os = "linux")]
-pub(crate) use run::{container, managed};
+pub(crate) use run::{container, exec, managed};
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.to_owned())

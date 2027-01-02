@@ -139,14 +139,12 @@ pub(super) fn execute(
     let end = Instant::now()
         + Duration::from_millis(ms.into())
         + Duration::from_secs(if recording { 4 } else { 2 });
-    wait(
-        cmd,
-        parent,
-        recording,
-        end,
-        client,
-        config.listen().is_some(),
-    )
+    let notify_on_term = config.listen().is_some()
+        || cmd
+            .get_args()
+            .take_while(|v| *v != "--")
+            .any(|a| a == "--container-control");
+    wait(cmd, parent, recording, end, client, notify_on_term)
 }
 
 fn wait(

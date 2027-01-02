@@ -57,6 +57,7 @@ const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/comman
        terra run --scenario offline-http --report NEW_REPORT -- PROGRAM [ARG ...]
        terra run --scenario offline-llm --report NEW_REPORT -- PROGRAM
        terra run [-d] [--name NAME] [--rm] [OPTIONS] ENV PROGRAM [ARG ...]
+       terra exec NAME PROGRAM [ARG ...]
        terra container create --name NAME ENV PROGRAM [ARG ...]
        terra container start|stop|status|rm NAME
        terra run [--report NEW_REPORT] [--behavior] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
@@ -129,6 +130,8 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             println!("{USAGE}");
             return Ok(0);
         }
+        #[cfg(target_os = "linux")]
+        "exec" => return scenario::exec(args),
         #[cfg(target_os = "linux")]
         "container" => {
             let op = args.next().ok_or_else(usage)?;

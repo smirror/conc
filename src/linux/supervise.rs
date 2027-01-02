@@ -206,15 +206,35 @@ pub(super) fn wait(
             return Err(io::Error::other("workload reap deadline exceeded"));
         }
         let sample_at = observation.samples.as_mut().and_then(|s| s.tick(pid));
-        let control_stop = observation
-            .control
-            .is_some_and(|p| match p.join("stop").try_exists() {
-                Ok(exists) => exists,
-                Err(e) => {
-                    control_error = Some(e);
-                    false
+        let control_stop = {
+            let mut stop = observation
+                .control
+                .is_some_and(|p| match p.join("stop").try_exists() {
+                    Ok(exists) => exists,
+                    Err(e) => {
+                        control_error = Some(e);
+                        false
+                    }
+                });
+            if !stop {
+                if let Some(p) = observation.control {
+                    if p.ends_with("extra") {
+                        let parent_stop = p
+                            .parent()
+                            .ok_or_else(|| io::Error::other("missing control parent"))?
+                            .join("stop");
+                        match parent_stop.try_exists() {
+                            Ok(exists) => stop = exists,
+                            Err(e) => {
+                                control_error = Some(e);
+                                stop = true;
+                            }
+                        }
+                    }
                 }
-            });
+            }
+            stop
+        };
         let client_stop = killing.is_none()
             && !expired(deadline)
             && (control_error.is_some()

@@ -24,7 +24,14 @@ fn do_status(dir: &Path) -> io::Result<u8> {
             s.phase = "recovery".to_string();
         } else if crate::artifact::present(&dir.join("control/ready"))? {
             crate::trusted::file(&dir.join("control/ready"))?;
-            s.phase = "running".to_string();
+            s.phase = if crate::artifact::present(&dir.join("control/stop"))?
+                || super::gate::parent(&dir.join("control"), &s).is_err()
+            {
+                "stopping"
+            } else {
+                "running"
+            }
+            .to_string();
         }
     }
     println!("{}", status_json(&s));
@@ -60,6 +67,7 @@ fn do_stop(dir: &Path) -> io::Result<u8> {
     state::private(&ctrl_dir)?;
 
     let ctrl_fd = File::open(&ctrl_dir)?;
+    let transition = super::gate::transition(dir, &s)?;
 
     // Recheck generation and layer dev/ino
     let s2 = state::load(dir)?;
@@ -76,6 +84,7 @@ fn do_stop(dir: &Path) -> io::Result<u8> {
         .create_new(true)
         .mode(0o600)
         .open(&stop_path)?;
+    drop(transition);
 
     // Wait up to 4s for stopped state under same generation
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -152,6 +161,11 @@ pub(super) fn await_ready(dir: &Path, s: &State, pid: libc::pid_t) -> io::Result
                 && s2.layer_dev == s.layer_dev
                 && s2.layer_ino == s.layer_ino
                 && crate::trusted::file(&dir.join("control/ready")).is_ok()
+                && super::gate::parent(&dir.join("control"), &s2).is_ok()
+                && matches!(
+                    crate::artifact::present(&dir.join("control/stop")),
+                    Ok(false)
+                )
             {
                 let mut s3 = s2;
                 s3.phase = "running".to_string();

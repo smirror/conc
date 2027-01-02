@@ -97,6 +97,27 @@ terra container rm demo1
 
 登録簿のパスに `.containers` を付けた専用ディレクトリを使う。設定・ベース・レポートから分離し、所有者以外に開放しない。起動定義には引数を保存するので秘密を渡さない。登録簿、定義、作業層を他から取り込んだり、実行中に書き換えたりしない。マウントが残る同じ VM 内での再利用に限り、VM の再作成や異なるマウント名前空間への移動は対象外。`recovery`、未確認の終了、未知のファイルやマウントでは、削除・再利用を強行せず、必要な記録を保全して専用 VM を破棄する。検証は `python3 -B tests/vm.py environment container`。テスト用の起動失敗例は回収不能状態の保全を確かめてから VM ごと回収する。
 
+## 稼働中に別のコマンドを実行する（#46 ⑧）
+
+`terra exec NAME PROGRAM [ARG ...]` は稼働中の世代に、登録済みの別名で非対話のコマンドを一つ追加する。上記の専用 VM と `example` を使い、次の操作を続けて実行する。
+
+```sh
+terra run -d --name live example demo sleep 2
+terra exec live demo sh -c 'busybox cat /input/value > /out/copy'
+terra exec live demo sh -c 'exit 42'  # この例の終了値は42
+terra container status live
+terra container stop live
+terra container rm live
+```
+
+- 起動時に固定した設定の版、入力、実行物、作業層と稼働状態を再照合する。現行版を切り替えても実行中の版は変わらない。停止済み・停止要求後・同じ対象で別の `exec` が実行中のときは受け付けない。別名以降はアプリの引数。主実行の検査オプションを引き継いで別のプラグインを起動することはない。
+- 同じ作業層と CPU・メモリ・PID の合計上限を使う。各実行には別の監督、期限、子孫の回収範囲、PID・マウント・IPC・UTS・隔離ネットワーク名前空間がある。端末接続、主プロセスのメモリやソケットへの接続、ホストへのポート公開ではない。資源の競合や共有ファイルの書き換えは主実行にも影響しうる。自動で元には戻さない。
+- `exec` の中断はその追加実行だけを対象にする。主実行の終了や `container stop` は追加実行にも停止を要求し、回収を確認するまで再起動・削除しない。停止処理中は `stopping` が見えることがある。回収証拠の欠落や待機期限超過では `recovery` として保全する。
+- 実行ごとに別の `run_id` とレポートを保存する。`command_exit` は追加実行の終了値（シグナルなら 128 + 番号）。非ゼロならその値で戻る。ゼロでも検査や監督が成功したとは限らないので、`status`・`complete`・各イベントも確認する。アプリの出力本文は端末に返さない。`report_name` が示すレポートを、削除後も `terra check` で再検査できる。
+- `execution_role` と `generation` で区別する。ファイル差分はベースからの累積で、他の実行が書き込み中の可能性もある。`shared_layer_snapshot` は原子的なスナップショットではなく、個々の変更の実行者は不明（`change_attribution: unknown`）。プロセスごとの観測の完全性とは別に扱う。
+
+再現は `python3 -B tests/vm.py exec container environment`。成功・終了42・中断・停止競合・主実行の自然終了、子孫と cgroup の回収、および停止後の拒否を確認する。
+
 ## 実行と再検査
 
 ```sh
