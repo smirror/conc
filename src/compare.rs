@@ -198,6 +198,43 @@ fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
     )
 }
 
+fn comparable(mut report: Report) -> Report {
+    for e in report.values_mut() {
+        let meta = &e.result["container_execution"];
+        let check = &e.result["audit"]["checks"]["cgroup.parent"];
+        let parent = &e.case["config"]["limits"]["parent"];
+        if !matches!(meta["role"].as_str(), Some("main" | "exec"))
+            || meta["changes_scope"] != "shared_layer_snapshot"
+            || !meta["generation"].as_u64().is_some_and(|n| n > 0)
+            || !meta["selector"]
+                .as_str()
+                .and_then(|s| s.rsplit_once('@'))
+                .is_some_and(|(_, d)| crate::artifact::valid_digest(d))
+            || !meta["layer_dev"].is_u64()
+            || !meta["layer_ino"].is_u64()
+            || e.result["audit"]["outcome"] != "verified"
+            || !parent
+                .as_str()
+                .and_then(|s| s.strip_prefix("/sys/fs/cgroup/conc-"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|n| n > 1)
+            || check["requested"] != *parent
+            || check["observed"] != *parent
+        {
+            continue;
+        }
+        e.case["config"]["limits"]["parent"] = "container-budget".into();
+        for k in ["requested", "observed"] {
+            e.result["audit"]["checks"]["cgroup.parent"][k] = "container-budget".into();
+        }
+        if let Some(meta) = e.result["container_execution"].as_object_mut() {
+            meta.remove("layer_dev");
+            meta.remove("layer_ino");
+        }
+    }
+    report
+}
+
 pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     let (before, after, regressions_only, strict) = match args {
         [flag, a, b] if flag == "--behavior" => {
@@ -217,6 +254,10 @@ pub(super) fn cli(args: &[String]) -> io::Result<u8> {
         |root: &Path| read_report(root).map_err(|e| invalid(&format!("{}: {e}", root.display())));
     let (left, left_base) = read(Path::new(before))?;
     let (right, right_base) = read(Path::new(after))?;
+
+    let left = comparable(left);
+    let right = comparable(right);
+
     if !left_base.compatible(&right_base) {
         return Err(invalid("inconsistent file evidence for identical inputs"));
     }

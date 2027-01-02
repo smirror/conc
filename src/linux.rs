@@ -30,6 +30,7 @@ mod service;
 mod startup;
 mod supervise;
 mod verify;
+mod watch;
 pub(crate) use record::execute;
 pub(crate) use verify::verify;
 
@@ -55,6 +56,7 @@ fn launch(
     init: Option<&crate::oci::Init<'_>>,
     recorder_group: Option<&group::Group>,
 ) -> io::Result<u8> {
+    let watch = watch::Watch::open(request.control.as_deref())?;
     let mapping = prepare(&request)?;
     // Resolve the registered input in the prepared root before any target
     // exists. A request error must not strand a running service.
@@ -68,6 +70,9 @@ fn launch(
                 .map(|bytes| (port, exchange, bytes))
         })
         .transpose()?;
+    if watch.as_ref().is_some_and(watch::Watch::ended) {
+        return Err(io::Error::other("container no longer running"));
+    }
     let signals = supervise::block_signals()?;
     // Every regular launch needs a positive handoff, not just audited runs.
     // OCI has its own create/start protocol and separate exec status socket.
@@ -140,6 +145,7 @@ fn launch(
     };
     let exec = execution::Execution::new(pid, pidfd);
     let mut observation = supervise::Observation::start(&request, group, executed, pid);
+    observation.watch = watch;
     if executed {
         if let Some((port, exchange, bytes)) = http {
             // Dedicated single-use supervisor. Join only our audited child's

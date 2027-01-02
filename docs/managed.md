@@ -116,7 +116,9 @@ terra container rm live
 - 実行ごとに別の `run_id` とレポートを保存する。`command_exit` は追加実行の終了値（シグナルなら 128 + 番号）。非ゼロならその値で戻る。ゼロでも検査や監督が成功したとは限らないので、`status`・`complete`・各イベントも確認する。アプリの出力本文は端末に返さない。`report_name` が示すレポートを、削除後も `terra check` で再検査できる。
 - `execution_role` と `generation` で区別する。ファイル差分はベースからの累積で、他の実行が書き込み中の可能性もある。`shared_layer_snapshot` は原子的なスナップショットではなく、個々の変更の実行者は不明（`change_attribution: unknown`）。プロセスごとの観測の完全性とは別に扱う。
 
-再現は `python3 -B tests/vm.py exec container environment`。成功・終了42・中断・停止競合・主実行の自然終了、子孫と cgroup の回収、および停止後の拒否を確認する。
+通常の `scenario compare` では、監査で実際の親と一致したコンテナ専用 cgroup の生成名を比較用に揃える。元の監査と保存記録は変更しない。これは作業層の状態が同じという保証ではない。
+
+再現は `python3 -B tests/vm.py environment container exec`。成功・終了42・中断・停止競合・主実行の自然終了、子孫と cgroup の回収、および停止後の拒否を確認する。最後の回収失敗試験は保全と再利用拒否を確認してから、専用 VM ごと回収する。
 
 ## 実行と再検査
 

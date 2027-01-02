@@ -212,3 +212,79 @@ grep -qF '"command_exit":137' "$work/ended"
 i=0; while [ -e "$cdir/brief" ] && [ "$i" -lt 100 ]; do busybox sleep 0.02; i=$((i+1)); done
 [ ! -e "$cdir/brief" ]
 for d in /sys/fs/cgroup/conc-*; do [ ! -e "$d" ]; done
+
+printf '[exec] helper watches main termination independent of coordinator\n'
+"$terra" run --name delayed alpha demo sleep 1 > "$work/delayed" &
+owner=$!
+i=0; while [ ! -e "$cdir/delayed/control/ready" ] && [ "$i" -lt 40 ]; do busybox sleep .01; i=$((i+1)); done
+"$terra" exec delayed demo sh -c 'busybox sleep 2; echo late > /out/late' > "$work/dreply" &
+runner=$!
+i=0; while [ ! -e "$cdir/delayed/control/extra/ready" ] && [ "$i" -lt 40 ]; do busybox sleep .01; i=$((i+1)); done
+[ -e "$cdir/delayed/control/extra/ready" ]
+kill -STOP "$owner"
+rc=0; wait "$runner" || rc=$?
+kill -CONT "$owner"
+[ "$rc" -eq 137 ]
+grep -qF '"complete":true' "$work/dreply"
+wait "$owner"
+[ ! -e "$cdir/delayed/layer/merged/out/late" ]
+"$terra" container rm delayed > "$work/rmd"
+for d in /sys/fs/cgroup/conc-*; do [ ! -e "$d" ]; done
+printf '[exec] helper watches main termination independent of coordinator done\n'
+
+printf '[exec] compare runs\n'
+"$terra" run --rm --report "$reports/cmp1" alpha demo true > "$work/cmp1"
+"$terra" run --rm --report "$reports/cmp2" alpha demo true > "$work/cmp2"
+"$terra" scenario compare --regressions-only "$reports/cmp1" "$reports/cmp2" > "$work/cmp"
+
+echo 'exec: before cancellation'
+"$terra" run -d --name early alpha demo sleep 2 > "$work/early"
+
+"$terra" exec early demo sleep 2 > "$work/earlyout" 2> "$work/earlyerr" &
+pid=$!
+kill -STOP "$pid"
+kill -TERM "$pid"
+kill -CONT "$pid"
+rc=0; wait "$pid" || rc=$?
+[ "$rc" -ne 0 ]
+[ ! -e "$cdir/early/control/extra" ]
+[ -d "/proc/$(cat "$cdir/early/control/ready")" ]
+"$terra" exec early demo true > "$work/earlyok"
+"$terra" container stop early > "$work/earlystop"
+"$terra" container rm early > "$work/earlyrm"
+echo 'exec: early cancellation checked'
+
+# The intentionally retained layer and cgroup are reclaimed with this disposable VM.
+trap - EXIT
+printf '[exec] exec block cleanup\n'
+"$terra" run -d --name hold alpha demo sleep 2 > "$work/hold"
+"$terra" exec hold demo sleep 1 > "$work/block" 2> "$work/err" &
+runner=$!
+i=0; while [ ! -e "$cdir/hold/control/extra/ready" ] && [ "$i" -lt 40 ]; do busybox sleep .01; i=$((i+1)); done
+pid=$(cat "$cdir/hold/control/extra/ready")
+cg=$(cut -d: -f3 /proc/"$pid"/cgroup | head -1)
+case "$cg" in /conc-*/conc-*) ;; *) exit 1; esac
+[ -n "$cg" ]
+mkdir "/sys/fs/cgroup$cg/blocker"
+rc=0; wait "$runner" || rc=$?
+[ "$rc" -eq 1 ]
+grep -qF '"status":"ERROR"' "$work/block"
+grep -qF '"recovery_required"' "$work/block"
+grep -qF '"resource":"cgroup"' "$work/block"
+grep -qF '"report_name":"run-' "$work/block"
+grep -qF '"execution_role":"exec"' "$work/block"
+grep -qx 'populated 0' "/sys/fs/cgroup$cg/blocker/cgroup.events"
+[ -d "/proc/$(cat "$cdir/hold/control/ready")" ]
+[ -d "$cdir/hold/control/extra" ]
+[ -e "$cdir/hold" ]
+rc=0; "$terra" exec hold demo true > "$work/refused" 2>&1 || rc=$?
+[ "$rc" -ne 0 ]
+
+printf '[exec] stop held container\n'
+rc=0; "$terra" container stop hold > "$work/stop" 2>&1 || rc=$?
+[ "$rc" -ne 0 ]
+rc=0; "$terra" container status hold > "$work/held" || rc=$?; [ "$rc" -eq 1 ]
+grep -qF '"status":"recovery"' "$work/held"
+rc=0; "$terra" container rm hold > "$work/rm" 2>&1 || rc=$?
+[ "$rc" -ne 0 ]
+echo 'exec: retained recovery confirmed'

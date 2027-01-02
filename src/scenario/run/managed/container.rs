@@ -1,6 +1,7 @@
 mod extra;
 mod gate;
 pub(crate) use extra::exec;
+pub(in crate::scenario::run) use extra::reserve;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;

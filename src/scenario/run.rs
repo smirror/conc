@@ -676,6 +676,10 @@ fn run_suite(
                         fs::create_dir(&dir)?
                     };
                     let start = started.elapsed().as_micros();
+                    if let Some(layer) = retained.filter(|layer| layer.extra) {
+                        uninterrupted()?;
+                        managed::reserve(layer.layer)?;
+                    }
                     let trial = launch(base, &dir, case, None, retained)?;
                     Ok((trial, dir, id, i, start, started.elapsed().as_micros()))
                 };

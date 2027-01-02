@@ -60,6 +60,7 @@ pub(super) struct Observation<'a> {
     samples: Option<sampling::Sampler<'a>>,
     collector: Option<super::activity::Collector<'a>>,
     client_stop: bool,
+    pub(super) watch: Option<super::watch::Watch>,
     pub(super) control: Option<&'a std::path::Path>,
     pub(super) http: Option<super::http::Client<'a>>,
     kill_at: Option<Instant>,
@@ -76,6 +77,7 @@ impl<'a> Observation<'a> {
         pid: i32,
     ) -> Self {
         Self {
+            watch: None,
             client_stop: executed && request.client_stop,
             control: if executed {
                 request.control.as_deref()
@@ -238,6 +240,10 @@ pub(super) fn wait(
         let client_stop = killing.is_none()
             && !expired(deadline)
             && (control_error.is_some()
+                || observation
+                    .watch
+                    .as_ref()
+                    .is_some_and(super::watch::Watch::ended)
                 || control_stop
                 || observation
                     .http

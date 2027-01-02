@@ -3,6 +3,7 @@
 mod container;
 mod pins;
 mod registry;
+pub(super) use container::reserve;
 pub(crate) use container::{container, exec};
 
 use super::{run_report, service::Protocol, Case, Suite};

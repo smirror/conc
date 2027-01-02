@@ -56,24 +56,7 @@ pub(crate) fn exec(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     }
     super::super::pins::retained(&settings, &layer_path.join("merged"))?;
     state::verify_layer(&dir, &s)?;
-    let transition = gate::transition(&dir, &s)?;
-    if state::lock(&dir)?.is_some()
-        || gate::parent(&control, &s)? != req.suite.cases[0].config.limits.parent()
-    {
-        return Err(invalid());
-    }
-
-    if crate::artifact::present(&control.join("stop"))? {
-        return Err(invalid());
-    }
-    if crate::artifact::present(&control.join("extra"))? {
-        return Err(invalid());
-    }
-    // Create fresh helper control/extra directory (mode 0700, exclusive)
     let extra_dir = control.join("extra");
-    DirBuilder::new().mode(0o700).create(&extra_dir)?;
-    drop(transition);
-
     // Run perform with extra layer
     let result = perform(
         &req,
@@ -87,40 +70,84 @@ pub(crate) fn exec(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         }),
     );
 
-    let (code, mut view) = result?;
-    if view["complete"] != true {
-        return Err(invalid());
-    }
-    if view.get("recovery_required").is_some() {
-        return Err(invalid());
-    }
-    let events = view["events"].as_array().ok_or_else(invalid)?;
-    let has_cleanup_ok = events
-        .iter()
-        .any(|e| e["stage"] == "cleanup" && e["outcome"] == "ok");
-    let has_cleanup_bad = events
-        .iter()
-        .any(|e| e["stage"] == "cleanup" && e["outcome"] != "ok");
-    if !has_cleanup_ok || has_cleanup_bad {
-        return Err(invalid());
-    }
-    // Verify trusted files
-    crate::trusted::file(&req.destination.join("0001/execution.json"))?;
-    crate::trusted::file(&extra_dir.join("ready"))?;
+    let (code, mut view) = result.unwrap_or_else(|_| {
+        (
+            1,
+            serde_json::json!({
+                "status": "ERROR",
+                "complete": false,
+                "execution_role": "exec",
+                "generation": s.generation,
+                "report_name": req.destination.file_name().and_then(|n| n.to_str())
+            }),
+        )
+    });
+    let proof = (|| -> io::Result<u8> {
+        if view["complete"] != true {
+            return Err(invalid());
+        }
+        if view.get("recovery_required").is_some() {
+            return Err(invalid());
+        }
+        let events = view["events"].as_array().ok_or_else(invalid)?;
+        let has_cleanup_ok = events
+            .iter()
+            .any(|e| e["stage"] == "cleanup" && e["outcome"] == "ok");
+        let has_cleanup_bad = events
+            .iter()
+            .any(|e| e["stage"] == "cleanup" && e["outcome"] != "ok");
+        if !has_cleanup_ok || has_cleanup_bad {
+            return Err(invalid());
+        }
+        // Verify trusted files
+        crate::trusted::file(&req.destination.join("0001/execution.json"))?;
+        crate::trusted::file(&extra_dir.join("ready"))?;
 
-    // Read exit code from result.json
-    let result_path = req.destination.join("0001/result.json");
-    let result_file = fs::File::open(&result_path)?;
-    let result_json: serde_json::Value = serde_json::from_reader(result_file)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let exit_code = result_json["exit"]
-        .as_u64()
-        .and_then(|n| u8::try_from(n).ok())
-        .ok_or_else(invalid)?;
-    fs::remove_file(extra_dir.join("ready"))?;
-    fs::remove_dir(&extra_dir)?;
+        // Read exit code from result.json
+        let result_path = req.destination.join("0001/result.json");
+        let result_file = crate::trusted::file(&result_path)?;
+        let result_json: serde_json::Value = serde_json::from_reader(result_file)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let exit_code = result_json["exit"]
+            .as_u64()
+            .and_then(|n| u8::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        fs::remove_file(extra_dir.join("ready"))?;
+        fs::remove_dir(&extra_dir)?;
+        Ok(exit_code)
+    })();
     drop(_admission);
-    view["command_exit"] = exit_code.into();
-    println!("{}", view);
-    Ok(if exit_code == 0 { code } else { exit_code })
+    match proof {
+        Ok(exit_code) => {
+            view["command_exit"] = exit_code.into();
+            println!("{view}");
+            Ok(if exit_code == 0 { code } else { exit_code })
+        }
+        Err(_) => {
+            view["status"] = "ERROR".into();
+            if crate::trials::uninterrupted().is_err() {
+                view["interrupted"] = true.into();
+            }
+            if crate::artifact::present(&extra_dir).unwrap_or(true)
+                && view.get("recovery_required").is_none()
+            {
+                view["recovery_required"] = serde_json::json!({"resource": "exec"});
+            }
+            println!("{view}");
+            Ok(1)
+        }
+    }
+}
+
+pub(in crate::scenario::run) fn reserve(layer: &std::path::Path) -> io::Result<()> {
+    let dir = layer.parent().ok_or_else(invalid)?;
+    let s = state::load(dir)?;
+    let control = dir.join("control");
+    let _transition = gate::transition(dir, &s)?;
+    if state::lock(dir)?.is_some() || crate::artifact::present(&control.join("stop"))? {
+        return Err(invalid());
+    }
+    gate::parent(&control, &s)?;
+    crate::trials::uninterrupted()?;
+    DirBuilder::new().mode(0o700).create(control.join("extra"))
 }
