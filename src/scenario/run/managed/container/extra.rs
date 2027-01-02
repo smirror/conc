@@ -41,7 +41,11 @@ pub(crate) fn exec(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         return Err(invalid());
     }
     // Parse request from selector + forwarded args (pinned alias, no application options reinterpreted)
-    let mut req = Request::parse(std::iter::once(OsString::from(&s.selector)).chain(args))?;
+    let mut req = Request::parse_for(
+        std::iter::once(OsString::from(&s.selector)).chain(args),
+        true,
+        true,
+    )?;
 
     // Set name and parent limit
     req.name = Some(name.to_string());

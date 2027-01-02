@@ -19,6 +19,8 @@ pub(super) enum Protocol {
     OfflineLlm,
     #[serde(rename = "offline-http")]
     Http,
+    #[serde(rename = "live-http")]
+    LiveHttp,
 }
 
 #[derive(Clone, Copy)]
@@ -32,7 +34,7 @@ impl Protocol {
         match self {
             Self::OfflineService => Transport::Stdio(stdio::SERVICE),
             Self::OfflineLlm => Transport::Stdio(stdio::INFERENCE),
-            Self::Http => Transport::Http,
+            Self::Http | Self::LiveHttp => Transport::Http,
         }
     }
 
@@ -40,7 +42,14 @@ impl Protocol {
         matches!(self.transport(), Transport::Http)
     }
 
+    pub(super) fn live(self) -> bool {
+        matches!(self, Self::LiveHttp)
+    }
+
     pub(super) fn expected_exit(self) -> u8 {
+        if self.live() {
+            return 0;
+        }
         match self.transport() {
             Transport::Http => 137,
             Transport::Stdio(_) => 0,
@@ -48,6 +57,14 @@ impl Protocol {
     }
 
     pub(super) fn validate(self, case: &super::Case) -> io::Result<()> {
+        if self.live() {
+            if case.config.exchange.is_none() {
+                return Err(invalid("live-http requires exchange configuration"));
+            }
+            if case.config.listen().is_none() {
+                return Err(invalid("live-http requires exact listener configuration"));
+            }
+        }
         if self.requires_input()
             && (case.command.len() != 1
                 || case.config.limits.pids != Some(1)
@@ -150,6 +167,13 @@ impl Receipt {
 }
 
 pub(super) fn verify(dir: &Path, result: &Value, protocol: Option<Protocol>) -> io::Result<bool> {
+    if protocol.is_some_and(Protocol::live) {
+        return if result.get("service").is_none() {
+            Ok(true)
+        } else {
+            Err(invalid("unexpected verifier receipt on live main"))
+        };
+    }
     match (protocol.map(Protocol::transport), result.get("service")) {
         (None, None) => Ok(true),
         (Some(Transport::Http), Some(saved)) => {
@@ -230,4 +254,54 @@ fn receipt_cannot_skip_wait_or_claim_a_different_response() {
     assert!(!receipt.consistent(stdio::INFERENCE, transcript, true));
     receipt.waited = false;
     assert!(!receipt.consistent(service, transcript, true));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_http_roundtrip() {
+        let serialized = serde_json::to_string(&Protocol::LiveHttp).unwrap();
+        assert_eq!(serialized, "\"live-http\"");
+        let deserialized: Protocol = serde_json::from_str("\"live-http\"").unwrap();
+        assert!(matches!(deserialized, Protocol::LiveHttp));
+    }
+
+    #[test]
+    fn live_http_distinguished_from_offline_http() {
+        let live = Protocol::LiveHttp;
+        let offline = Protocol::Http;
+        assert!(live.live());
+        assert!(!offline.live());
+        assert!(live.socket());
+        assert!(offline.socket());
+    }
+
+    #[test]
+    fn live_http_expected_exit_zero() {
+        assert_eq!(Protocol::LiveHttp.expected_exit(), 0);
+        assert_eq!(Protocol::Http.expected_exit(), 137);
+    }
+
+    #[test]
+    fn live_http_no_service_receipt() {
+        use serde_json::json;
+        let result_no_service = json!({});
+        let result_with_service = json!({"service": {"some": "data"}});
+        // No service key: Ok(true)
+        let ok = super::super::service::verify(
+            std::path::Path::new("/nonexistent"),
+            &result_no_service,
+            Some(Protocol::LiveHttp),
+        );
+        assert!(ok.unwrap());
+        // With service key: Err
+        let err = super::super::service::verify(
+            std::path::Path::new("/nonexistent"),
+            &result_with_service,
+            Some(Protocol::LiveHttp),
+        );
+        assert!(err.is_err());
+    }
 }

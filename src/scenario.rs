@@ -80,7 +80,7 @@ pub(crate) fn verify_stop(
     // Only the HTTP lifecycle carries an additional supervisor receipt.
     let mut ordinary;
     let stop = if service::Protocol::deserialize(&case["lifecycle"])
-        .is_ok_and(service::Protocol::socket)
+        .is_ok_and(|p| p.socket() && !p.live())
     {
         ordinary = evidence.clone();
         let receipt = ordinary

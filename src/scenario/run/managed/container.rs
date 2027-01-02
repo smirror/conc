@@ -11,9 +11,11 @@ use std::os::unix::fs::MetadataExt;
 use super::{invalid, Request};
 
 mod control;
+mod live;
 mod owner;
 mod remove;
 mod state;
+mod verification;
 
 pub(super) fn valid(name: &str) -> bool {
     state::valid(name)
@@ -22,6 +24,7 @@ pub(super) fn valid(name: &str) -> bool {
 pub(crate) fn container(verb: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     match verb {
         "create" => new(Request::parse(args)?, true),
+        "verify" => verification::command(args),
         "start" | "stop" | "rm" | "status" => {
             let name_os = args.next().ok_or_else(invalid)?;
             if args.next().is_some() {

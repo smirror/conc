@@ -175,7 +175,12 @@ pub(super) fn drain(dir: &Path, s: &State, control: &Path) -> io::Result<()> {
             if artifact::present(&control.join("extra"))? {
                 return Err(io::Error::other("exec recovery required"));
             }
-            return Ok(());
+            let budget = crate::trusted::file(&control.join("budget"))?;
+            match budget.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(std::fs::TryLockError::WouldBlock) => (),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
         }
         sleep(Duration::from_millis(10));
     }

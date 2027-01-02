@@ -254,7 +254,8 @@ impl Observation {
             listen_bound,
             coverage: coverage(report, result).0,
             model_open,
-            service: (!case["lifecycle"].is_null()).then(|| result["service"].clone()),
+            service: (!case["lifecycle"].is_null() && case["lifecycle"] != "live-http")
+                .then(|| result["service"].clone()),
         }
     }
 }

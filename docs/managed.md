@@ -120,6 +120,37 @@ terra container rm live
 
 再現は `python3 -B tests/vm.py environment container exec`。成功・終了42・中断・停止競合・主実行の自然終了、子孫と cgroup の回収、および停止後の拒否を確認する。最後の回収失敗試験は保全と再利用拒否を確認してから、専用 VM ごと回収する。
 
+## 新規起動と稼働中の検証を選ぶ（#46 ⑨）
+
+新しい作業層を比較の基準にするなら `--clean`、利用中のサービスに要求を送るなら `--live` を使う。どちらも外部経路のない専用 Linux VM が前提。従来の PID 検査 `terra verify` や `--scenario offline-http` の停止契約は変わらない。
+
+例の `webenv` は上の登録手順で、[常駐実行](resident.md) のサーバーと入力を使う。`web` は `/bin/darkhttpd`。実行ディレクトリに `/bin` と `/lib`、読み取りに `/input`、書き込みに `/out` を指定し、実行物・ローダー・入力をすべて固定する。`network` は `external:false`、`loopback:true`、`config.access.listen` は `18082` のみ。`config.exchange` の `path` を `/probe.txt`、`response_sha256` を `/input/probe.txt` の SHA-256 にする。設定例と検証コマンドの全体は `tests/verification.sh`。主実行の期限はこの例で7秒（管理上限9秒）。起動後の手順は続けて実行する。
+
+```sh
+terra container verify --clean --report "$work/reports/clean" --scenario offline-http webenv web /input --addr 127.0.0.1 --port 18082 --no-listing
+terra check "$work/reports/clean"
+
+terra run -d --name web1 --scenario live-http webenv web /input --addr 127.0.0.1 --port 18082 --no-listing
+terra container verify --live web1 --count 3 --timeout-ms 1500
+terra container verify --live web1
+terra container status web1
+terra container stop web1
+terra container rm web1
+```
+
+| 操作 | 検証側が所有するもの | 何を確認できるか |
+| --- | --- | --- |
+| `--clean` | 専用の新規層、対象、クライアント | 起動・監査から応答、停止、回収まで。失敗時も回収を試み、未確認なら保全する。 |
+| `--live` | 検証クライアントとその接続だけ | 検証区間の応答と終了時点の主実行の生存。主実行の全期間の観測や停止は含まない。 |
+
+- `live-http` は対象を起動するだけで、検証要求は自動送信しない。稼働中は登録版と起動世代を再照合し、保持した主プロセスのネットワーク名前空間内でのみ `127.0.0.1` に接続する。外部 URL・ホスト側の公開ポート・引数でのポート変更はない。`exec` は別の隔離ネットワークで、主の待受許可を受け取らない。
+- `--count` は既定1、1〜8。同じ登録済み要求を順に送り、不一致・失敗時はそこで止める。POST は登録済みの準備確認を先に行う。送信を始めた要求の自動再送はしない。**要求による書き込みなどの副作用は戻らない**。繰り返してよい入力だけを指定する。
+- `--timeout-ms` は通信全体の制限で、1〜2000かつ主実行の設定値以下。既定は1000と上限の小さい方。事前の設定・ファイル照合や結果保存の時間は別。検証側の中断・期限切れは主実行や並行する `exec` を停止しない。主実行の期限も延びない。利用者が全体を停止した場合は両方の終了を待つ。
+- 1コンテナにつき同時に1件の `--live` と1件の `exec` を許す。検証クライアントは別プロセスを起動せず、専用スレッドを終了してから結果を返す。アプリの標準出力・標準エラーを転送せず、検証結果に要求・応答本文を載せない。
+- `--live` の `report_name` は保存先の `live-…/live.json` を指す。`receipt` の `attempted`、`sent`、`accepted` は準備確認を除いた試行・送信完了・検査合格の件数。全件合格、接続終了、主実行の生存確認で `PASS`（終了0）。応答不一致は `FAIL`、通信期限・中断などによる証拠不足は `UNKNOWN`（ともに終了1）。引数不正・停止済み・同時検証の拒否は終了2、世代照合エラーなどの実行時障害は終了125。`PASS` は今回の要求に限った判定で、主実行の隔離・観測の最終判定ではない。終了後の主実行の記録は独立して検査する。
+
+再現は `python3 -B tests/vm.py verification resident exec`。実サービスへの複数要求・応答不一致に加え、合成対照として専用 VM 内で主実行の cgroup だけを一時停止し、通信期限・検証中断後の応答継続と全体停止時の追加実行回収を確認する。
+
 ## 実行と再検査
 
 ```sh
