@@ -35,6 +35,12 @@ fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
 }
 
 impl Watch {
+    pub(super) fn leader(&self) -> &OwnedFd {
+        &self.0[0]
+    }
+    pub(super) fn live(control: &Path) -> io::Result<Self> {
+        Self::from_control(control)
+    }
     pub(super) fn open(control: Option<&Path>) -> io::Result<Option<Self>> {
         let path = match control {
             Some(p) => p,
@@ -47,6 +53,10 @@ impl Watch {
             .parent()
             .ok_or_else(|| io::Error::other("missing control parent"))?;
 
+        Self::from_control(control).map(Some)
+    }
+
+    fn from_control(control: &Path) -> io::Result<Self> {
         let mut ready = String::new();
         trusted::file(&control.join("ready"))?
             .take(32)
@@ -102,7 +112,7 @@ impl Watch {
             }
         }
 
-        Ok(Some(Watch([main_fd, owner_fd])))
+        Ok(Watch([main_fd, owner_fd]))
     }
 
     pub(super) fn ended(&self) -> bool {

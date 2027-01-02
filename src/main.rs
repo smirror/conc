@@ -57,6 +57,9 @@ const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/comman
        terra run --scenario offline-http --report NEW_REPORT -- PROGRAM [ARG ...]
        terra run --scenario offline-llm --report NEW_REPORT -- PROGRAM
        terra run [-d] [--name NAME] [--rm] [OPTIONS] ENV PROGRAM [ARG ...]
+       terra container verify --clean [--report NEW_REPORT] --scenario offline-http ENV PROGRAM [ARG ...]
+       terra container verify --live NAME [--count N] [--timeout-ms N]
+       terra run -d --name NAME --scenario live-http ENV PROGRAM [ARG ...]
        terra exec NAME PROGRAM [ARG ...]
        terra container create --name NAME ENV PROGRAM [ARG ...]
        terra container start|stop|status|rm NAME
@@ -115,6 +118,8 @@ struct Run {
     control: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     kill_after_ms: Option<u32>,
+    #[cfg(target_os = "linux")]
+    live_main: bool,
     config: plan::Config,
 }
 
@@ -274,6 +279,8 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             Some("--config") => {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
             }
+            #[cfg(target_os = "linux")]
+            Some("--live-main") if verb == "run" && !request.live_main => request.live_main = true,
             #[cfg(target_os = "linux")]
             Some("--client-stop") if verb == "run" && !request.client_stop => {
                 request.client_stop = true

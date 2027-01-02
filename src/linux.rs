@@ -20,6 +20,8 @@ pub(crate) use budget::Budget;
 mod execution;
 mod group;
 mod http;
+mod live;
+pub(crate) use live::probe;
 mod mounts;
 mod network;
 mod preflight;
@@ -71,6 +73,7 @@ fn launch(
     let http = request
         .config
         .listen()
+        .filter(|_| !request.live_main)
         .map(|port| {
             let exchange = request.config.exchange.clone().unwrap_or_default();
             exchange
@@ -235,6 +238,20 @@ fn prepare(request: &Run) -> io::Result<Option<access::Mapping>> {
         }
     }
     request.config.validate_audit(request.audit.is_some())?;
+    if request.live_main
+        && !(request
+            .control
+            .as_deref()
+            .is_some_and(|p| p.ends_with("control"))
+            && request.client_stop
+            && request.config.listen().is_some()
+            && request.config.exchange.is_some()
+            && request.config.limits.parent.is_some())
+    {
+        return Err(io::Error::other(
+            "live-main requires control ending in \"control\", client-stop, listen, exchange, and parent limit",
+        ));
+    }
     if request.config.listen().is_some()
         && (!request.client_stop
             || request.config.limits.controls().count() != 3

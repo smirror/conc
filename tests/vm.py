@@ -123,7 +123,7 @@ def stage(root, suites, upstream):
             REPO / 'fixtures/activity_probe.rs', '-o', root / 'probe')
     if 'http' in suites:
         stage_http(root)
-    if 'resident' in suites:
+    if {'resident', 'verification'}.intersection(suites):
         stage_resident(root)
     if 'service' in suites:
         run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',

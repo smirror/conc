@@ -178,7 +178,14 @@ struct Request {
     options: Vec<String>,
 }
 impl Request {
-    fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
+    fn parse(args: impl Iterator<Item = OsString>) -> io::Result<Self> {
+        Self::parse_for(args, false, false)
+    }
+    fn parse_for(
+        mut args: impl Iterator<Item = OsString>,
+        extra: bool,
+        require_selection: bool,
+    ) -> io::Result<Self> {
         let mut report = None;
         let mut checks = Vec::new();
         let mut srt = false;
@@ -196,7 +203,7 @@ impl Request {
                     .ok_or_else(invalid)
             };
             match flag.to_str() {
-                Some("--") => break None,
+                Some("--") if !require_selection => break None,
                 Some("--with-srt") if !srt => srt = true,
                 Some("--behavior") if !behavior => behavior = true,
                 Some("--scenario") if lifecycle.is_none() => {
@@ -245,14 +252,26 @@ impl Request {
             }
         }
         let checks = check::Options::parse(checks.into_iter())?;
-        let settings = Settings::load(selection.as_ref())?;
+        let mut settings = Settings::load(selection.as_ref())?;
+        if lifecycle.is_some_and(Protocol::live)
+            && (selection.is_none() || extra || settings.config.exchange.is_none())
+        {
+            return Err(invalid());
+        }
+        if extra {
+            if selection.is_none() || lifecycle.is_some() {
+                return Err(invalid());
+            }
+            settings.config.exchange = None;
+            settings.config.access.as_mut().ok_or_else(invalid)?.listen = None;
+        }
         if lifecycle.is_some_and(Protocol::socket) != settings.config.listen().is_some()
             || (settings
                 .config
                 .exchange
                 .as_ref()
                 .is_some_and(|e| e.is_post())
-                && !matches!(lifecycle, Some(Protocol::Http)))
+                && !matches!(lifecycle, Some(Protocol::Http | Protocol::LiveHttp)))
         {
             return Err(invalid());
         }

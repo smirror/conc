@@ -12,7 +12,7 @@ use std::{
 const TICK: Duration = Duration::from_millis(5);
 const MAX: usize = 4096;
 
-fn valid(exchange: &Exchange, bytes: &[u8], readiness: bool) -> bool {
+pub(super) fn valid(exchange: &Exchange, bytes: &[u8], readiness: bool) -> bool {
     let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
     };

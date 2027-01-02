@@ -416,6 +416,12 @@ fn execute(
     if case.lifecycle.is_some() || retained.is_some() {
         cmd.arg("--client-stop");
     }
+    if case.lifecycle.is_some_and(service::Protocol::live) {
+        if retained.is_none_or(|r| r.extra) {
+            return Err(invalid("live-http requires managed container main"));
+        }
+        cmd.arg("--live-main");
+    }
     if let Some(layer) = retained {
         let mut control = work
             .parent()
@@ -464,7 +470,9 @@ fn execute(
     let capture = |path: &Path| -> io::Result<Stdio> {
         let file = File::create_new(path)?;
         Ok(
-            if case.config.exchange.as_ref().is_some_and(|e| e.is_post()) {
+            if case.lifecycle.is_some_and(service::Protocol::live)
+                || case.config.exchange.as_ref().is_some_and(|e| e.is_post())
+            {
                 Stdio::null()
             } else {
                 file.into()
@@ -538,7 +546,7 @@ fn inspect_result(
             Execution::confirm_reserved_exit(&evidence)?;
             report["executed"] = true.into();
         }
-        if case.config.listen().is_some() {
+        if case.config.listen().is_some() && !case.lifecycle.is_some_and(service::Protocol::live) {
             report["service"] = evidence["http"].clone();
             matched &= service::verify(dir, &report, case.lifecycle)?;
         }
