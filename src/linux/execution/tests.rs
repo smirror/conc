@@ -189,10 +189,18 @@ fn coexistence() -> io::Result<()> {
     ping_main(&main_exec, &mut main_sock)?;
 
     // shut down main via production API
-    main_exec.signal(libc::SIGKILL)?;
+    assert!(
+        main_exec.signal(libc::SIGKILL)?,
+        "main: SIGKILL delivery must return true"
+    );
     let raw_main = main_exec.after_kill(false)?;
     assert!(libc::WIFSIGNALED(raw_main), "main: must be signaled");
-    println!("[coexistence] main terminated — all cases passed");
+    assert_eq!(
+        libc::WTERMSIG(raw_main),
+        libc::SIGKILL,
+        "main: must be killed by SIGKILL"
+    );
+    println!("[coexistence] cleanup OK");
 
     Ok(())
 }
