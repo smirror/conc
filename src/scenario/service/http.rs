@@ -33,7 +33,6 @@ fn resource(path: &str) -> bool {
 }
 
 impl Exchange {
-    #[cfg(target_os = "linux")]
     pub(crate) fn is_post(&self) -> bool {
         self.post_sha256.is_some()
     }

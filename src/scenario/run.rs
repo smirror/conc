@@ -533,13 +533,6 @@ fn sweep(failed: bool) -> io::Result<bool> {
 
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
-    if suite
-        .cases
-        .iter()
-        .any(|case| case.config.exchange.as_ref().is_some_and(|e| e.is_post()))
-    {
-        return Err(invalid("POST requires a managed input manifest"));
-    }
     let (summary, ok) = run_report(base, &suite, out, &mut None)?;
     println!("{summary}");
     Ok(u8::from(!ok))
