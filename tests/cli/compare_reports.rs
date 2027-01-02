@@ -333,3 +333,100 @@ fn incomplete_or_corrupt_reports_fail_without_a_diff() {
     fs::write(&path, "{").unwrap();
     reject("EOF while parsing an object at line 1 column 1");
 }
+
+fn check(root: &Path, options: &[&str], expected: &str) -> Value {
+    let mut args = vec!["check", root.to_str().unwrap()];
+    args.extend_from_slice(options);
+    let out = terra(&args);
+    let code = i32::from(expected != "PASS");
+    assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+    assert!(out.stderr.is_empty());
+    let verdict: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(verdict["status"], expected, "{args:?}: {verdict}");
+    verdict
+}
+
+// Seal a completed run so legacy cleanup uncertainty cannot mask a false PASS.
+fn observation_report(root: &Path, behavior: bool, exit: u8) {
+    let dir = root.join("0001");
+    let mut saved = case();
+    saved["config"]["access"] = json!({"execute":["/bin"]});
+    report(root, saved.clone(), exit, None);
+    let summary = root.join("summary.json");
+    let stop = json!({"signal":null,"timed_out":false,"oom_kill":null,"injected":false});
+    fs::write(dir.join("execution.json"), stop.to_string()).unwrap();
+
+    // Reuse the legacy projection for the shared stages; only preparation and
+    // run identity differ. Cleanup is supplied by the final receipt.
+    let out = terra(&["inspect", root.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let mut view: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = view["events"].as_array_mut().unwrap();
+    rows.pop();
+    rows[0]["outcome"] = "ok".into();
+    rows[0]["missing"] = Value::Null;
+    let run = "000102030405060708090a0b0c0d0e0f";
+    for row in rows.iter_mut() {
+        row["run_id"] = run.into();
+    }
+    fs::write(dir.join("events.json"), serde_json::to_vec(rows).unwrap()).unwrap();
+    let header = json!({"format_version":1,"run_id":run,"trial_count":1});
+    let mut receipt = json!({"trial_id":"0001","matched":exit==0,"cleanup_ok":true});
+    if behavior {
+        saved["behavior"] = true.into();
+        fs::write(dir.join("case.json"), saved.to_string()).unwrap();
+        let activity = json!({"format_version":1,"gaps":["interrupted"],
+            "events":[{"kind":"exec","actor":1}]})
+        .to_string();
+        receipt["behavior_sha256"] = hash(&activity).into();
+        fs::write(dir.join("behavior.json"), activity).unwrap();
+    }
+    for name in ["case", "result", "events"] {
+        let text = fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
+        receipt[format!("{name}_sha256")] = hash(&text).into();
+    }
+    let end = json!({"format_version":1,"run_id":run,"complete":true,"trials":[receipt],
+                     "summary_sha256":hash(&fs::read_to_string(summary).unwrap())});
+    fs::write(root.join("run.json"), header.to_string()).unwrap();
+    fs::write(root.join("run-end.json"), end.to_string()).unwrap();
+}
+
+#[test]
+fn requested_observation_gap_survives_profile_selection() {
+    let tmp = scratch("observation-gap");
+    observation_report(&tmp.0, true, 0);
+    check(&tmp.0, &[], "UNKNOWN");
+    check(&tmp.0, &["--profile", "lifecycle"], "UNKNOWN");
+    let mut strict = vec!["--profile", "strict", "--skip", "audit"];
+    check(&tmp.0, &strict, "UNKNOWN");
+    strict.extend(["--skip", "samples"]);
+    check(&tmp.0, &strict, "UNKNOWN");
+}
+
+#[test]
+fn expectation_failure_outweighs_observation_gap() {
+    let tmp = scratch("observation-failure");
+    observation_report(&tmp.0, true, 7);
+    let verdict = check(&tmp.0, &[], "FAIL");
+    assert!(verdict["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["check"] == "expectations" && row["status"] == "FAIL"));
+}
+
+#[test]
+fn unrequested_observation_is_optional_but_legacy_cleanup_is_unknown() {
+    let tmp = scratch("observation-optional");
+    observation_report(&tmp.0, false, 0);
+    check(&tmp.0, &[], "PASS");
+    check(&tmp.0, &["--profile", "lifecycle"], "PASS");
+    let legacy = tmp.0.join("legacy");
+    report(&legacy, case(), 0, None);
+    fs::copy(
+        tmp.0.join("0001/execution.json"),
+        legacy.join("0001/execution.json"),
+    )
+    .unwrap();
+    check(&legacy, &[], "UNKNOWN");
+}

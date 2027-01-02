@@ -1,6 +1,6 @@
 # 対象と子孫の通信・ファイル・資源を調べる（M49・M50）
 
-外部経路のない使い捨て Linux VM 内で、[初回設定](managed.md)を済ませた信頼済みの対象だけを実行する。既存の起動監査は制約が有効かを検証する。`--behavior` は別に、その制約の下で実行した対象の操作を記録する。指定しない実行では追加の観測を行わない。
+外部経路のない使い捨て Linux VM 内で、[初回設定](managed.md)を済ませた信頼済みの対象だけを実行する。既存の起動監査は制約が有効かを検証する。`--behavior` は別に、その制約の下で実行した対象の操作を記録する。`offline-*` シナリオでは明示的に指定しなくても観測を行う。
 
 ```sh
 terra run --behavior --report "$work/reports/observed" -- demo cat /input/value
@@ -9,11 +9,18 @@ terra behavior "$work/reports/observed"
 
 `scenario test` の通常コマンドでもケースに `"behavior":true` を設定できる。単体では `terra run ROOTFS --config FILE --behavior NEW_FILE -- /bin/probe quiet` のように新規ファイルを指定する。期限と隔離ネットワーク（`access` または専用 `service`）が必要。単体ファイルは封印済みレポートではない。記録再生・OCI・SRT 事前確認への付加には対応しない。
 
+## 観測の合格条件
+
+実行時も、保存したレポートを [`terra check`](checks.md) で判定するときも、`behavior` の検査は観測を要求した試行だけに適用する。合格には試行ごとに `coverage` が `complete` であることが必要で、`partial` や `unknown` は `PASS` にならない。証拠不足は `UNKNOWN` とし、確認済みの違反や他の検査の失敗はそのまま残す。
+
+- `offline-*` ではサービスの停止確認（`stopped:true`）も必要。停止していなければ観測に欠落があっても `FAIL`、停止を確認できなければ `UNKNOWN` になる。
+- `offline-llm` ではさらに、対象自身（`actor:1`）が `/input/model.bin` を読み取り用に開く操作（`read`）に成功した記録が必要。観測できなければ `model_open_observed` は `false` で、サービスが停止していても `UNKNOWN` になる。開いたことは、内容を読み込んだことや推論に使ったことの証明ではない。
+
 ## 読み方
 
 `terra behavior REPORT` は対象を再実行しない。従来の `inspect` と `export` の段階イベントはそのままに、試行別 `behavior.json` のダイジェストを終了記録に含める。読み取り時には型、実行・試行との対応、生成から終了までの主体の整合性を検証する。ハッシュは改変検出用であり、作成者の署名ではない。
 
-- `trials[].coverage` は、下記の対象範囲で終了まで追跡できた場合は `complete`、記録上限や対応外操作などの欠落があれば `partial`、未取得は `unknown`。終了値は全試行の観測完了 0、未完了・不足 1、破損・不正な指定 2。0 は「通信がなかった」「ルールに合格した」を意味しない。管理実行では要求した観測が欠ければ、それ以外が成功でも `UNKNOWN` とする。実行や検査の失敗は消さない。
+- `trials[].coverage` は、下記の対象範囲で終了まで追跡できた場合は `complete`、記録上限や対応外操作などの欠落があれば `partial`、未取得は `unknown`。終了値は全試行の観測完了 0、未完了・不足 1、破損・不正な指定 2。0 は「通信がなかった」「ルールに合格した」を意味しない。観測の完了と `behavior` 検査の合否は別に判定する。
 - `behavior.events` の `actor:1` は対象。`spawn` の `child` が新しい実行主体で、以降その番号で追跡する。スレッドも別の主体として数える。`exec` は実行イメージの切替成功、`exec_failed` は観測開始後の切替失敗、`exit` は終了値かシグナルを表す。スレッドが別の実行イメージに切り替わりグループの先頭を置き換えると、`replaced` の `by` が以後の主体になる。番号は試行内だけで有効で、カーネル PID ではない。
 - `network` は `socket`、`bind`、`connect`、送信先を指定した `send` や接続済み UDP 送信などのシステムコール単位。IPv4/IPv6、TCP/UDP、指定先のアドレス・ポート、呼び出し結果を記録する。ソケット作成時の拒否では宛先はまだ不明である。`dns_query_header` は UDP/53 宛ての送信で先頭 12 バイトに単一質問を示す DNS ヘッダーを確認したこと。名前解決の成功や受信内容までは示さない。宛先は機密になり得るため出力を公開する前に確認する。
 - `denied` は適用したソケット制限と `EPERM`（`socket_filter`）、許可されていない TCP ポートへの接続と `EACCES`（`tcp_port`）、または許可のない TCP 待受アドレスへの `bind` と `EACCES`（`tcp_bind`）の対応を確認したもの。単なる通信エラーは `failed`、非同期接続の開始は `pending`。`ok` はその呼び出しの成功で、相手の受信や応答の保証ではない。

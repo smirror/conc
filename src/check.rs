@@ -153,7 +153,53 @@ fn a_peer_cannot_supply_missing_cleanup() {
     assert_eq!(result["findings"][1]["trial_id"], "0002");
 }
 
-pub(crate) fn evaluate(root: &Path, view: &Value, options: &Options) -> io::Result<Value> {
+fn observation_check(observations: &[crate::journal::Observation]) -> Value {
+    let findings: Vec<_> = observations
+        .iter()
+        .map(|obs| {
+            let mut row = json!({"trial_id":obs.trial_id,"coverage":obs.coverage});
+            if let Some(open) = obs.model_open {
+                row["model_open_observed"] = open.into();
+            }
+            let stopped = obs.service.as_ref().map(|s| s["stopped"].as_bool());
+            if let Some(stop) = stopped {
+                row["stopped"] = json!(stop);
+            }
+            row["status"] = match stopped {
+                Some(Some(false)) => "FAIL",
+                Some(None) => "UNKNOWN",
+                _ if obs.coverage != "complete" || obs.model_open == Some(false) => "UNKNOWN",
+                _ => "PASS",
+            }
+            .into();
+            row
+        })
+        .collect();
+    json!({"check":"behavior", "required":true,"status":status(&findings),"findings":findings})
+}
+
+#[test]
+fn observation_requirements_apply_to_each_trial() {
+    let mut obs = [true, false].map(|open| crate::journal::Observation {
+        trial_id: if open { "0001" } else { "0002" }.into(),
+        coverage: "complete",
+        model_open: Some(open),
+        service: Some(json!({"stopped":true})),
+    });
+    let row = observation_check(&obs);
+    assert_eq!(row["findings"][0]["status"], "PASS");
+    assert_eq!(row["findings"][1]["model_open_observed"], false);
+    assert_eq!(row["status"], "UNKNOWN");
+    obs[0].service = Some(json!({"stopped":false}));
+    assert_eq!(observation_check(&obs)["status"], "FAIL");
+}
+
+pub(crate) fn evaluate(
+    root: &Path,
+    evidence: &crate::journal::Evidence,
+    options: &Options,
+) -> io::Result<Value> {
+    let view = &evidence.view;
     let mut rows = Vec::new();
     for name in REQUIRED
         .into_iter()
@@ -167,6 +213,9 @@ pub(crate) fn evaluate(root: &Path, view: &Value, options: &Options) -> io::Resu
         row["check"] = name.into();
         row["required"] = REQUIRED.contains(&name).into();
         rows.push(row);
+    }
+    if !evidence.observations.is_empty() {
+        rows.push(observation_check(&evidence.observations));
     }
     if let Some(path) = &options.srt {
         let mut row = import::load(path, view).unwrap_or_else(|_| json!({"status":"ERROR"}));
@@ -187,17 +236,17 @@ pub(crate) fn evaluate(root: &Path, view: &Value, options: &Options) -> io::Resu
 pub(crate) fn cli(verb: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let root = PathBuf::from(args.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?);
     let options = Options::parse(args)?;
-    let view = crate::journal::evidence(&root)?;
+    let evidence = crate::journal::evidence(&root)?;
     if verb == "import" {
         if options.profile.is_some() || !options.skip.is_empty() || options.plugin.is_some() {
             return Err(invalid());
         }
         let path = options.srt.ok_or_else(invalid)?;
-        let capture = import::load(&path, &view).map_err(|_| invalid())?;
+        let capture = import::load(&path, &evidence.view).map_err(|_| invalid())?;
         println!("{capture}");
         return Ok(0);
     }
-    let report = evaluate(&root, &view, &options)?;
+    let report = evaluate(&root, &evidence, &options)?;
     println!("{report}");
     Ok(u8::from(report["status"] != "PASS"))
 }
