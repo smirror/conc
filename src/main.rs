@@ -86,6 +86,8 @@ const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/comman
        terra scenario test BASE SPEC NEW_REPORT
        terra scenario diff REPORT ID ID
        terra scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER
+       terra check --scope REPORT
+       terra scenario compare --scope BEFORE AFTER
        terra scenario compare --behavior BEFORE AFTER
        terra scenario limits REPORT
        terra scenario replay BASE REPORT ID NEW_REPORT

@@ -88,6 +88,8 @@ for g in 1 2; do
 
     "$terra" container stop svc1 > "$work/status"
     "$terra" container status svc1 | grep -q '"status":"stopped"'
+    grep -oE 'run-[0-9a-f]{32}' "$cdir/svc1/state.json" | head -1 > "$work/gen$g"
+    [ -s "$work/gen$g" ]
     [ ! -d "/proc/$pid" ]
 done
 
@@ -96,6 +98,20 @@ if "$terra" container rm svc1 > "$work/status" 2>&1; then exit 1; fi
 [ -f "$cdir/svc1/layer/unowned" ]
 rm "$cdir/svc1/layer/unowned"
 "$terra" container rm svc1 > "$work/status"
+(
+unset TERA_ENVIRONMENTS TERA_MANAGED
+echo 'container: saved generations'
+before=$reports/$(cat "$work/gen1")
+after=$reports/$(cat "$work/gen2")
+[ "$before" != "$after" ]
+[ -f "$before/run-end.json" ]
+[ -f "$after/run-end.json" ]
+rc=0; "$terra" scenario compare --scope "$before" "$after" > "$work/carry" || rc=$?
+[ "$rc" -eq 1 ]
+for field in '"layer":"same"' '"generation":1' '"generation":2' '"layer_history":"carried"' '"observation_window":"main_execution"' '"comparable":false' '"regression":false'; do
+  grep -qF "$field" "$work/carry" || { echo "missing $field"; exit 1; }
+done
+)
 echo "ALL OK"
 
 "$terra" run --name kept --report "$reports/kept" alpha demo sh -c 'echo data > /out/kept' > "$work/result"

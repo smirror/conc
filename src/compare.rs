@@ -3,6 +3,7 @@
 mod behavior;
 mod formats;
 pub(crate) mod limits;
+pub(crate) mod scope;
 
 use crate::artifact::{digest, present, read_json};
 use crate::provenance::{InputEvidence, ReportBase};
@@ -156,6 +157,11 @@ fn changed_keys<'a>(before: &'a Value, after: &'a Value) -> BTreeSet<&'a str> {
 }
 
 fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
+    if let Some(field) = scope::meta::guard(&old.result, &new.result).filter(|field| {
+        *field != "shared_history" || old.result["matched"] != new.result["matched"]
+    }) {
+        return Some(json!({"id":id,"kind":"environment_changed","fields":[field]}));
+    }
     if old.case != new.case {
         // A changed invocation or expectation isn't evidence of a regression.
         return Some(
@@ -183,6 +189,21 @@ fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
             .collect::<Vec<_>>();
         return Some(json!({"id":id,"kind":kind,"checks":checks}));
     }
+    // The legacy gate deliberately compares changed application and input bytes.
+    // A different platform or runtime is not an application regression.
+    if a["matched"] != b["matched"]
+        && old
+            .origin
+            .as_ref()
+            .zip(new.origin.as_ref())
+            .is_some_and(|(x, y)| {
+                x.changes(y)
+                    .iter()
+                    .any(|field| matches!(*field, "platform" | "runtime"))
+            })
+    {
+        return Some(json!({"id": id, "kind": "environment_changed", "fields": ["provenance"]}));
+    }
     let kind = match (a["matched"].as_bool(), b["matched"].as_bool()) {
         (Some(true), Some(false)) => "regression",
         (Some(false), Some(true)) => "fixed",
@@ -200,6 +221,9 @@ fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
 
 fn comparable(mut report: Report) -> Report {
     for e in report.values_mut() {
+        if scope::meta::stamp(&e.result).is_none() {
+            continue;
+        }
         let meta = &e.result["container_execution"];
         let check = &e.result["audit"]["checks"]["cgroup.parent"];
         let parent = &e.case["config"]["limits"]["parent"];
@@ -228,8 +252,9 @@ fn comparable(mut report: Report) -> Report {
             e.result["audit"]["checks"]["cgroup.parent"][k] = "container-budget".into();
         }
         if let Some(meta) = e.result["container_execution"].as_object_mut() {
-            meta.remove("layer_dev");
-            meta.remove("layer_ino");
+            meta.insert("layer_dev".into(), json!(0));
+            meta.insert("layer_ino".into(), json!(1));
+            meta.remove("layer_id");
         }
     }
     report
@@ -237,6 +262,7 @@ fn comparable(mut report: Report) -> Report {
 
 pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     let (before, after, regressions_only, strict) = match args {
+        [flag, a, b] if flag == "--scope" => return scope::cli(Path::new(a), Path::new(b)),
         [flag, a, b] if flag == "--behavior" => {
             return behavior::cli(Path::new(a), Path::new(b))
                 .map_err(|_| invalid("invalid saved behavior comparison"));

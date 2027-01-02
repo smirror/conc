@@ -82,6 +82,7 @@ struct Layer<'a> {
     extra: bool,
     generation: u64,
     selector: &'a str,
+    layer_id: Option<&'a str>,
     layer_dev: u64,
     layer_ino: u64,
 }
@@ -176,7 +177,9 @@ fn finish(
         Err(err) => json!({"trial_error":err.to_string()}),
     };
     if let Some(layer) = retained {
-        report["container_execution"] = json!({"role": if layer.extra {"exec"} else {"main"}, "generation": layer.generation, "selector": layer.selector, "layer_dev": layer.layer_dev, "layer_ino": layer.layer_ino, "changes_scope": "shared_layer_snapshot"});
+        report["container_execution"] = json!({"role": if layer.extra {"exec"} else {"main"}, "generation": layer.generation, "selector": layer.selector, "layer_dev": layer.layer_dev, "layer_ino": layer.layer_ino, "changes_scope": "shared_layer_snapshot", "layer_id": layer.layer_id});
+    } else if let Some(version) = journal.as_deref().and_then(|j| j.clean_version.as_deref()) {
+        report["clean_environment_sha256"] = json!(version);
     }
     if !prepared {
         report["preparation_failed"] = true.into();
@@ -606,7 +609,7 @@ fn sweep(failed: bool) -> io::Result<bool> {
 
 fn test(base: &Path, spec: &str, out: &str) -> io::Result<u8> {
     let suite = Suite::load(spec)?;
-    let (summary, ok) = run_report(base, &suite, out, &mut None, None)?;
+    let (summary, ok) = run_report(base, &suite, out, &mut None, None, None)?;
     println!("{summary}");
     Ok(u8::from(!ok))
 }
@@ -619,6 +622,7 @@ fn run_report(
     destination: &str,
     owned: &mut Option<PathBuf>,
     retained: Option<Layer<'_>>,
+    clean_version: Option<&str>,
 ) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
     if retained.is_some() && total != 1 {
@@ -641,6 +645,7 @@ fn run_report(
     supervise::prepare()?;
     let out = owned.insert(new_report(base, destination)?);
     let mut journal = Journal::start(out, total)?;
+    journal.clean_version = clean_version.map(str::to_owned);
     let result = run_suite(base, suite, out, &origins, &mut journal, retained);
     let sealed = journal.finish(out, result.as_ref().ok().map(|(summary, _)| summary));
     let (summary, ok) = match (result, sealed) {

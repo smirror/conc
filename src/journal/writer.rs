@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{io, path::Path};
 
 pub(crate) struct Journal {
+    pub(crate) clean_version: Option<String>,
     header: Header,
     trials: Vec<Receipt>,
 }
@@ -20,6 +21,7 @@ impl Journal {
         store::save(&root.join("run.json"), &header)?;
         Ok(Self {
             header,
+            clean_version: None,
             trials: Vec::new(),
         })
     }

@@ -304,6 +304,18 @@ saved_check() (
 saved_check baseline 0 PASS
 saved_check legacy 0 PASS
 saved_check partial 1 UNKNOWN
+(
+  rc=0; "$terra" scenario compare --scope "$reports/legacy" "$reports/partial" > "$work/legacy_scope" || rc=$?
+  [ "$rc" -eq 1 ]
+  grep -qF '"status":"UNKNOWN"' "$work/legacy_scope"
+  grep -qF '"comparison":"unknown"' "$work/legacy_scope"
+  grep -qF '"regression":false' "$work/legacy_scope"
+  grep -qF '"comparable":false' "$work/legacy_scope"
+  rc=0; "$terra" check --scope "$reports/legacy" > "$work/check_legacy_scope" 2>&1 || rc=$?
+  [ "$rc" -eq 1 ]
+  grep -qF '"status":"UNKNOWN"' "$work/check_legacy_scope"
+)
+saved_check legacy 0 PASS
 saved_check loss 1 UNKNOWN
 id=$(sed -n 's/.*"run_id":"\([0-9a-f]*\)".*/\1/p' "$reports/partial/run.json")
 cat > "$work/srt" <<JSON

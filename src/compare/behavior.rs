@@ -101,6 +101,13 @@ fn compare(a: &Entry, b: &Entry, left: &Side, right: &Side) -> Value {
         fields.push("effective_limits");
     }
     output["fields"] = json!(fields);
+    if let Some(reason) = super::scope::meta::guard(&a.result, &b.result) {
+        output["scope_reason"] = json!(reason);
+        if reason == "environment_version" {
+            output["status"] = json!("environment_changed");
+        }
+        return output;
+    }
     if !left.verified(a) || !right.verified(b) {
         return output;
     }

@@ -81,7 +81,7 @@ printf '[exec] testing exec operations\n'
 if "$terra" exec live unknownalias 2>/dev/null; then exit 1; fi
 
 previous_mask=$(umask); umask 0002
-"$terra" exec live demo sh -c '[ "$(busybox cat /input/file)" = v1 ] && [ "$(busybox cat /out/live)" = ready ] && echo execout > /out/exec_result' > "$work/success"
+"$terra" exec live demo sh -c '[ "$(busybox cat /input/file)" = v1 ] && [ "$(busybox cat /out/live)" = ready ] && echo execout > /out/exec_result && busybox sleep 0.18' > "$work/success"
 
 grep -qF '"execution_role":"exec"' "$work/success"
 grep -qF '"command_exit":0' "$work/success"
@@ -94,7 +94,7 @@ grep -qF '"generation":1' "$work/success"
 [ ! -f "$base/v1/out/exec_result" ]
 
 printf '[42] testing nonzero exit\n'
-rc=0; "$terra" exec live demo sh -c 'exit 42' > "$work/nonzero" || rc=$?; [ "$rc" -eq 42 ]
+rc=0; "$terra" exec live demo sh -c 'busybox sleep 0.18; exit 42' > "$work/nonzero" || rc=$?; [ "$rc" -eq 42 ]
 grep -qF '"command_exit":42' "$work/nonzero"
 
 printf '[save] verifying report artifacts\n'
@@ -124,6 +124,20 @@ echo 'exec: permissive umask checked'
 printf '[check] rechecking report after container removal\n'
 "$terra" check "$reports/$success_name" > "$work/checked"
 busybox grep -qF 'status' "$work/checked"
+(
+unset TERA_ENVIRONMENTS TERA_MANAGED
+echo 'exec: saved scope'
+rc=0; "$terra" scenario compare --scope "$reports/$success_name" "$reports/$nonzero_name" > "$work/exec_scope" || rc=$?
+[ "$rc" -eq 1 ]
+grep -oE '"(coverage|comparison|status)":"[a-zA-Z_]+"' "$work/exec_scope" | head -6
+for field in '"layer":"same"' '"role":"exec"' '"observation_window":"extra_execution"' '"layer_history":"carried"' '"comparison":"shared_history"' '"known_failure_after":true' '"regression":false'; do
+  grep -qF "$field" "$work/exec_scope" || { echo "missing $field"; exit 1; }
+done
+"$terra" check --scope "$reports/$success_name" > "$work/saved_exec"
+grep -qF '"coverage":"complete"' "$work/saved_exec"
+"$terra" scenario compare "$reports/$success_name" "$reports/$success_name" > "$work/legacy_exec"
+grep -qF '"equal":true' "$work/legacy_exec"
+)
 busybox grep -qF 'PASS' "$work/checked"
 
 for d in /sys/fs/cgroup/conc-*; do

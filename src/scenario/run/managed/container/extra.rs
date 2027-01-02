@@ -70,6 +70,7 @@ pub(crate) fn exec(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             generation: s.generation,
             selector: &s.selector,
             layer_dev: s.layer_dev,
+            layer_id: s.layer_id.as_deref(),
             layer_ino: s.layer_ino,
         }),
     );
