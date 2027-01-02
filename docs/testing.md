@@ -73,6 +73,14 @@ gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
 | OCI と実 shim | `oci containerd` | 操作、未対応設定の拒否、終了値・削除の一致 |
 | 外部検査・管理実行 | `checker managed managed-recovery activity service` | 外部検査の隔離、コンテナの自動起動、通信の4通り、停止と残留 cgroup の明示回収。実 SRT は専用の資材が必要なため [別試験](managed.md) |
 
+### 個々の実行の回収範囲を確認する（#46 ⑤）
+
+`python3 -B tests/vm.py ownership` は、使い捨て VM 内でのみ特権が必要な [共存試験](../src/linux/execution/tests.rs) を明示的に実行する。通常の単体試験で `ignored` になっただけではこの確認は済んでいない。
+
+- `Execution` は1回の起動で得た PID と pidfd を対で持つ。停止信号はその pidfd に送り、未追跡の強制停止ではその直接の子だけを期限付きで待つ。トレース中は従来どおり専用の監督プロセスが子孫の停止も処理する。作業層や資源グループの削除は個々の実行の責任ではない。
+- 合成の主サービスと補助を別々の PID 名前空間で同時に動かす。補助の子から準備通知を受け、正常終了（0）・失敗（42）・中断・期限切れを試す。補助と子が持つ通信路の閉鎖と、同じ主サービスが各試行の前後に応答することを確認する。既に回収した子への信号や二重の回収を成功としない。
+- 成功時は `case=success`・`case=failure`・`case=cancel`・`case=deadline` がすべて `OK`、共存試験は `1 passed`、最後に `VM-TEST-PASS` とホスト終了 0 を確認する。これは監督処理の内部境界の試験であり、既存の `offline-http` は引き続き自分で起動した対象を停止する。稼働中コンテナへの参加を提供するものではない。
+
 ## 3. 全スイートを確認する
 
 既存17スイートと `termination`・`monitor`、別起動での永続復元試験を実行し、OCI の上流既定入力は別途確認する。通常の `containerd` 試験は BusyBox 用に生成入力を変更するので、[上流既定入力の結果](oci-tests.md) と混同しない。
@@ -80,7 +88,7 @@ gh api repos/{owner}/{repo}/check-runs/JOB/annotations --jq '.[].message'
 ```sh
 python3 -B tests/vm.py busybox preflight limits constraints policy faults access branches replay trials oci containerd
 python3 -B tests/vm.py scenario apps stream checkpoint audit wire
-python3 -B tests/vm.py termination monitor checker managed managed-recovery activity service
+python3 -B tests/vm.py ownership termination monitor checker managed managed-recovery activity service
 python3 -B tests/persistent.py
 python3 -B tests/vm.py --upstream-defaults containerd
 ```

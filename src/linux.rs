@@ -15,6 +15,7 @@ use std::{
 
 mod access;
 mod activity;
+mod execution;
 mod group;
 mod http;
 mod mounts;
@@ -123,18 +124,19 @@ fn launch(
     }
     // SAFETY: CLONE_PIDFD returned a new descriptor in the parent only.
     let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let pid = pid as libc::pid_t;
     if let Some(init) = init {
-        init.created(pid as libc::pid_t)?;
+        init.created(pid)?;
         return Ok(0);
     }
     let (parent, child) = gate.unwrap();
     drop(child);
-    let pid = pid as libc::pid_t;
     let executed = match startup.unwrap().confirm(parent, &request, pid, &clock)? {
         startup::Handoff::Stopped(code) => return Ok(code),
         startup::Handoff::Executed => true,
         startup::Handoff::ExecFailed => false,
     };
+    let exec = execution::Execution::new(pid, pidfd);
     let mut observation = supervise::Observation::start(&request, group, executed, pid);
     if executed {
         if let Some((port, exchange, bytes)) = http {
@@ -143,7 +145,7 @@ fn launch(
             // SAFETY: clone3 supplied the still-owned pidfd for this launch.
             use std::os::fd::AsRawFd;
             check(
-                unsafe { libc::setns(pidfd.as_raw_fd(), libc::CLONE_NEWNET) } as _,
+                unsafe { libc::setns(exec.pidfd().as_raw_fd(), libc::CLONE_NEWNET) } as _,
                 "join private service network",
             )?;
             observation.http = Some(http::Client::new(
@@ -154,7 +156,7 @@ fn launch(
             ));
         }
     }
-    let code = supervise::wait(pid, &pidfd, &signals, clock.deadline, &mut observation)?;
+    let code = supervise::wait(exec, &signals, clock.deadline, &mut observation)?;
     // A returning execve still needs its direct 126/127 status, not a record.
     if executed {
         observation.finish(&request, group)?;
