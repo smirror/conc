@@ -116,6 +116,9 @@ pub(crate) fn exec(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         fs::remove_dir(&extra_dir)?;
         Ok(exit_code)
     })();
+    if proof.is_err() && release_aborted(&extra_dir, &req, &view).is_ok() {
+        view["target_started"] = false.into();
+    }
     drop(_admission);
     match proof {
         Ok(exit_code) => {
@@ -150,4 +153,42 @@ pub(in crate::scenario::run) fn reserve(layer: &std::path::Path) -> io::Result<(
     gate::parent(&control, &s)?;
     crate::trials::uninterrupted()?;
     DirBuilder::new().mode(0o700).create(control.join("extra"))
+}
+
+fn release_aborted(
+    extra: &std::path::Path,
+    req: &Request,
+    view: &serde_json::Value,
+) -> io::Result<()> {
+    if view.get("recovery_required").is_some()
+        || crate::artifact::present(&extra.join("ready"))?
+        || crate::artifact::present(&extra.join("starting"))?
+        || crate::trusted::file(&extra.join("aborted"))?
+            .metadata()?
+            .len()
+            != 0
+    {
+        return Err(invalid());
+    }
+    let report: serde_json::Value = serde_json::from_reader(crate::trusted::file(
+        &req.destination.join("0001/result.json"),
+    )?)?;
+    if report["cleanup_ok"] != true
+        || !report["trial_error"].is_string()
+        || report.get("cleanup_error").is_some()
+    {
+        return Err(invalid());
+    }
+    let events = view["events"].as_array().ok_or_else(invalid)?;
+    if !events
+        .iter()
+        .any(|e| e["stage"] == "cleanup" && e["outcome"] == "ok")
+        || events
+            .iter()
+            .any(|e| e["stage"] == "cleanup" && e["outcome"] != "ok")
+    {
+        return Err(invalid());
+    }
+    fs::remove_file(extra.join("aborted"))?;
+    fs::remove_dir(extra)
 }

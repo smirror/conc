@@ -74,9 +74,11 @@ impl Startup {
         request: &Run,
         pid: libc::pid_t,
         clock: &Clock,
+        watch: Option<&super::watch::Watch>,
     ) -> io::Result<Handoff> {
         let deadline = clock.deadline;
         let mut evidence = None;
+        let mut released = false;
         let result = (|| {
             let setup_end = clock.setup_end(request.audit.is_some());
             let receipt = read_receipt(&mut parent, &mut self, setup_end)?;
@@ -96,6 +98,20 @@ impl Startup {
             if request.behavior.is_some() {
                 super::activity::arm(pid)?;
             }
+            if let Some(watch) = watch {
+                let extra = request
+                    .control
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("missing control"))?;
+                let control = extra
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing parent"))?;
+                if control.join("stop").try_exists()? || watch.ended() {
+                    return Err(io::Error::other("container stopping"));
+                }
+                self.check_cancel()?;
+            }
+            released = true;
             authorize(&mut parent, deadline)?;
             self.executed(&mut parent, pid, deadline)
         })();
@@ -110,14 +126,21 @@ impl Startup {
                 } else {
                     "startup"
                 };
+                let reaped = reap::stop(pid);
+                let confirmed = reaped.is_ok();
                 let (code, diagnostic) = reap::startup_failure(
                     err,
                     self.cancelled,
                     timed_out.then_some(phase),
                     pid,
-                    reap::stop(pid),
+                    reaped,
                     evidence,
                 );
+                if !released && confirmed && watch.is_some() {
+                    if let Some(extra) = &request.control {
+                        super::watch::aborted(extra)?;
+                    }
+                }
                 if let Some(code) = code {
                     eprintln!("terra: {diagnostic}");
                     return Ok(Handoff::Stopped(code));

@@ -80,6 +80,7 @@ mkregistry false true > "$registry"
 printf '[exec] testing exec operations\n'
 if "$terra" exec live unknownalias 2>/dev/null; then exit 1; fi
 
+previous_mask=$(umask); umask 0002
 "$terra" exec live demo sh -c '[ "$(busybox cat /input/file)" = v1 ] && [ "$(busybox cat /out/live)" = ready ] && echo execout > /out/exec_result' > "$work/success"
 
 grep -qF '"execution_role":"exec"' "$work/success"
@@ -118,6 +119,8 @@ printf '[stop] stopping and removing live container\n'
 if "$terra" exec live demo sh -c 'true' 2>/dev/null; then exit 1; fi
 "$terra" container rm live
 
+umask "$previous_mask"
+echo 'exec: permissive umask checked'
 printf '[check] rechecking report after container removal\n'
 "$terra" check "$reports/$success_name" > "$work/checked"
 busybox grep -qF 'status' "$work/checked"
@@ -253,6 +256,51 @@ rc=0; wait "$pid" || rc=$?
 "$terra" container stop early > "$work/earlystop"
 "$terra" container rm early > "$work/earlyrm"
 echo 'exec: early cancellation checked'
+
+"$terra" run -d --name frozen alpha demo sleep 2 > "$work/frozen"
+main_pid=$(cat "$cdir/frozen/control/ready")
+leaf=$(cut -d: -f3 /proc/"$main_pid"/cgroup)
+echo "$leaf" | grep -qE '^/conc-[0-9]+/conc-[0-9]+$'
+parent=/sys/fs/cgroup$(dirname "$leaf")
+[ -d "$parent" ]
+echo 1 > "$parent/cgroup.freeze"
+i=0; while [ $i -lt 40 ]; do
+  grep -q 'frozen 1' "$parent/cgroup.events" && break
+  busybox sleep .01; i=$((i+1))
+done
+grep -q 'frozen 1' "$parent/cgroup.events" || { echo "main not frozen"; exit 1; }
+echo 'exec: frozen: container frozen'
+"$terra" exec frozen demo sh -c 'echo wrong > /out/wrong' > "$work/earlyreply" 2> "$work/earlyerr" &
+pid=$!
+i=0; extra=''; while [ $i -lt 40 ]; do
+  for f in "$parent"/conc-*/cgroup.events; do
+[ "$f" != "/sys/fs/cgroup$leaf/cgroup.events" ] || continue
+    dir=$(dirname "$f")
+    [ "$(cat "$dir/cgroup.events" 2>/dev/null | grep -c 'populated 1')" -gt 0 ] || continue
+    grep -q 'frozen 1' "$f" || continue
+    extra="$dir"; break
+  done
+[ -n "$extra" ] && break
+  busybox sleep .01; i=$((i+1))
+done
+[ -n "$extra" ]
+[ -d "$cdir/frozen/control/extra" ]
+[ ! -e "$cdir/frozen/control/extra/ready" ]
+echo 'exec: frozen: pre-exec reached'
+kill -TERM "$pid"; rc=0; wait "$pid" || rc=$?
+echo 0 > "$parent/cgroup.freeze"
+echo 'exec: frozen: rc='"$rc"
+[ "$rc" -ne 0 ]
+[ -d "/proc/$main_pid" ]
+[ ! -e "$cdir/frozen/layer/merged/out/wrong" ]
+[ ! -e "$extra" ]
+[ ! -e "$cdir/frozen/control/extra" ]
+grep -qF '"target_started":false' "$work/earlyreply"
+echo 'exec: frozen: cancellation verified'
+"$terra" exec frozen demo true > "$work/frozenok"
+"$terra" container stop frozen > "$work/frozenstop"
+"$terra" container rm frozen > "$work/frozenrm"
+echo 'exec: frozen: startup interruption with frozen cgroup checked'
 
 # The intentionally retained layer and cgroup are reclaimed with this disposable VM.
 trap - EXIT

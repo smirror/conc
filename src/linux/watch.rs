@@ -1,5 +1,6 @@
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use libc::{pollfd, POLLIN};
@@ -122,4 +123,16 @@ impl Watch {
         let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 0) };
         r != 0
     }
+}
+
+pub(super) fn aborted(extra: &Path) -> io::Result<()> {
+    if !extra.ends_with("extra") {
+        return Err(io::Error::other("invalid extra path"));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(extra.join("aborted"))?;
+    Ok(())
 }

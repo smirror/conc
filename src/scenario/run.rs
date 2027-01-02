@@ -38,7 +38,15 @@ fn new_report(base: &Path, out: &str) -> io::Result<PathBuf> {
     Ok(dest)
 }
 fn save(path: PathBuf, v: &impl Serialize) -> io::Result<()> {
-    Ok(serde_json::to_writer(File::create_new(path)?, v)?)
+    use std::os::unix::fs::OpenOptionsExt;
+    Ok(serde_json::to_writer(
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?,
+        v,
+    )?)
 }
 fn report_dir(report: &str, id: &str) -> io::Result<PathBuf> {
     if id.len() != 4 || !id.bytes().all(|b| b.is_ascii_digit()) {

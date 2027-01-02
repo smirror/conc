@@ -56,8 +56,16 @@ fn launch(
     init: Option<&crate::oci::Init<'_>>,
     recorder_group: Option<&group::Group>,
 ) -> io::Result<u8> {
-    let watch = watch::Watch::open(request.control.as_deref())?;
     let mapping = prepare(&request)?;
+    let watch = match watch::Watch::open(request.control.as_deref()) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(extra) = request.control.as_deref().filter(|p| p.ends_with("extra")) {
+                watch::aborted(extra)?;
+            }
+            return Err(e);
+        }
+    };
     // Resolve the registered input in the prepared root before any target
     // exists. A request error must not strand a running service.
     let http = request
@@ -71,6 +79,9 @@ fn launch(
         })
         .transpose()?;
     if watch.as_ref().is_some_and(watch::Watch::ended) {
+        if let Some(extra) = request.control.as_deref().filter(|p| p.ends_with("extra")) {
+            watch::aborted(extra)?;
+        }
         return Err(io::Error::other("container no longer running"));
     }
     let signals = supervise::block_signals()?;
@@ -138,7 +149,10 @@ fn launch(
     }
     let (parent, child) = gate.unwrap();
     drop(child);
-    let executed = match startup.unwrap().confirm(parent, &request, pid, &clock)? {
+    let executed = match startup
+        .unwrap()
+        .confirm(parent, &request, pid, &clock, watch.as_ref())?
+    {
         startup::Handoff::Stopped(code) => return Ok(code),
         startup::Handoff::Executed => true,
         startup::Handoff::ExecFailed => false,
