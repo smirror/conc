@@ -21,6 +21,7 @@ pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::R
         .generation
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "generation counter overflow"))?;
+    let old_phase = s.phase.clone();
     s.phase = "starting".to_string();
     s.report = req.destination.clone();
     s.exit = None;
@@ -33,8 +34,10 @@ pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::R
         let pid = unsafe { libc::fork() };
         match pid {
             -1 => {
-                // Fork failed; leave stale state for diagnosis, do not hide error
-                return Err(io::Error::last_os_error());
+                let fork_err = io::Error::last_os_error();
+                s.phase = old_phase;
+                state::save(&dir, &s)?;
+                return Err(fork_err);
             }
             0 => {
                 // SAFETY: called immediately after fork in the child process; no other threads exist,
@@ -64,7 +67,7 @@ pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::R
             _ => {
                 // Parent: drop lock before awaiting ready signal
                 drop(lock);
-                return control::await_ready(&dir, &s);
+                return control::await_ready(&dir, &s, pid);
             }
         }
     }

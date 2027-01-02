@@ -70,7 +70,12 @@ fn do_stop(dir: &Path) -> io::Result<u8> {
     // Write stop file via /proc/self/fd to prevent cross-generation race
     let fd = ctrl_fd.as_raw_fd();
     let stop_path = format!("/proc/self/fd/{}/stop", fd);
-    File::create_new(&stop_path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&stop_path)?;
 
     // Wait up to 4s for stopped state under same generation
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -101,32 +106,60 @@ fn do_stop(dir: &Path) -> io::Result<u8> {
     Err(io::Error::other("timed out waiting for container to stop"))
 }
 
-pub(super) fn await_ready(dir: &Path, s: &State) -> io::Result<u8> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+pub(super) fn await_ready(dir: &Path, s: &State, pid: libc::pid_t) -> io::Result<u8> {
     loop {
-        if let Some(_held) = state::lock(dir)? {
-            return Err(io::Error::other("container failed"));
+        // Poll our direct child without blocking; never waitpid(-1) or signal.
+        let mut raw: libc::c_int = 0;
+        let rc = loop {
+            // SAFETY: pid is our direct child, raw is a local int, WNOHANG is safe.
+            let r = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
+            if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue; // EINTR – retry
+            }
+            break r;
+        };
+
+        if rc == pid {
+            // Child has exited. Only a clean exit (status 0) is confirmed completion.
+            if libc::WIFEXITED(raw) && libc::WEXITSTATUS(raw) == 0 {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "container": s.name,
+                        "generation": s.generation,
+                        "status": "completed",
+                    })
+                );
+                return Ok(0);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "container": s.name,
+                        "generation": s.generation,
+                        "status": "failed",
+                    })
+                );
+                return Ok(1);
+            }
+        } else if rc < 0 {
+            return Err(io::Error::last_os_error());
         }
-        let s2 = state::load(dir)?;
-        if s2.generation != s.generation
-            || s2.layer_dev != s.layer_dev
-            || s2.layer_ino != s.layer_ino
-        {
-            return Err(io::Error::other("state changed"));
+        // Child still running – best-effort state check; transient errors mean teardown, keep looping.
+        if let Ok(s2) = state::load(dir) {
+            if s2.phase == "starting"
+                && s2.generation == s.generation
+                && s2.layer_dev == s.layer_dev
+                && s2.layer_ino == s.layer_ino
+                && crate::trusted::file(&dir.join("control/ready")).is_ok()
+            {
+                let mut s3 = s2;
+                s3.phase = "running".to_string();
+                println!("{}", status_json(&s3));
+                return Ok(0);
+            }
         }
-        if s2.phase == "starting" && crate::artifact::present(&dir.join("control/ready"))? {
-            crate::trusted::file(&dir.join("control/ready"))?;
-            let mut s3 = s2;
-            s3.phase = "running".to_string();
-            println!("{}", status_json(&s3));
-            return Ok(0);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for container to become ready",
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

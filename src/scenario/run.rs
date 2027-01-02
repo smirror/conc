@@ -654,7 +654,11 @@ fn run_suite(
                 let case = &suite.cases[i % suite.cases.len()];
                 let dir = out.join(&id);
                 let worker = move || -> io::Result<_> {
-                    fs::create_dir(&dir)?;
+                    if retained.is_some() {
+                        fs::DirBuilder::new().mode(0o700).create(&dir)?
+                    } else {
+                        fs::create_dir(&dir)?
+                    };
                     let start = started.elapsed().as_micros();
                     let trial = launch(base, &dir, case, None, retained)?;
                     Ok((trial, dir, id, i, start, started.elapsed().as_micros()))

@@ -118,29 +118,58 @@ impl<'a> Observation<'a> {
                     && evidence["oom_kill"] == 0;
                 evidence["http"] = serde_json::to_value(client.receipt)?;
             }
-            serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
+            let file = if self.control.is_some() {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)?
+            } else {
+                fs::File::create_new(path)?
+            };
+            serde_json::to_writer(file, &evidence)?;
         }
         Ok(())
     }
 }
 
 fn publish_ready(control: &std::path::Path, pid: i32) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let starting = control.join("starting");
     let ready = control.join("ready");
-    // Exclusively create; fails if exists (coordinator cleans before start).
-    let content = format!("{pid}\n");
     {
-        use std::io::Write;
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&starting)?;
-        f.write_all(content.as_bytes())?;
+        writeln!(f, "{pid}")?;
         f.flush()?;
     }
-    // Atomic promotion: hard_link then remove, never overwrites existing ready.
-    fs::hard_link(&starting, &ready)?;
-    fs::remove_file(&starting)?;
+    // SAFETY: renameat2 with RENAME_NOREPLACE is atomic and never overwrites an
+    // existing destination, avoiding the hard-link/nlink race of the previous
+    // hard_link + remove_file approach.
+    let starting_c = std::ffi::CString::new(starting.as_os_str().as_encoded_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let ready_c = std::ffi::CString::new(ready.as_os_str().as_encoded_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: AT_FDCWD is a valid sentinel, the CString pointers are valid for
+    // the duration of the call, and RENAME_NOREPLACE is a documented flag.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            starting_c.as_ptr(),
+            libc::AT_FDCWD,
+            ready_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 

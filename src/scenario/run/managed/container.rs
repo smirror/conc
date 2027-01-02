@@ -137,7 +137,15 @@ pub(super) fn new(mut request: Request, create_only: bool) -> io::Result<u8> {
 
     let lock: File = state::lock(&dir)?.ok_or_else(invalid)?;
 
-    crate::branch::create_overlay(&request.base, &dir.join("layer"))?;
+    crate::branch::create_overlay(&request.base, &dir.join("layer")).map_err(|err| {
+        if let Err(_rm_err) = fs::remove_dir(&dir) {
+            return io::Error::other(
+                "overlay creation failed and container directory could not be removed; \
+                     manual recovery required",
+            );
+        }
+        err
+    })?;
 
     let layer_meta = fs::metadata(dir.join("layer"))?;
     let layer_dev = layer_meta.dev();

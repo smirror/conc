@@ -126,6 +126,50 @@ printf '%s' "$status_out2" | grep -qF '"status":"stopped"'
 if grep -Fq "$cdir/" /proc/self/mountinfo; then exit 1; fi
 test -z "$(find /sys/fs/cgroup -maxdepth 1 -name 'conc-*' 2>/dev/null)"
 printf 'PASS case1\n'
+stopped() {
+    _i=0
+    while [ "$_i" -lt 100 ]; do
+"$terra" container status "$1" > "$work/poll" || { grep -q '"status":"recovery"' "$work/poll" && echo 'container: recovery detected'; return 1; }
+        grep -qF '"status":"stopped"' "$work/poll" && return 0
+        sleep 0.02
+        _i=$(( _i + 1 ))
+    done
+    return 1
+}
+printf '[case0] umask detached quick containers\n'
+( umask 0002
+for i in 1 2 3; do
+  "$terra" run -d --name "fast$i" alpha demo true > "$work/fast$i.out" 2>&1
+echo 'container: fast started'
+stopped "fast$i"
+echo 'container: fast stopped'
+  "$terra" container rm "fast$i" > "$work/fast$i.rm" 2>&1
+echo 'container: fast removed'
+done
+for i in 1 2 3; do
+  "$terra" run --rm -d --name "once$i" alpha demo true > "$work/once$i.out" 2>&1
+echo 'container: once started'
+  c=0; until [ ! -e "$cdir/once$i" ] || [ "$c" -ge 100 ]; do sleep .02; c=$((c+1)); done
+  test ! -e "$cdir/once$i"
+echo 'container: once deleted'
+done
+"$terra" container create --name short alpha demo true > "$work/short.out" 2>&1
+echo 'container: short created'
+"$terra" container start short > "$work/short.start" 2>&1
+stopped short
+"$terra" container rm short > "$work/short.rm" 2>&1
+echo 'container: short removed'
+"$terra" run -d --name perm alpha demo sleep 2 > "$work/perm.out" 2>&1
+echo 'container: perm started'
+"$terra" container stop perm > "$work/perm.stop" 2>&1
+"$terra" container rm perm > "$work/perm.rm" 2>&1
+)
+printf '[case0b] overlay comma path rollback\n'
+nocomma_env="$work/no,overlay"
+cp "$TERA_ENVIRONMENTS" "$nocomma_env"
+rc=0; TERA_ENVIRONMENTS="$nocomma_env" "$terra" run --name retry alpha demo true > "$work/badrun.out" 2>&1 || rc=$?
+test "$rc" != 0
+test ! -e "$nocomma_env.containers/retry"
 printf 'invalid\n' > "$base/v2/bin/busybox"
 chmod 755 "$base/v2/bin/busybox"
 bad=$(sha256of "$base/v2/bin/busybox")
