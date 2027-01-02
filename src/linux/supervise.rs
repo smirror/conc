@@ -62,6 +62,7 @@ pub(super) struct Observation<'a> {
     samples: Option<sampling::Sampler<'a>>,
     collector: Option<super::activity::Collector<'a>>,
     client_stop: bool,
+    pub(super) http: Option<super::http::Client<'a>>,
     kill_at: Option<Instant>,
     injected: bool,
     timed_out: bool,
@@ -77,6 +78,7 @@ impl<'a> Observation<'a> {
     ) -> Self {
         Self {
             client_stop: executed && request.client_stop,
+            http: None,
             collector: (executed && request.behavior.is_some())
                 .then(|| super::activity::Collector::new(pid, &request.config)),
             kill_at: request
@@ -103,8 +105,15 @@ impl<'a> Observation<'a> {
         }
         if let Some(path) = &request.observe {
             // Read counters before the per-run cgroup guard is dropped.
-            let evidence = serde_json::json!({"signal":self.signal,"injected":self.injected,
+            let mut evidence = serde_json::json!({"signal":self.signal,"injected":self.injected,
             "timed_out":self.timed_out,"oom_kill":group.and_then(group::Group::oom_kills)});
+            if let Some(mut client) = self.http {
+                client.receipt.stopped = client.receipt.stop_sent
+                    && self.signal == Some(libc::SIGKILL)
+                    && !self.timed_out
+                    && evidence["oom_kill"] == 0;
+                evidence["http"] = serde_json::to_value(client.receipt)?;
+            }
             serde_json::to_writer(fs::File::create_new(path)?, &evidence)?;
         }
         Ok(())
@@ -140,12 +149,25 @@ pub(super) fn wait(
             return Err(io::Error::other("workload reap deadline exceeded"));
         }
         let sample_at = observation.samples.as_mut().and_then(|s| s.tick(pid));
+        let client_stop = killing.is_none()
+            && !expired(deadline)
+            && observation
+                .http
+                .as_mut()
+                .is_some_and(|client| client.poll(pid).unwrap_or(true));
         let wake = killing
             .or(deadline)
             .into_iter()
             .chain(more.then(Instant::now))
             .chain(observation.kill_at)
             .chain(sample_at)
+            .chain(
+                observation
+                    .http
+                    .as_ref()
+                    .filter(|_| killing.is_none())
+                    .map(|c| c.next),
+            )
             .min();
         let remaining = wake
             .map(|at| at.saturating_duration_since(Instant::now()))
@@ -156,9 +178,11 @@ pub(super) fn wait(
         // A pending SIGCHLD wins even when sigtimedwait's timeout is zero.
         // Check both clocks before every wait, including under a flood of stops.
         let mut injecting = false;
-        let signal = if killing.is_none() && (expired(deadline) || expired(observation.kill_at)) {
+        let signal = if killing.is_none()
+            && (expired(deadline) || expired(observation.kill_at) || client_stop)
+        {
             observation.timed_out = expired(deadline);
-            injecting = !observation.timed_out;
+            injecting = !observation.timed_out && !client_stop;
             observation.kill_at = None;
             libc::SIGKILL
         } else {
@@ -201,6 +225,11 @@ pub(super) fn wait(
                 0,
             )
         };
+        if client_stop && sent == 0 && !observation.timed_out {
+            if let Some(client) = &mut observation.http {
+                client.receipt.stop_sent = client.receipt.waited;
+            }
+        }
         if injecting && sent == 0 {
             observation.injected = true;
         }

@@ -6,7 +6,7 @@ use std::{fs, io, path::Path};
 mod checks;
 #[cfg(target_os = "linux")]
 mod run;
-mod service;
+pub(crate) mod service;
 #[cfg(target_os = "linux")]
 pub use run::cli;
 #[cfg(target_os = "linux")]
@@ -71,8 +71,26 @@ struct Observation {
     timed_out: bool,
 }
 
-pub(crate) fn verify_stop(evidence: &serde_json::Value, exit: u8) -> io::Result<()> {
-    if Observation::verified(evidence, exit)?.injected {
+pub(crate) fn verify_stop(
+    case: &serde_json::Value,
+    evidence: &serde_json::Value,
+    exit: u8,
+) -> io::Result<()> {
+    // Ordinary and injected stops retain their original closed schema.
+    // Only the HTTP lifecycle carries an additional supervisor receipt.
+    let mut ordinary;
+    let stop = if case["lifecycle"] == "offline-http" {
+        ordinary = evidence.clone();
+        let receipt = ordinary
+            .as_object_mut()
+            .and_then(|fields| fields.remove("http"))
+            .ok_or_else(|| invalid("missing HTTP receipt"))?;
+        service::Receipt::deserialize(receipt)?;
+        &ordinary
+    } else {
+        evidence
+    };
+    if Observation::verified(stop, exit)?.injected {
         return Err(invalid("unexpected injection on an ordinary command"));
     }
     Ok(())
@@ -94,6 +112,25 @@ impl Observation {
         }
         Ok(observed)
     }
+}
+
+#[test]
+fn stop_readback_requires_the_selected_transport() {
+    use serde_json::json;
+    let mut stop = json!({"signal":9,"injected":false,"timed_out":false,"oom_kill":0});
+    let http = json!({"lifecycle":"offline-http"});
+    assert!(verify_stop(&http, &stop, 137).is_err());
+    stop["http"] = json!(service::Receipt::default());
+    assert!(verify_stop(&http, &stop, 137).is_ok());
+    for case in [
+        json!({}),
+        json!({"lifecycle":"offline-service"}),
+        json!({"lifecycle":"offline-llm"}),
+    ] {
+        assert!(verify_stop(&case, &stop, 137).is_err());
+    }
+    stop["injected"] = true.into();
+    assert!(Termination::Kill { after_ms: 1 }.fired(&stop, 137).is_err());
 }
 
 impl Termination {
@@ -222,19 +259,25 @@ impl Case {
         {
             return Err(invalid("offline-llm requires a single process without arguments and writes only under /out"));
         }
+        let http = matches!(self.lifecycle, Some(service::Protocol::Http));
+        if http != self.config.listen().is_some() {
+            return Err(invalid(
+                "offline-http requires an explicit private listen port",
+            ));
+        }
         if self.lifecycle.is_some()
             && (!self.audit
                 || !self.behavior
                 || !self.monitor
                 || self.termination.is_some()
-                || self.expect.exit != 0
+                || self.expect.exit != if http { 137 } else { 0 }
                 || self.expect.stdout.is_some()
                 || self.config.timeout_ms.is_none_or(|ms| ms > 10000)
                 || self.config.access.as_ref().is_none_or(|a| a.synthetic_peer)
                 || self.config.service.is_some()
                 || self.config.limits.controls().count() != 3)
         {
-            return Err(invalid("offline service requires bounded, audited, monitored execution without network grants"));
+            return Err(invalid("offline service requires bounded, audited, monitored execution without outbound grants"));
         }
         if self.behavior
             && (self.record.is_some()

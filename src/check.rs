@@ -161,14 +161,30 @@ fn observation_check(observations: &[crate::journal::Observation]) -> Value {
             if let Some(open) = obs.model_open {
                 row["model_open_observed"] = open.into();
             }
+            if let Some(bound) = obs.listen_bound {
+                row["bind_observed"] = bound.into();
+            }
             let stopped = obs.service.as_ref().map(|s| s["stopped"].as_bool());
             if let Some(stop) = stopped {
                 row["stopped"] = json!(stop);
             }
+            let descendants = obs
+                .service
+                .as_ref()
+                .and_then(|s| s["descendants"].as_bool());
+            if let Some(found) = descendants {
+                row["descendants"] = found.into();
+            }
             row["status"] = match stopped {
+                _ if descendants == Some(true) => "FAIL",
                 Some(Some(false)) => "FAIL",
                 Some(None) => "UNKNOWN",
-                _ if obs.coverage != "complete" || obs.model_open == Some(false) => "UNKNOWN",
+                _ if obs.coverage != "complete"
+                    || obs.model_open == Some(false)
+                    || obs.listen_bound == Some(false) =>
+                {
+                    "UNKNOWN"
+                }
                 _ => "PASS",
             }
             .into();
@@ -184,6 +200,7 @@ fn observation_requirements_apply_to_each_trial() {
         trial_id: if open { "0001" } else { "0002" }.into(),
         coverage: "complete",
         model_open: Some(open),
+        listen_bound: None,
         service: Some(json!({"stopped":true})),
     });
     let row = observation_check(&obs);

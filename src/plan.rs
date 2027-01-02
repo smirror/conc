@@ -23,6 +23,8 @@ pub(crate) struct Access {
     // the canonical representation of existing cases stays unchanged.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub synthetic_peer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen: Option<u16>,
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
     pub execute: Vec<PathBuf>,
@@ -30,6 +32,20 @@ pub(crate) struct Access {
 
 impl Access {
     pub fn validate(&self, service: Option<&Service>) -> io::Result<()> {
+        if let Some(port) = self.listen {
+            if port < 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "access.listen must be in 1024..=65535",
+                ));
+            }
+            if service.is_some() || self.synthetic_peer || self.rootless {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "access.listen is incompatible with service, synthetic_peer or rootless",
+                ));
+            }
+        }
         if service.is_some_and(|s| s.dns && s.dns_expect.is_none()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -107,7 +123,17 @@ impl Limits {
 }
 
 impl Config {
+    pub(crate) fn listen(&self) -> Option<u16> {
+        self.access.as_ref()?.listen
+    }
+
     pub(crate) fn validate_audit(&self, audit: bool) -> io::Result<()> {
+        if !audit && self.access.as_ref().is_some_and(|a| a.listen.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "access.listen requires audit",
+            ));
+        }
         if !audit && self.access.as_ref().is_some_and(|a| a.synthetic_peer) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -260,4 +286,28 @@ pub fn show(request: &crate::Run, explain: bool) -> io::Result<()> {
         println!("{}", serde_json::to_string_pretty(&steps)?);
     }
     Ok(())
+}
+
+#[test]
+fn listen_requires_an_exclusive_audited_port() {
+    assert!(serde_json::json!(Access::default()).get("listen").is_none());
+    let parse = |json: &str| {
+        serde_json::from_str::<Config>(json)
+            .map_err(io::Error::from)?
+            .validated()
+    };
+    for json in [
+        r#"{"access":{"listen":1023}}"#,
+        r#"{"access":{"listen":65536}}"#,
+        r#"{"access":{"listen":9000,"rootless":true}}"#,
+        r#"{"access":{"listen":9000,"synthetic_peer":true}}"#,
+        r#"{"access":{"listen":9000},"service":{"port":9001}}"#,
+    ] {
+        assert!(parse(json).is_err(), "{json}");
+    }
+    for port in [1024, 65535] {
+        let config = parse(&serde_json::json!({"access":{"listen":port}}).to_string()).unwrap();
+        assert!(config.validate_audit(false).is_err());
+        assert!(config.validate_audit(true).is_ok());
+    }
 }

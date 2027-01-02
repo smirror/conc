@@ -132,6 +132,7 @@ pub(super) fn events(
             if run.is_some() || present(&path)? {
                 let stop: Value = read_json(&path)?;
                 crate::scenario::verify_stop(
+                    case,
                     &stop,
                     serde_json::from_value(result["exit"].clone())?,
                 )?;

@@ -139,7 +139,14 @@ pub(super) fn execute(
     let end = Instant::now()
         + Duration::from_millis(ms.into())
         + Duration::from_secs(if recording { 4 } else { 2 });
-    wait(cmd, parent, recording, end, client)
+    wait(
+        cmd,
+        parent,
+        recording,
+        end,
+        client,
+        config.listen().is_some(),
+    )
 }
 
 fn wait(
@@ -148,6 +155,7 @@ fn wait(
     recording: bool,
     end: Instant,
     mut client: Option<&mut Client>,
+    socket_client: bool,
 ) -> io::Result<Outcome> {
     let mut child = cmd.process_group(0).spawn()?;
     if let Some(client) = client.as_deref_mut() {
@@ -222,6 +230,16 @@ fn wait(
         if uninterrupted().is_err() {
             // Preserve the active batch's short audit/sample results, but
             // cancellation cannot be deferred for an arbitrary user timeout.
+            if cancel_at.is_none() && socket_client {
+                // The network client lives in the inner supervisor. Notify
+                // it once so it can stop via pidfd and finish observation.
+                // SAFETY: WNOWAIT still reserves our own supervisor PID.
+                if unsafe { libc::kill(pid, libc::SIGTERM) } < 0
+                    && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+                {
+                    break "service stop failed".to_string();
+                }
+            }
             cancel_at.get_or_insert_with(|| Instant::now() + GRACE);
         }
         let remaining = cancel_at
@@ -317,6 +335,7 @@ fn isolated_batch_recovery() -> io::Result<()> {
         false,
         Instant::now() + Duration::from_secs(3),
         None,
+        false,
     )?;
     assert_eq!(outcome.status.unwrap(), 0);
     let retained = outcome.recovery.err().expect("unverified cgroup");
@@ -335,7 +354,7 @@ fn isolated_batch_recovery() -> io::Result<()> {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "read line"]).stdin(Stdio::piped());
     let end = Instant::now() + Duration::from_millis(25);
-    let outcome = wait(&mut command, None, false, end, None)?;
+    let outcome = wait(&mut command, None, false, end, None, false)?;
     assert_eq!(outcome.status.unwrap_err(), "supervisor deadline exceeded");
     assert!(!super::sweep(true)?);
     assert!(Instant::now() >= end && end.elapsed() < GRACE);

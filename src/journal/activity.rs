@@ -57,7 +57,11 @@ pub(super) fn load(
                 let execution;
                 let stop = if case["termination"].is_null() {
                     execution = store::load::<Value>(&dir.join("execution.json"))?;
-                    crate::scenario::verify_stop(&execution, u8::deserialize(&result["exit"])?)?;
+                    crate::scenario::verify_stop(
+                        case,
+                        &execution,
+                        u8::deserialize(&result["exit"])?,
+                    )?;
                     &execution
                 } else {
                     &result["termination"]
@@ -159,19 +163,22 @@ fn verify_network(config: &Value, event: &Event) -> io::Result<()> {
     let service = config["service"]["port"].as_u64();
     // The private peer's Landlock grant is port-wide, not address-specific.
     let peer = (access["synthetic_peer"] == true).then_some(9001);
-    let granted = port.is_some_and(|p| Some(u64::from(p)) == service || Some(p) == peer);
-    let stream_allowed = (service.is_some() || peer.is_some()) && family == Family::Ipv4;
+    let listen = access["listen"].as_u64();
+    let connect_granted = port.is_some_and(|p| Some(u64::from(p)) == service || Some(p) == peer);
+    let bind_granted = port.is_some_and(|p| Some(u64::from(p)) == listen);
+    let stream_allowed =
+        (service.is_some() || peer.is_some() || listen.is_some()) && family == Family::Ipv4;
     // Report::validate binds each denial basis to its action and protocol.
     // A failed syscall alone is never proof of a policy refusal. Unknown
     // protocol does not identify the socket type tested by seccomp.
     let consistent = match basis {
         Some(Basis::SocketFilter) => !(stream_allowed && protocol == Protocol::Tcp),
-        Some(Basis::TcpPort) => !granted,
-        // Access never grants TCP bind. A connect grant is irrelevant to it.
+        Some(Basis::TcpPort) => !connect_granted,
+        Some(Basis::TcpBind) => !bind_granted,
         None if matches!(outcome, ResultKind::Ok | ResultKind::Pending) => match action {
             Action::Socket => stream_allowed && protocol != Protocol::Udp,
-            Action::Connect if protocol == Protocol::Tcp && port.is_some() => granted,
-            Action::Bind if protocol == Protocol::Tcp => false,
+            Action::Connect if protocol == Protocol::Tcp && port.is_some() => connect_granted,
+            Action::Bind if protocol == Protocol::Tcp => family == Family::Ipv4 && bind_granted,
             _ => true,
         },
         _ => true,
@@ -202,6 +209,7 @@ pub(crate) struct Observation {
     pub trial_id: String,
     pub coverage: &'static str,
     pub model_open: Option<bool>,
+    pub listen_bound: Option<bool>,
     pub service: Option<Value>,
 }
 
@@ -218,8 +226,14 @@ impl Observation {
                 })
             })
         });
+        let listen_bound = case["config"]["access"]["listen"].as_u64().map(|port| {
+            report.is_some_and(|r| r.events.iter().any(|event| matches!(event,
+                Event::Network { action: Action::Bind, family: Family::Ipv4, protocol: Protocol::Tcp,
+                    port: Some(actual), outcome: ResultKind::Ok, .. } if u64::from(*actual) == port)))
+        });
         Self {
             trial_id: id.to_owned(),
+            listen_bound,
             coverage: coverage(report, result).0,
             model_open,
             service: (!case["lifecycle"].is_null()).then(|| result["service"].clone()),
@@ -326,6 +340,38 @@ mod tests {
         assert!(verify_exit(&killed, &json!(137), None, Some(9)).is_ok());
         assert!(verify_exit(&timeout, &json!(124), None, Some(9)).is_ok());
         assert!(verify_exit(&timeout, &json!(124), None, Some(15)).is_err());
+    }
+
+    #[test]
+    fn listen_grants_ipv4_stream_and_bind_but_not_connect() {
+        let config = json!({"access": {"listen": 8080}});
+        let check = |action, port: Option<u16>, outcome, basis| {
+            verify_network(
+                &config,
+                &Event::Network {
+                    actor: 1,
+                    action,
+                    family: Family::Ipv4,
+                    protocol: Protocol::Tcp,
+                    address: port.map(|_| std::net::Ipv4Addr::LOCALHOST.into()),
+                    port,
+                    outcome,
+                    basis,
+                },
+            )
+            .is_ok()
+        };
+        let ok = |action, port| check(action, port, ResultKind::Ok, None);
+        let denied = |action, port, basis| check(action, port, ResultKind::Denied, Some(basis));
+        assert!(ok(Action::Socket, None));
+        assert!(!denied(Action::Socket, None, Basis::SocketFilter));
+        assert!(ok(Action::Bind, Some(8080)));
+        assert!(!denied(Action::Bind, Some(8080), Basis::TcpBind));
+        assert!(check(Action::Bind, Some(8080), ResultKind::Failed, None));
+        assert!(!ok(Action::Bind, Some(0)));
+        assert!(denied(Action::Bind, Some(0), Basis::TcpBind));
+        assert!(!ok(Action::Connect, Some(8080)));
+        assert!(denied(Action::Connect, Some(8080), Basis::TcpPort));
     }
 
     #[test]

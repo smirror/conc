@@ -18,8 +18,15 @@ pub(super) struct Sockets(BTreeMap<i32, Socket>);
 
 pub(super) struct Pending(Op);
 
+impl Pending {
+    pub(super) fn bookkeeping(&self) -> bool {
+        matches!(self.0, Op::Accept(_))
+    }
+}
+
 enum Op {
     Create(Socket, i32),
+    Accept(Socket),
     Endpoint(Action, Option<Socket>, Option<Endpoint>, bool),
     Close(i32),
     Range(u32, u32, bool),
@@ -106,7 +113,7 @@ fn endpoint(pid: i32, ptr: u64, len: i32) -> Option<(IpAddr, u16)> {
 
 impl Sockets {
     pub(super) fn enter(&self, pid: i32, nr: i64, args: [u64; 6]) -> Option<Pending> {
-        let [a, b, c, _, e, f] = args;
+        let [a, b, c, d, e, f] = args;
         let fd = a as i32;
         let socket = || self.0.get(&fd).cloned();
         let dup = |cloexec| Op::Dup(socket().map(|s| Socket { cloexec, ..s }));
@@ -210,10 +217,19 @@ impl Sockets {
             {
                 Op::Unsupported
             }
-            libc::SYS_sendmmsg
-            | libc::SYS_accept
-            | libc::SYS_accept4
-            | libc::SYS_io_uring_setup => Op::Unsupported,
+            libc::SYS_accept | libc::SYS_accept4 => match self.0.get(&fd) {
+                Some(s) if s.family == Family::Ipv4 && s.protocol == Protocol::Tcp => {
+                    // A successful accept creates a distinct socket, not a target connect.
+                    Op::Accept(Socket {
+                        family: s.family,
+                        protocol: s.protocol,
+                        cloexec: nr == libc::SYS_accept4 && d as i32 & libc::SOCK_CLOEXEC != 0,
+                        peer: Rc::default(),
+                    })
+                }
+                _ => Op::Unsupported,
+            },
+            libc::SYS_sendmmsg | libc::SYS_io_uring_setup => Op::Unsupported,
             _ => return None,
         }))
     }
@@ -292,6 +308,7 @@ impl Sockets {
                 return;
             }
             _ if ret < 0 => return,
+            Op::Accept(s) => return self.assign(ret as i32, Some(s), report),
             Op::Dup(s) => return self.assign(ret as i32, s, report),
             Op::Flags(fd, value) => {
                 if let Some(s) = self.0.get_mut(&fd) {
@@ -318,7 +335,7 @@ impl Sockets {
                 .then_some(super::super::network::PEER.port());
             // Mirror access::socket_program: the filter masks the type, not the protocol.
             if let Some(kind) = kind {
-                let allowed = (service.is_some() || peer.is_some())
+                let allowed = (service.is_some() || peer.is_some() || access.listen.is_some())
                     && matches!(family, Family::Ipv4)
                     && kind == libc::SOCK_STREAM;
                 return (!allowed && ret == -i64::from(libc::EPERM)).then_some(Basis::SocketFilter);
@@ -327,8 +344,7 @@ impl Sockets {
                 return None;
             }
             match action {
-                // The profile handles bind but grants no bind rights, even for port 0.
-                Action::Bind => Some(Basis::TcpBind),
+                Action::Bind if port != access.listen => Some(Basis::TcpBind),
                 Action::Connect if port != service && port != peer => Some(Basis::TcpPort),
                 _ => None,
             }
@@ -354,5 +370,73 @@ impl Sockets {
             outcome,
             basis,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tcp() -> Socket {
+        Socket {
+            family: Family::Ipv4,
+            protocol: Protocol::Tcp,
+            cloexec: true,
+            peer: Rc::default(),
+        }
+    }
+
+    #[test]
+    fn accept_tracks_new_descriptors_without_network_events() {
+        let mut sockets = Sockets::default();
+        sockets.0.insert(3, tcp());
+        let mut report = Report::new();
+        let config = Config::default();
+        for (nr, ret) in [(libc::SYS_accept, 4), (libc::SYS_accept4, 5)] {
+            let args = [3, 0, 0, libc::SOCK_CLOEXEC as u64, 0, 0];
+            let pending = sockets.enter(0, nr, args).unwrap();
+            assert!(pending.bookkeeping());
+            sockets.leave(pending, ret, 1, &config, &mut report);
+            let fd = ret as i32;
+            assert!(!Rc::ptr_eq(&sockets.0[&3].peer, &sockets.0[&fd].peer));
+            assert!(sockets
+                .enter(0, libc::SYS_sendto, [ret as u64, 0, 0, 0, 0, 0])
+                .is_none());
+        }
+        let mut child = sockets.clone();
+        child.exec();
+        assert_eq!(child.0.len(), 1);
+        assert!(Rc::ptr_eq(&child.0[&4].peer, &sockets.0[&4].peer));
+        assert_eq!(sockets.0.len(), 3);
+        assert!(report.events.is_empty());
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["gaps"],
+            serde_json::json!([])
+        );
+
+        let unknown = sockets.enter(0, libc::SYS_accept, [0; 6]).unwrap();
+        assert!(!unknown.bookkeeping());
+        assert!(matches!(unknown.0, Op::Unsupported));
+    }
+
+    #[test]
+    fn listen_is_only_a_bind_grant() {
+        let mut config = Config::default();
+        config.access.get_or_insert_default().listen = Some(8080);
+        let mut sockets = Sockets::default();
+        let mut report = Report::new();
+        for (action, port, errno, expected) in [
+            (Action::Bind, 8080, libc::EACCES, None),
+            (Action::Bind, 8081, libc::EACCES, Some(Basis::TcpBind)),
+            (Action::Bind, 8081, libc::EADDRINUSE, None),
+            (Action::Connect, 8080, libc::EACCES, Some(Basis::TcpPort)),
+        ] {
+            let addr = (std::net::Ipv4Addr::LOCALHOST.into(), port);
+            let pending = Pending(Op::Endpoint(action, Some(tcp()), Some(addr), false));
+            sockets.leave(pending, -i64::from(errno), 1, &config, &mut report);
+            assert!(
+                matches!(report.events.pop(), Some(Event::Network { basis, .. }) if basis == expected)
+            );
+        }
     }
 }

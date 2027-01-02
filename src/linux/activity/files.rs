@@ -61,11 +61,35 @@ fn open(flags: i32) -> Option<FileAction> {
     }
 }
 
-pub(super) fn enter(pid: i32, nr: i64, args: [u64; 6]) -> Option<Pending> {
-    decode(pid, nr, args).map(Pending)
+pub(super) fn enter(pid: i32, nr: i64, args: [u64; 6], listener: bool) -> Option<Pending> {
+    decode(pid, nr, args, listener).map(Pending)
 }
 
-fn decode(pid: i32, nr: i64, args: [u64; 6]) -> Option<Op> {
+// A document root is often selected by chdir. For a private listener only,
+// identify a relative read by the observed guest cwd AND raw spelling. Do
+// not equate it with an absolute open (in particular a required model open).
+fn relative_read(pid: i32, path: &[u8]) -> Option<String> {
+    if path.is_empty()
+        || path.starts_with(b"/")
+        || path.split(|&b| b == b'/').any(|part| part == b"..")
+    {
+        return None;
+    }
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    let root = std::fs::read_link(format!("/proc/{pid}/root")).ok()?;
+    let dir = cwd.strip_prefix(root).ok()?.as_os_str().as_encoded_bytes();
+    if dir.ends_with(b" (deleted)") {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"cwd\0");
+    hash.update(dir);
+    hash.update([0]);
+    hash.update(path);
+    Some(crate::artifact::hex(&hash.finalize()))
+}
+
+fn decode(pid: i32, nr: i64, args: [u64; 6], listener: bool) -> Option<Op> {
     use FileAction::*;
     let [a, b, c, d, e, _] = args;
     let mut rooted = false;
@@ -143,7 +167,31 @@ fn decode(pid: i32, nr: i64, args: [u64; 6]) -> Option<Op> {
         return None;
     }
     Some(match action {
-        Some(action) => Op::One(action, path.filter(|_| !rooted).and_then(path_id)),
+        Some(action) => {
+            let id = path.filter(|_| !rooted).and_then(|p| {
+                path_id(p).or_else(|| {
+                    if listener
+                        && matches!(action, Read | Inspect)
+                        && a as i32 == libc::AT_FDCWD
+                        && matches!(
+                            nr,
+                            libc::SYS_openat
+                                | libc::SYS_openat2
+                                | libc::SYS_newfstatat
+                                | libc::SYS_faccessat
+                                | libc::SYS_faccessat2
+                                | libc::SYS_statx
+                                | libc::SYS_readlinkat
+                        )
+                    {
+                        relative_read(pid, p)
+                    } else {
+                        None
+                    }
+                })
+            });
+            Op::One(action, id)
+        }
         None => Op::Unsupported,
     })
 }

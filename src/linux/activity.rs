@@ -102,12 +102,20 @@ impl Task {
             (std::env::consts::ARCH, arch),
             ("x86_64", 0xc000003e) | ("aarch64", 0xc00000b7)
         ) {
+            if config.listen().is_some() {
+                return Err(io::Error::other("unsupported service ABI"));
+            }
             report.gap(Gap::Unsupported);
             return Ok(());
         }
         match info[0] as u8 {
             1 => {
                 let nr = info[3] as i64;
+                if let Some(port) = config.listen() {
+                    if nr == libc::SYS_listen {
+                        check_listener(pid, info[4] as i32, port)?;
+                    }
+                }
                 self.exec = matches!(nr, libc::SYS_execve | libc::SYS_execveat);
                 let flags = match nr {
                     libc::SYS_clone => info[4],
@@ -122,6 +130,9 @@ impl Task {
                 };
                 self.shared_files = flags & libc::CLONE_FILES as u64 != 0;
                 if flags & libc::CLONE_UNTRACED as u64 != 0 {
+                    if config.listen().is_some() {
+                        return Err(io::Error::other("service requires full lineage"));
+                    }
                     report.gap(Gap::Lineage);
                 }
                 self.unshare = (nr == libc::SYS_unshare && info[4] & libc::CLONE_FILES as u64 != 0)
@@ -129,7 +140,7 @@ impl Task {
                         && info[6] & u64::from(libc::CLOSE_RANGE_UNSHARE) != 0);
                 let args = info[4..10].try_into().unwrap();
                 self.pending = self.sockets.borrow().enter(pid, nr, args);
-                self.file = files::enter(pid, nr, args);
+                self.file = files::enter(pid, nr, args, config.listen().is_some());
             }
             2 => {
                 if self.exec && (info[3] as i64) < 0 {
@@ -142,9 +153,11 @@ impl Task {
                 if matches!(info[3] as i64, -512 | -513 | -514 | -516)
                     && (self.pending.is_some() || self.file.is_some())
                 {
-                    self.pending = None;
-                    self.file = None;
-                    report.gap(Gap::Interrupted);
+                    let accepting = self.pending.take().is_some_and(|p| p.bookkeeping());
+                    if !accepting || self.file.take().is_some() {
+                        self.file = None;
+                        report.gap(Gap::Interrupted);
+                    }
                     return Ok(());
                 }
                 if let Some(file) = self.file.take() {
@@ -160,6 +173,25 @@ impl Task {
         }
         Ok(())
     }
+}
+
+// Landlock constrains explicit bind. Before resuming a trusted server's
+// listen, also require an already bound IPv4 socket on that exact port.
+// The duplicate is scoped to this check, never passed to the client.
+fn check_listener(pid: i32, fd: i32, port: u16) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: pid is our stopped tracee. Successful calls return new fds.
+    let process = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    super::check(process, "open listener process")?;
+    let process = unsafe { OwnedFd::from_raw_fd(process as i32) };
+    let socket = unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, 0) };
+    super::check(socket, "inspect listener")?;
+    let socket = unsafe { OwnedFd::from_raw_fd(socket as i32) };
+    let address = std::net::TcpListener::from(socket).local_addr()?;
+    if !address.is_ipv4() || address.port() != port {
+        return Err(io::Error::other("unconfirmed listener binding"));
+    }
+    Ok(())
 }
 
 pub(super) struct Collector<'a> {
@@ -216,7 +248,9 @@ impl<'a> Collector<'a> {
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 if let Some(task) = self.tasks.remove(&pid) {
-                    if task.pending.is_some() || task.file.is_some() {
+                    if task.pending.as_ref().is_some_and(|p| !p.bookkeeping())
+                        || task.file.is_some()
+                    {
                         self.report.gap(Gap::Interrupted);
                     }
                     self.report.push(Event::Exit {

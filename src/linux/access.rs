@@ -51,22 +51,36 @@ struct Port {
     port: u64,
 }
 
-fn tcp_grant(tcp: &RestrictedTcp) -> Option<Port> {
-    tcp.connect.map(|port| Port {
-        allowed: RestrictedTcp::CONNECT,
-        port: port.into(),
+fn tcp_grants(tcp: &RestrictedTcp, peer: Option<u16>) -> impl Iterator<Item = Port> {
+    [
+        (tcp.connect, RestrictedTcp::CONNECT),
+        (
+            peer.filter(|port| Some(*port) != tcp.connect),
+            RestrictedTcp::CONNECT,
+        ),
+        (tcp.bind, RestrictedTcp::BIND),
+    ]
+    .into_iter()
+    .filter_map(|(port, allowed)| {
+        port.map(|port| Port {
+            allowed,
+            port: port.into(),
+        })
     })
 }
 
 #[test]
-fn landlock_handles_bind_but_grants_only_connect() {
+fn landlock_grants_bind_and_connect_independently() {
     assert_eq!(RestrictedTcp::HANDLED, 3);
-    assert!(tcp_grant(&RestrictedTcp { connect: None }).is_none());
-    let rule = tcp_grant(&RestrictedTcp {
-        connect: Some(9000),
-    })
-    .unwrap();
-    assert_eq!((rule.allowed, rule.port), (2, 9000));
+    let rules = |connect, bind, peer| {
+        tcp_grants(&RestrictedTcp { connect, bind }, peer)
+            .map(|rule| (rule.allowed, rule.port))
+            .collect::<Vec<_>>()
+    };
+    assert!(rules(None, None, None).is_empty());
+    assert_eq!(rules(Some(9000), None, None), [(2, 9000)]);
+    assert_eq!(rules(Some(9001), None, Some(9001)), [(2, 9001)]);
+    assert_eq!(rules(None, Some(9000), None), [(1, 9000)]);
 }
 
 pub(super) fn available() -> io::Result<()> {
@@ -109,6 +123,8 @@ pub(super) struct Receipt {
     pub write: Vec<std::path::PathBuf>,
     pub execute: Vec<std::path::PathBuf>,
     pub tcp: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen: Option<u16>,
     pub synthetic_peer: bool,
     pub dns_answer: Option<std::net::Ipv4Addr>,
     pub http_response: Option<bool>,
@@ -206,6 +222,16 @@ impl Receipt {
             )
         {
             return Err(io::Error::other("restricted UDP socket was not denied"));
+        }
+        if let Some(port) = self.listen.take() {
+            use std::net::{Ipv4Addr, TcpListener};
+            // Flip only the low bit so both ports are unprivileged, even at the bounds.
+            if !matches!(TcpListener::bind((Ipv4Addr::LOCALHOST, port ^ 1)), Err(e) if e.raw_os_error() == Some(libc::EACCES))
+            {
+                return Err(io::Error::other("ungranted TCP bind was not denied"));
+            }
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+            self.listen = Some(listener.local_addr()?.port());
         }
         if self.synthetic_peer {
             // A grant alone doesn't establish connectivity. Verify the worker
@@ -312,10 +338,7 @@ pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receip
         }
     }
     let peer = access.synthetic_peer.then_some(super::network::PEER.port());
-    let additional = RestrictedTcp {
-        connect: peer.filter(|port| Some(*port) != tcp.connect),
-    };
-    for rule in tcp_grant(&tcp).into_iter().chain(tcp_grant(&additional)) {
+    for rule in tcp_grants(&tcp, peer) {
         // SAFETY: NET_PORT accepts a pair of u64s, port in host byte order.
         unsafe {
             check(
@@ -325,6 +348,7 @@ pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receip
         }
     }
     installed.tcp = tcp.connect;
+    installed.listen = tcp.bind;
     installed.synthetic_peer = access.synthetic_peer;
     // SAFETY: only the single-threaded workload child is affected. Before exec,
     // empty the capability bounding set, disable root's implicit privileges and
@@ -362,7 +386,7 @@ pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receip
             "apply Landlock",
         )?;
     }
-    filter_sockets(tcp.connect.is_some() || peer.is_some())?;
+    filter_sockets(tcp.connect.is_some() || peer.is_some(), tcp.bind.is_some())?;
     Ok(installed)
 }
 
@@ -371,7 +395,7 @@ pub(super) fn restrict(access: &Access, tcp: RestrictedTcp) -> io::Result<Receip
 const X86_64: u32 = 0xc000003e;
 const AARCH64: u32 = 0xc00000b7;
 
-fn socket_program(tcp: bool, target: &str) -> io::Result<Vec<libc::sock_filter>> {
+fn socket_program(connect: bool, listen: bool, target: &str) -> io::Result<Vec<libc::sock_filter>> {
     let arch = match target {
         "aarch64" => AARCH64,
         "x86_64" => X86_64,
@@ -392,7 +416,7 @@ fn socket_program(tcp: bool, target: &str) -> io::Result<Vec<libc::sock_filter>>
         libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
     );
     let allow = insn(libc::BPF_RET, 0, 0, libc::SECCOMP_RET_ALLOW);
-    // seccomp_data: nr at 0, arch at 4, arguments at 16/24 on supported ABIs.
+    // seccomp_data: nr at 0, arch at 4, arguments at 16/24/32 on supported ABIs.
     let mut program = vec![load(4), equal(arch, 1, 0), deny, load(0)];
     // Only the native 64-bit syscall ABI is supported. The audit architecture
     // alone does not distinguish x32 from x86-64.
@@ -405,31 +429,60 @@ fn socket_program(tcp: bool, target: &str) -> io::Result<Vec<libc::sock_filter>>
     for nr in [libc::SYS_io_uring_setup, libc::SYS_setns, libc::SYS_unshare] {
         program.extend([equal(nr as _, 0, 1), deny]);
     }
+    if !listen {
+        program.extend([equal(libc::SYS_listen as _, 0, 1), deny]);
+    }
     program.extend([equal(libc::SYS_socket as _, 1, 0), allow]);
-    if tcp {
+    if connect || listen {
         program.extend([
             load(16),
             equal(libc::AF_INET as _, 1, 0),
             deny,
             load(24),
             insn(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, 0, 0, 0xf),
-            equal(libc::SOCK_STREAM as _, 0, 1),
-            allow,
+            equal(libc::SOCK_STREAM as _, 1, 0),
+            deny,
         ]);
+        if listen {
+            program.extend([
+                load(32),
+                equal(0, 2, 0),
+                equal(libc::IPPROTO_TCP as _, 1, 0),
+                deny,
+            ]);
+        }
+        program.push(allow);
+    } else {
+        program.push(deny);
     }
-    program.push(deny);
     Ok(program)
 }
 
 #[test]
 fn require_native_syscall_abi() -> io::Result<()> {
-    for tcp in [false, true] {
-        let arm = socket_program(tcp, "aarch64")?;
-        let x86 = socket_program(tcp, "x86_64")?;
-        assert!(socket_program(tcp, "unsupported").is_err());
+    for (connect, listen) in [(false, false), (true, false), (false, true)] {
+        let arm = socket_program(connect, listen, "aarch64")?;
+        let x86 = socket_program(connect, listen, "x86_64")?;
+        assert!(socket_program(connect, listen, "unsupported").is_err());
         for (filter, arch) in [(&arm, AARCH64), (&x86, X86_64)] {
             assert_eq!(filter[1].k, arch);
             assert_eq!(filter[2].k, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
+            let denies_listen = filter.windows(2).any(|pair| {
+                (pair[0].k, pair[0].jt, pair[0].jf) == (libc::SYS_listen as u32, 0, 1)
+                    && pair[1].k == filter[2].k
+            });
+            assert_eq!(denies_listen, !listen);
+            if listen {
+                let tail = &filter[filter.len() - 5..];
+                assert_eq!(tail[0].k, 32);
+                assert_eq!((tail[1].k, tail[1].jt, tail[1].jf), (0, 2, 0));
+                assert_eq!(
+                    (tail[2].k, tail[2].jt, tail[2].jf),
+                    (libc::IPPROTO_TCP as u32, 1, 0)
+                );
+                assert_eq!(tail[3].k, filter[2].k);
+                assert_eq!(tail[4].k, libc::SECCOMP_RET_ALLOW);
+            }
         }
         assert_eq!(
             x86[4].code as u32,
@@ -442,8 +495,8 @@ fn require_native_syscall_abi() -> io::Result<()> {
     Ok(())
 }
 
-fn filter_sockets(tcp: bool) -> io::Result<()> {
-    let mut program = socket_program(tcp, std::env::consts::ARCH)?;
+fn filter_sockets(connect: bool, listen: bool) -> io::Result<()> {
+    let mut program = socket_program(connect, listen, std::env::consts::ARCH)?;
     let filter = libc::sock_fprog {
         len: program.len() as _,
         filter: program.as_mut_ptr(),

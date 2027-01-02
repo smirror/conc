@@ -12,14 +12,14 @@ enum Routes {
     Isolated,
 }
 
-// Only access profiles impose workload socket restrictions. Handling both
-// rights but granting CONNECT alone never grants the fixture's bind to the app.
+// Handle both rights independently: a fixture never grants workload BIND.
 pub(super) struct RestrictedTcp {
     pub connect: Option<u16>,
+    pub bind: Option<u16>,
 }
 
 impl RestrictedTcp {
-    const BIND: u64 = 1;
+    pub const BIND: u64 = 1;
     pub const CONNECT: u64 = 2;
     pub const HANDLED: u64 = Self::BIND | Self::CONNECT;
 }
@@ -38,6 +38,7 @@ impl<'a> Policy<'a> {
         let workload = config.access.as_ref().map(|profile| {
             let tcp = RestrictedTcp {
                 connect: fixture.map(|s| s.port),
+                bind: profile.listen,
             };
             (profile, tcp)
         });
@@ -47,7 +48,8 @@ impl<'a> Policy<'a> {
             } else {
                 Routes::Inherit
             },
-            bring_up_loopback: fixture.is_some(),
+            bring_up_loopback: fixture.is_some()
+                || workload.as_ref().is_some_and(|(_, tcp)| tcp.bind.is_some()),
             fixture,
             probe_dns: fixture.is_some_and(|s| s.dns_expect.is_some()),
             workload,
@@ -114,6 +116,22 @@ mod tests {
     }
 
     #[test]
+    fn workload_listener_has_isolated_loopback_without_connect() {
+        let config = Config {
+            access: Some(Access {
+                listen: Some(9000),
+                ..Access::default()
+            }),
+            ..Config::default()
+        };
+        let policy = Policy::new(&config);
+        assert_eq!(policy.clone_flags(), libc::CLONE_NEWNET as u64);
+        assert!(policy.bring_up_loopback && policy.fixture.is_none() && !policy.probe_dns);
+        let tcp = policy.workload.unwrap().1;
+        assert_eq!((tcp.bind, tcp.connect), (Some(9000), None));
+    }
+
+    #[test]
     fn fixture_listener_is_not_a_workload_bind_grant() {
         let mut config = Config {
             service: Some(Service {
@@ -136,7 +154,8 @@ mod tests {
         config.service.as_mut().unwrap().dns = false;
         let http = Policy::new(&config);
         assert!(!http.probe_dns);
-        assert_eq!(http.workload.unwrap().1.connect, Some(9000));
+        let tcp = http.workload.unwrap().1;
+        assert_eq!((tcp.bind, tcp.connect), (None, Some(9000)));
 
         let spec = config.service.as_mut().unwrap();
         spec.dns = true;
