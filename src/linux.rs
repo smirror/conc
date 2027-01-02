@@ -165,6 +165,44 @@ fn launch(
 }
 
 fn prepare(request: &Run) -> io::Result<Option<access::Mapping>> {
+    #[cfg(target_os = "linux")]
+    if let Some(control) = &request.control {
+        use std::os::unix::fs::MetadataExt;
+        if !request.client_stop {
+            return Err(io::Error::other(
+                "--container-control requires --client-stop",
+            ));
+        }
+        crate::trusted::parents(control)?;
+        crate::trusted::directory(control)?;
+        let canonical_control = control.canonicalize()?;
+        let canonical_rootfs = request.rootfs.canonicalize()?;
+        if canonical_control.starts_with(&canonical_rootfs) {
+            return Err(io::Error::other("control path must be outside rootfs"));
+        }
+        let parent = canonical_control
+            .parent()
+            .ok_or_else(|| io::Error::other("control path has no parent"))?;
+        let merged = request.rootfs.canonicalize()?;
+        if canonical_control.file_name() != Some(std::ffi::OsStr::new("control"))
+            || parent.join("layer/merged") != merged
+        {
+            return Err(io::Error::other("invalid control path"));
+        }
+        let meta = std::fs::metadata(&canonical_control)?;
+        // SAFETY: geteuid() is always safe to call; it has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other(
+                "control path must not be group- or world-accessible",
+            ));
+        }
+        if meta.uid() != euid {
+            return Err(io::Error::other(
+                "control path must be owned by the current user",
+            ));
+        }
+    }
     request.config.validate_audit(request.audit.is_some())?;
     if request.config.listen().is_some()
         && (!request.client_stop

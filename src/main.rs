@@ -56,7 +56,9 @@ const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/comman
        terra run --scenario offline-service --report NEW_REPORT -- PROGRAM [ARG ...]
        terra run --scenario offline-http --report NEW_REPORT -- PROGRAM [ARG ...]
        terra run --scenario offline-llm --report NEW_REPORT -- PROGRAM
-       terra run [OPTIONS] ENV PROGRAM [ARG ...]
+       terra run [-d] [--name NAME] [--rm] [OPTIONS] ENV PROGRAM [ARG ...]
+       terra container create --name NAME ENV PROGRAM [ARG ...]
+       terra container start|stop|status|rm NAME
        terra run [--report NEW_REPORT] [--behavior] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
        terra plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        terra verify ROOTFS --pid HOST_PID [--config FILE] [--json]
@@ -109,6 +111,8 @@ struct Run {
     #[cfg(target_os = "linux")]
     client_stop: bool,
     #[cfg(target_os = "linux")]
+    control: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     kill_after_ms: Option<u32>,
     config: plan::Config,
 }
@@ -124,6 +128,11 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        "container" => {
+            let op = args.next().ok_or_else(usage)?;
+            return scenario::container(op.to_str().ok_or_else(usage)?, args);
         }
         "check" | "import" => return check::cli(verb, args),
         "behavior" => {
@@ -230,6 +239,9 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                     | "--skip"
                     | "--plugin"
                     | "--with-srt"
+                    | "--name"
+                    | "--rm"
+                    | "-d"
                     | "--scenario"
                     | "--behavior"
             )
@@ -249,6 +261,13 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let mut json = false;
     loop {
         match args.next().as_deref().and_then(|v| v.to_str()) {
+            #[cfg(target_os = "linux")]
+            Some("--container-control") if verb == "run" => {
+                if request.control.is_some() {
+                    return Err(usage());
+                }
+                request.control = Some(PathBuf::from(args.next().ok_or_else(usage)?));
+            }
             Some("--config") => {
                 request.config = plan::Config::load(&PathBuf::from(args.next().ok_or_else(usage)?))?
             }
