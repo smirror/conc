@@ -1,6 +1,7 @@
 //! Opt-in one-shot runs. The initial mapping belongs to the operator, not
 //! the working tree. All application execution goes through run_report.
 mod pins;
+mod registry;
 
 use super::{run_report, service::Protocol, Case, Suite};
 use crate::{artifact, check, journal, plan::Config, trusted};
@@ -74,12 +75,18 @@ fn invalid() -> io::Error {
 }
 
 impl Settings {
-    fn load() -> io::Result<Self> {
-        let path = PathBuf::from(env::var_os("TERA_MANAGED").ok_or_else(invalid)?);
+    fn load(selected: Option<&registry::Selection>) -> io::Result<Self> {
+        let path = match selected {
+            Some(sel) => sel.path.clone(),
+            None => PathBuf::from(env::var_os("TERA_MANAGED").ok_or_else(invalid)?),
+        };
         let mut bytes = Vec::new();
         trusted::file(&path)?.take(65537).read_to_end(&mut bytes)?;
         if bytes.len() > 65536 {
             return Err(invalid());
+        }
+        if let Some(sel) = selected {
+            sel.verify_bytes(&bytes)?;
         }
         let raw: Value = serde_json::from_slice(&bytes)?;
         // Derived struct deserializers also accept positional arrays. Require
@@ -123,8 +130,13 @@ impl Settings {
         if settings.reports.metadata()?.mode() & 0o077 != 0 {
             return Err(invalid());
         }
-        if config.exchange.as_ref().is_some_and(|e| e.is_post()) != settings.pins.is_some() {
+        if selected.is_none()
+            && config.exchange.as_ref().is_some_and(|e| e.is_post()) != settings.pins.is_some()
+        {
             return Err(invalid());
+        }
+        if let Some(sel) = selected {
+            sel.check(&settings)?;
         }
         if let Some(pins) = &settings.pins {
             pins::verify(&settings, pins)?;
@@ -155,6 +167,7 @@ struct Request {
     suite: Suite,
     checks: check::Options,
     srt: bool,
+    selection: Option<registry::Selection>,
 }
 
 impl Request {
@@ -164,7 +177,7 @@ impl Request {
         let mut srt = false;
         let mut behavior = false;
         let mut lifecycle = None;
-        loop {
+        let selection = loop {
             let flag = args.next().ok_or_else(invalid)?;
             let mut value = || {
                 args.next()
@@ -172,7 +185,7 @@ impl Request {
                     .ok_or_else(invalid)
             };
             match flag.to_str() {
-                Some("--") => break,
+                Some("--") => break None,
                 Some("--with-srt") if !srt => srt = true,
                 Some("--behavior") if !behavior => behavior = true,
                 Some("--scenario") if lifecycle.is_none() => {
@@ -186,18 +199,27 @@ impl Request {
                     checks.push(flag);
                     checks.push(value()?);
                 }
+                Some(name) if !name.starts_with('-') => break Some(registry::select(name)?),
                 _ => return Err(invalid()),
             }
-        }
+        };
         // An SRT prerequisite probe is not a target run. Never silently
         // acknowledge (or launch) user checks against the probe instead.
         if srt && (behavior || lifecycle.is_some() || !checks.is_empty()) {
             return Err(invalid());
         }
+        if srt && selection.is_some() {
+            return Err(invalid());
+        }
         let checks = check::Options::parse(checks.into_iter())?;
-        let settings = Settings::load()?;
+        let settings = Settings::load(selection.as_ref())?;
         if lifecycle.is_some_and(Protocol::socket) != settings.config.listen().is_some()
-            || (settings.pins.is_some() && !matches!(lifecycle, Some(Protocol::Http)))
+            || (settings
+                .config
+                .exchange
+                .as_ref()
+                .is_some_and(|e| e.is_post())
+                && !matches!(lifecycle, Some(Protocol::Http)))
         {
             return Err(invalid());
         }
@@ -261,6 +283,7 @@ impl Request {
             },
             checks,
             srt,
+            selection,
         })
     }
 }
@@ -272,6 +295,10 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let run = run_report(&request.base, &request.suite, destination, &mut owned);
     let root = owned.ok_or_else(|| io::Error::other("managed run: cannot prepare new report"))?;
     let mut result = json!({"format_version":1,"complete":false,"status":"ERROR"});
+    if let Some(sel) = &request.selection {
+        result["environment_name"] = json!(sel.name);
+        result["environment_sha256"] = json!(sel.sha256);
+    }
     if request.automatic {
         // Only our own generated identifier may be printed, never a path
         // supplied in the settings or on the command line.
