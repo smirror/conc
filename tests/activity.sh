@@ -10,6 +10,9 @@ mkdir -m 700 "$reports"
 mkdir -p "$base/bin" "$base/proc" "$base/input" "$base/out"
 cp "$2" "$base/bin/busybox"
 cp /probe "$base/bin/probe"
+printf %s private-input-value > "$base/input/private-reference"
+printf %s private-outside-value > "$base/private-outside"
+chmod 444 "$base/input/private-reference" "$base/private-outside"
 echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
 export TERA_MANAGED=$work/settings
 cat > "$TERA_MANAGED" <<JSON
@@ -89,10 +92,68 @@ event '"kind":"network" "action":"bind" "protocol":"tcp" "address":"127.0.0.1" "
 managed absent
 event '"kind":"exec_failed" "actor":2'
 
+file_event() {
+    id=$(printf %s "$1" | sha256sum | cut -d' ' -f1)
+    event '"kind":"file" "actor":1' "\"path_id\":\"$id\"" "\"action\":\"$2\"" "\"outcome\":\"$3\""
+}
+managed files
+file_event /input/private-reference read ok
+file_event /input/private-reference inspect ok
+file_event /input/private-missing inspect failed
+file_event /private-outside read denied
+file_event /input/private-missing read failed
+file_event /out/private-transient create ok
+file_event /out/private-transient remove ok
+file_event /out/private-retained create ok
+if file_event /out/private-retained remove ok; then exit 1; fi
+# Only the surviving output is present in the final layer diff, with the
+# same identifier used for its creation attempt. No content digest is needed.
+retained=$(printf %s /out/private-retained | sha256sum | cut -d' ' -f1)
+transient=$(printf %s /out/private-transient | sha256sum | cut -d' ' -f1)
+event '"change":"added"' "\"path_id\":\"$retained\""
+if grep '"change":' "$work/events" | grep -q "$transient"; then exit 1; fi
+# Recompute the sample count and maximum from the independent sample series.
+number() { grep -o "\"$1\":[0-9]*" "$view" | cut -d: -f2; }
+series=$report/0001/samples.json
+grep -o '"memory_bytes":[0-9][0-9]*' "$series" | cut -d: -f2 > "$work/memory"
+[ "$(number sample_count)" -ge 2 ]
+[ "$(number sample_count)" = "$(wc -l < "$work/memory" | tr -d ' ')" ]
+[ "$(number sampled_max_bytes)" = "$(sort -rn "$work/memory" | head -1)" ]
+[ "$(number sampled_max_bytes)" -gt 0 ]
+[ "$(number memory_peak_bytes)" -ge "$(number sampled_max_bytes)" ]
+[ "$(number memory_peak_bytes)" -ge 6291456 ]
+[ "$(number cpu_total_us)" -gt 0 ]
+echo "activity: terminal CPU us=$(number cpu_total_us) kernel peak=$(number memory_peak_bytes) sampled max=$(number sampled_max_bytes) samples=$(number sample_count)"
+
+# A rehashed terminal total cannot be smaller than an observed CPU sample.
+grep -q '"cpu_usage_us":[1-9]' "$series"
+data=$report/0001/behavior.json
+end=$report/run-end.json
+cp "$data" "$work/resources"
+cp "$end" "$work/receipt"
+old=$(sha256sum "$data" | cut -d' ' -f1)
+sed 's/"cpu_total_us":[0-9]*/"cpu_total_us":0/' "$work/resources" > "$data"
+new=$(sha256sum "$data" | cut -d' ' -f1)
+sed "s/$old/$new/" "$work/receipt" > "$end"
+read_report 2
+cp "$work/resources" "$data"
+cp "$work/receipt" "$end"
+read_report 0
+
+managed relative 1
+grep -q '"status":"UNKNOWN"' "$work/result"
+grep -q '"complete":false' "$view"
+grep -q '"coverage":"partial"' "$view"
+grep -q '"gaps":\["path"\]' "$view"
+event '"kind":"exit" "actor":1 "code":0'
+
 # Trusted control: service creates an isolated netns, without managed socket restrictions.
 echo '{"timeout_ms":5000,"service":{"port":9000,"dns":true}}' > "$work/config"
 "$terra" run "$base" --config "$work/config" --behavior "$work/raw.json" -- /bin/probe dns > "$work/control" 2>> "$work/err"
 [ "$(stat -c %a "$work/raw.json")" = 600 ]
+for field in cpu_total_us memory_peak_bytes sampled_max_bytes; do
+    grep -q "\"$field\":null" "$work/raw.json"
+done
 events "$work/raw.json"
 dns='"protocol":"udp" "family":"ipv4" "address":"127.0.0.1" "port":53 "outcome":"ok"'
 event '"kind":"network" "action":"connect"' "$dns"

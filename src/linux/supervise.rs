@@ -81,10 +81,9 @@ impl<'a> Observation<'a> {
                 .kill_after_ms
                 .filter(|_| executed)
                 .map(|ms| Instant::now() + Duration::from_millis(ms.into())),
-            samples: request
-                .samples
-                .as_ref()
-                .map(|_| sampling::Sampler::new(group, &request.config.limits)),
+            samples: request.samples.as_ref().map(|_| {
+                sampling::Sampler::new(group, &request.config.limits, request.behavior.is_some())
+            }),
             injected: false,
             timed_out: false,
             signal: None,
@@ -94,7 +93,8 @@ impl<'a> Observation<'a> {
     // Only a confirmed exec and a terminal wait status permit publication.
     pub(super) fn finish(self, request: &Run, group: Option<&group::Group>) -> io::Result<()> {
         if let (Some(collector), Some(path)) = (self.collector, &request.behavior) {
-            collector.finish(path)?;
+            let resources = sampling::resources(group, self.samples.as_ref());
+            collector.finish(path, resources)?;
         }
         if let (Some(samples), Some(path)) = (self.samples, &request.samples) {
             samples.save(path)?;

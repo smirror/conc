@@ -1,4 +1,5 @@
 //! Only typed, validated reports may cross the activity projection boundary.
+mod delta;
 use super::{invalid, present, read_with_activity, store};
 use crate::behavior::{Action, Basis, Event, Family, Protocol, Report, ResultKind};
 use serde::{Deserialize, Deserializer};
@@ -38,6 +39,9 @@ pub(super) fn load(
     }
     let report: Report = serde_json::from_slice(&bytes)?;
     report.validate()?;
+    if let Some(r) = &report.resources {
+        verify_samples(dir, case, result, r)?;
+    }
     let mut root = 1;
     for event in &report.events {
         match event {
@@ -68,6 +72,56 @@ pub(super) fn load(
         Some(crate::artifact::hex(&Sha256::digest(&bytes))),
         Some(report),
     ))
+}
+
+// A sealed maximum must also agree with the independently recorded series.
+// A missing, partial or failed observation is not a zero-length measurement.
+fn verify_samples(
+    dir: &Path,
+    case: &Value,
+    result: &Value,
+    r: &crate::behavior::Resources,
+) -> io::Result<()> {
+    if result.get("trial_error").is_some() {
+        return Ok(());
+    }
+    if case["monitor"] == true {
+        let series: Value = store::load(&dir.join("samples.json"))?;
+        let samples = series["samples"].as_array().ok_or_else(invalid)?;
+        check_series(samples, series["truncated"] != false, r)
+    } else {
+        check_series(&[], false, r)
+    }
+}
+
+fn check_series(
+    samples: &[Value],
+    truncated: bool,
+    r: &crate::behavior::Resources,
+) -> io::Result<()> {
+    let mut max = None;
+    let mut missing = truncated;
+    for sample in samples {
+        let cpu = sample["cpu_usage_us"].as_u64();
+        let memory = sample["memory_bytes"].as_u64();
+        if cpu
+            .zip(r.cpu_total_us)
+            .is_some_and(|(seen, total)| seen > total)
+            || memory
+                .zip(r.memory_peak_bytes)
+                .is_some_and(|(seen, peak)| seen > peak)
+        {
+            return Err(invalid());
+        }
+        missing |= memory.is_none();
+        max = max.max(memory);
+    }
+    if samples.len() != r.sample_count as usize
+        || (if missing { None } else { max }) != r.sampled_max_bytes
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn verify_exit(stop: &Value, exit: &Value, code: Option<u8>, signal: Option<u8>) -> io::Result<()> {
@@ -131,14 +185,28 @@ fn verify_network(config: &Value, event: &Event) -> io::Result<()> {
 pub(crate) fn activity(root: &Path) -> io::Result<Value> {
     let mut trials = Vec::new();
     let mut complete = true;
-    let view = read_with_activity(root, |trial_id, behavior| {
+    let view = read_with_activity(root, |trial_id, behavior, result| {
+        let v2 = behavior
+            .as_ref()
+            .is_some_and(|report| report.version() == 2);
+        let final_changes = if v2
+            && result.get("inspection_error").is_none()
+            && result.get("trial_error").is_none()
+        {
+            delta::project(result)
+        } else {
+            None
+        };
         let coverage = match &behavior {
-            Some(report) if report.complete() => "complete",
+            Some(report) if report.complete() && (!v2 || final_changes.is_some()) => "complete",
             Some(_) => "partial",
             None => "unknown",
         };
         complete &= coverage == "complete";
-        trials.push(json!({"trial_id": trial_id, "coverage": coverage, "behavior": behavior}));
+        trials.push(json!({
+            "trial_id": trial_id, "coverage": coverage, "behavior": behavior,
+            "final_changes": final_changes,
+        }));
     })
     .map_err(|_| invalid())?;
     let mut projection = json!({
@@ -153,6 +221,31 @@ pub(crate) fn activity(root: &Path) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_samples_retain_tick_count_and_bound_totals() {
+        let mut r = crate::behavior::Resources {
+            sample_count: 3,
+            ..Default::default()
+        };
+        let series = [
+            json!({"memory_bytes":3}),
+            json!({"memory_bytes":null,"cpu_usage_us":7}),
+            json!({"memory_bytes":5}),
+        ];
+        assert!(check_series(&series, false, &r).is_ok());
+        r.sample_count = 0;
+        assert!(check_series(&series, false, &r).is_err());
+        r.sample_count = 3;
+        r.cpu_total_us = Some(6);
+        assert!(check_series(&series, false, &r).is_err());
+        r.cpu_total_us = Some(7);
+        let full = vec![json!({"memory_bytes":3}); 3];
+        assert!(check_series(&full, true, &r).is_ok());
+        r.sampled_max_bytes = Some(3);
+        assert!(check_series(&full, true, &r).is_err());
+        assert!(check_series(&full, false, &r).is_ok());
+    }
 
     #[test]
     fn root_status_distinguishes_exit_signal_and_deadline() {

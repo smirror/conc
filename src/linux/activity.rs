@@ -1,8 +1,9 @@
 //! Observe only our own, still gated PID 1 and children born after its exec.
 //! No attach-by-name/CLI PID, memory writes, argument or payload collection.
+mod files;
 mod net;
 use crate::{
-    behavior::{Event, Gap, Report},
+    behavior::{Event, Gap, Report, Resources},
     plan::Config,
 };
 use std::{
@@ -74,6 +75,7 @@ struct Task {
     actor: u32,
     sockets: Rc<RefCell<net::Sockets>>,
     pending: Option<net::Pending>,
+    file: Option<files::Pending>,
     shared_files: bool,
     unshare: bool,
     exec: bool,
@@ -125,10 +127,9 @@ impl Task {
                 self.unshare = (nr == libc::SYS_unshare && info[4] & libc::CLONE_FILES as u64 != 0)
                     || (nr == libc::SYS_close_range
                         && info[6] & u64::from(libc::CLOSE_RANGE_UNSHARE) != 0);
-                self.pending =
-                    self.sockets
-                        .borrow()
-                        .enter(pid, nr, info[4..10].try_into().unwrap());
+                let args = info[4..10].try_into().unwrap();
+                self.pending = self.sockets.borrow().enter(pid, nr, args);
+                self.file = files::enter(pid, nr, args);
             }
             2 => {
                 if self.exec && (info[3] as i64) < 0 {
@@ -137,12 +138,19 @@ impl Task {
                 if self.unshare && info[3] == 0 {
                     self.sockets = self.snapshot();
                 }
+                // Internal restart codes are not final syscall results.
+                if matches!(info[3] as i64, -512 | -513 | -514 | -516)
+                    && (self.pending.is_some() || self.file.is_some())
+                {
+                    self.pending = None;
+                    self.file = None;
+                    report.gap(Gap::Interrupted);
+                    return Ok(());
+                }
+                if let Some(file) = self.file.take() {
+                    file.leave(info[3] as i64, self.actor, report);
+                }
                 if let Some(p) = self.pending.take() {
-                    // Internal restart codes are not final syscall results.
-                    if matches!(info[3] as i64, -512 | -513 | -514 | -516) {
-                        report.gap(Gap::Interrupted);
-                        return Ok(());
-                    }
                     self.sockets
                         .borrow_mut()
                         .leave(p, info[3] as i64, self.actor, config, report);
@@ -179,7 +187,8 @@ impl<'a> Collector<'a> {
         }
     }
 
-    pub(super) fn finish(mut self, path: &Path) -> io::Result<()> {
+    pub(super) fn finish(mut self, path: &Path, resources: Resources) -> io::Result<()> {
+        self.report.resources = Some(resources);
         if !self.tasks.is_empty() || !self.early.is_empty() {
             self.report.gap(Gap::Lineage);
         }
@@ -207,7 +216,7 @@ impl<'a> Collector<'a> {
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 if let Some(task) = self.tasks.remove(&pid) {
-                    if task.pending.is_some() {
+                    if task.pending.is_some() || task.file.is_some() {
                         self.report.gap(Gap::Interrupted);
                     }
                     self.report.push(Event::Exit {
@@ -250,7 +259,7 @@ impl<'a> Collector<'a> {
                     .ok_or_else(|| io::Error::other("unknown exec actor"))?;
                 let by = running.actor;
                 if let Some(displaced) = self.tasks.insert(pid, running) {
-                    if displaced.pending.is_some() {
+                    if displaced.pending.is_some() || displaced.file.is_some() {
                         self.report.gap(Gap::Interrupted);
                     }
                     self.report.push(Event::Replaced {

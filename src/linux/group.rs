@@ -118,6 +118,12 @@ impl Group {
         Ok(Some(group))
     }
 
+    // Follow the directory descriptor used for clone, even if the original
+    // name has since been reused. Never fall back to a fresh path lookup.
+    pub(super) fn counter(&self, name: &str) -> Option<String> {
+        fs::read_to_string(format!("/proc/self/fd/{}/{name}", self.1.as_raw_fd())).ok()
+    }
+
     pub fn oom_kills(&self) -> Option<u64> {
         fs::read_to_string(self.0.join("memory.events.local"))
             .ok()?
@@ -135,6 +141,50 @@ impl Group {
         args.cgroup = dir.as_raw_fd() as u64;
         Ok(dir)
     }
+}
+
+#[test]
+fn terminal_resources_follow_the_quiescent_clone_directory() -> io::Result<()> {
+    use super::sampling::{resources, Sampler};
+
+    let root = std::env::temp_dir().join(format!("terra-counters-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let path = root.join("group");
+    fs::create_dir(&path)?;
+    let group = Group(path.clone(), File::open(&path)?);
+    let moved = root.join("moved");
+    fs::rename(&path, &moved)?;
+    fs::create_dir(&path)?;
+    fs::write(moved.join("cpu.stat"), "usage_usec 42\nuser_usec 30\n")?;
+    fs::write(moved.join("cgroup.events"), "populated 1\n")?;
+    fs::write(moved.join("memory.peak"), "100\n")?;
+    fs::write(moved.join("memory.current"), "25\n")?;
+    let limits = Limits::default();
+    let mut sampler = Sampler::new(Some(&group), &limits, true);
+    sampler.tick(std::process::id() as i32);
+    fs::remove_file(moved.join("memory.current"))?;
+    let busy = resources(Some(&group), Some(&sampler));
+    assert_eq!((busy.sampled_max_bytes, busy.sample_count), (Some(25), 1));
+    assert_eq!((busy.cpu_total_us, busy.memory_peak_bytes), (None, None));
+    fs::write(moved.join("cgroup.events"), "populated 0\n")?;
+    let done = resources(Some(&group), None);
+    assert_eq!(
+        (done.cpu_total_us, done.memory_peak_bytes),
+        (Some(42), Some(100))
+    );
+    assert_eq!((done.sampled_max_bytes, done.sample_count), (None, 0));
+    fs::remove_file(moved.join("memory.peak"))?;
+    let partial = resources(Some(&group), None);
+    assert_eq!(
+        (partial.cpu_total_us, partial.memory_peak_bytes),
+        (Some(42), None)
+    );
+    fs::remove_file(moved.join("cpu.stat"))?;
+    fs::remove_file(moved.join("cgroup.events"))?;
+    fs::remove_dir(&path)?;
+    fs::rename(moved, path)?;
+    drop(group);
+    fs::remove_dir(root)
 }
 
 impl Drop for Group {
