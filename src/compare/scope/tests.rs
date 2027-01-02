@@ -68,3 +68,55 @@ fn stamp_valid_main() {
     result["clean_environment_sha256"] = json!("a".repeat(64));
     assert!(meta::stamp(&result).is_none());
 }
+
+#[test]
+fn blocked_enforce_blocked_returns_true() {
+    let journal = json!({
+        "events": [
+            {"trial_id":"0001","stage":"execute","outcome":"not_run"},
+            {"trial_id":"0001","stage":"enforce","outcome":"blocked"},
+            {"trial_id":"0001","stage":"observe","outcome":"ok","missing":null}
+        ]
+    });
+    assert!(super::blocked(&journal));
+    assert!(!super::blocked(
+        &json!({"events":[{"stage":"enforce","outcome":"unknown"}]})
+    ));
+}
+
+#[test]
+fn observed_sole_ok_with_missing_null_or_absent() {
+    let ok_null = json!({
+        "events": [
+            {"trial_id":"0001","stage":"observe","outcome":"ok","missing":null}
+        ]
+    });
+    assert!(super::observed(&ok_null, "0001"));
+
+    let ok_absent = json!({
+        "events": [
+            {"trial_id":"0001","stage":"observe","outcome":"ok"}
+        ]
+    });
+    assert!(super::observed(&ok_absent, "0001"));
+
+    let missing_usage = json!({
+        "events": [
+            {"trial_id":"0001","stage":"observe","outcome":"ok","missing":null},
+            {"trial_id":"0001","stage":"observe","outcome":"ok","missing":"missing_usage"}
+        ]
+    });
+    assert!(!super::observed(&missing_usage, "0001"));
+
+    let wrong_trial = json!({
+        "events": [
+            {"trial_id":"0002","stage":"observe","outcome":"ok","missing":null}
+        ]
+    });
+    assert!(!super::observed(&wrong_trial, "0001"));
+    assert!(!super::observed(
+        &json!({"events":[{"trial_id":"0001","stage":"observe","outcome":"ok","missing":"missing_usage"}]}),
+        "0001"
+    ));
+    assert!(!super::observed(&json!({"events":[]}), "0001"));
+}

@@ -32,6 +32,26 @@ pub(super) fn unknown() -> Record {
     }
 }
 
+fn blocked(view: &Value) -> bool {
+    view["events"].as_array().is_some_and(|rows| {
+        rows.iter()
+            .any(|row| row["stage"] == "enforce" && row["outcome"] == "blocked")
+    })
+}
+
+fn observed(view: &Value, id: &str) -> bool {
+    let Some(rows) = view["events"].as_array() else {
+        return false;
+    };
+    let mut matches = rows
+        .iter()
+        .filter(|row| row["trial_id"] == id && row["stage"] == "observe");
+    matches
+        .next()
+        .is_some_and(|row| row["outcome"] == "ok" && row["missing"].is_null())
+        && matches.next().is_none()
+}
+
 fn load(root: &Path) -> Option<Record> {
     root.symlink_metadata().ok()?.is_dir().then_some(())?;
 
@@ -53,6 +73,7 @@ fn load(root: &Path) -> Option<Record> {
     let mut record = unknown();
 
     if checks["status"] == "FAIL"
+        || blocked(&evidence.view)
         || evidence
             .observations
             .iter()
@@ -91,6 +112,7 @@ fn load(root: &Path) -> Option<Record> {
     };
 
     if obs.trial_id == entry.id
+        && observed(&evidence.view, &entry.id)
         && obs.coverage == "complete"
         && entry.case["audit"] == true
         && entry.case["behavior"] == true

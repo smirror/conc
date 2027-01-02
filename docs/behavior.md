@@ -65,7 +65,7 @@ terra scenario compare --scope "$work/reports/clean" "$work/reports/clean2"
 terra scenario compare --scope "$work/reports/clean" "$work/reports/$live_report_name"
 ```
 
-`clean2` は同じ登録版・同じ要求で `--clean` をもう一度実行して別名で保存したもの。`live_report_name` は `--live` の結果の `report_name`。`check --scope` は1件の管理実行、または1回の検証クライアントの保存結果を読む。実行時に選んだ検査の再現ではない。管理実行では標準の組み込み検査に加え、監査、観測、実効上限の証拠を確認する。`live.json` は件数、結果、権限、世代などの整合性を確認して再判定する。通信本文の再検査や発行者の認証はできない。保存記録の出所と保管先は別途確認する。
+`clean2` は同じ登録版・同じ要求で `--clean` をもう一度実行して別名で保存したもの。`live_report_name` は `--live` の結果の `report_name`。`check --scope` は1件の管理実行、または1回の検証クライアントの保存結果を読む。実行時に選んだ検査の再現ではない。管理実行では標準の組み込み検査に加え、監査、観測、実効上限の証拠を確認する。起動前に監査の不一致が確定していれば、実行や期待値の検査が行われていなくても `FAIL` を保持する。上限値が一致しても、CPU・メモリ・入出力の利用量に欠落があれば完全な観測とは判定しない。`live.json` は件数、結果、権限、世代などの整合性を確認して再判定する。通信本文の再検査や発行者の認証はできない。保存記録の出所と保管先は別途確認する。
 
 | 欄 | 判断できること |
 | --- | --- |
@@ -81,7 +81,7 @@ terra scenario compare --scope "$work/reports/clean" "$work/reports/$live_report
 
 従来の `check`、通常比較、`--regressions-only`、`--behavior` は引き続き使える。例えば旧記録で `check` が合格しても、登録版や作業層の根拠がなければ `--scope` は合格を保証しない。通常の差分検査では従来どおり入力変更を伴う結果の差も調べられる。比較を同条件に限定するには用途に応じて `--same-inputs` または `--scope` を使う。
 
-再現：`python3 -B tests/vm.py verification activity container scenario monitor exec`。`exec` の回収保留の対照は最後に行う。
+再現：`python3 -B tests/vm.py verification activity container scenario monitor audit exec`。`exec` の回収保留の対照は最後に行う。
 
 ## 実測の再現
 
