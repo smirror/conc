@@ -159,6 +159,10 @@ behavior() {
     /terra behavior "$reports/$1" > "$work/view"
     grep -q '"complete":true' "$work/view"
     grep -q '"coverage":"complete"' "$work/view"
+    for profile in standard strict lifecycle; do
+        /terra check "$reports/$1" --profile "$profile" > "$work/check"
+        grep -q '"model_open_observed":true' "$work/check"
+    done
     for key in cpu_total_us memory_peak_bytes; do grep -q "\"$key\":[1-9]" "$work/view"; done
     cpu=$(sed -n 's/.*"cpu_total_us":\([0-9]*\).*/\1/p' "$work/view")
     peak=$(sed -n 's/.*"memory_peak_bytes":\([0-9]*\).*/\1/p' "$work/view")
