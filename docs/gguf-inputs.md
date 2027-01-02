@@ -32,7 +32,27 @@ for group, repo in [('common', 'edge/main'), ('a', 'v3.24/community'), ('b', 'ed
 PY
 ```
 
-パッケージ情報は Alpine の APKINDEX と照合済みです。`libgcc`、`libgomp`、`libstdc++` の `GPL-2.0-or-later AND LGPL-2.1-or-later` はパッケージ単位の表記で、個々の GCC ランタイムの再配布条件を確定するものではありません。GCC Runtime Library Exception の適用を前提とせず、再配布を検討する場合は対象ファイルごとにライセンス原文、例外の適用条件、表示や対応するソースの提供義務を確認してください。
+パッケージ情報は Alpine の APKINDEX と照合済みです。以下は取得・配置前に照合するファイル単位の条件です。今回の利用は自分の使い捨て VM 内での実行だけで、APK・ELF・重み・VM イメージは配布しません。
+
+### 両エンジンで使う GCC ランタイム
+
+3 件とも APK 内の `.PKGINFO` は `origin=gcc`、aarch64、`16.2.0-r2` です。パッケージ全体の表記 `GPL-2.0-or-later AND LGPL-2.1-or-later` を個々の共有ライブラリの利用許諾としては使いません。固定した [Alpine のビルド定義](https://github.com/alpinelinux/aports/blob/7d42a70b0b61e50aa2e418aee9469b2c32bf177c/main/gcc/APKBUILD) の分割先と [GCC 16.2.0 の配布元 SHA-512](https://gcc.gnu.org/pub/gcc/releases/gcc-16.2.0/sha512.sum) を照合しました。ビルド定義のパッチ 42 件も SHA-512 が一致し、対象のライセンス告知を変更する差分はありません。次の表は `/usr/lib/` 以下の採用ファイルと、バイト列を変えずに SONAME で配置する際の照合値です。
+
+| APK・収録名 → 配置名 | ELF SHA-256 | 適用条件と上流の告知 |
+| --- | --- | --- |
+| `libgcc`：`libgcc_s.so.1` → 同名 | `6e68966c65201d4dae15b24192087739bfcaf41efd9c0646751313d7da0b3693` | GPL-3.0-or-later WITH GCC-exception-3.1（[演算](https://github.com/gcc-mirror/gcc/blob/releases/gcc-16.2.0/libgcc/libgcc2.c)・[例外処理](https://github.com/gcc-mirror/gcc/blob/releases/gcc-16.2.0/libgcc/unwind-dw2.c)） |
+| `libgomp`：`libgomp.so.1.0.0` → `libgomp.so.1` | `747058b459e9e1d74c4b808c339cfd299ab30c86e506dc622d808f2b424e73f5` | GPL-3.0-or-later WITH GCC-exception-3.1（[並列実行](https://github.com/gcc-mirror/gcc/blob/releases/gcc-16.2.0/libgomp/parallel.c)） |
+| `libstdc++`：`libstdc++.so.6.0.36` → `libstdc++.so.6` | `16e09b77142020b39864e929a7910634fb3223fcfed53bb4d4c929071785db45` | GPL-3.0-or-later WITH GCC-exception-3.1（[標準ライブラリ](https://github.com/gcc-mirror/gcc/blob/releases/gcc-16.2.0/libstdc%2B%2B-v3/src/c%2B%2B11/chrono.cc)） |
+
+3 件のそれぞれについて、[GPLv3 原文](https://github.com/gcc-mirror/gcc/blob/releases/gcc-16.2.0/COPYING3)、[GCC Runtime Library Exception 3.1 原文](https://github.com/gcc-mirror/gcc/blob/releases/gcc-16.2.0/COPYING.RUNTIME)、[FSF の解説](https://www.gnu.org/licenses/gcc-exception-3.1-faq.html) を次のように適用します。
+
+- **今回の利用**：GPLv3 §2 に基づく内部複製・実行です。第三者にコピーを渡さず、ソースの提供は不要です。例外に依存しません。
+- **共有ライブラリ自体の再配布**：例外を包括的な免除とは扱いません。オブジェクト配布は §§4–6 に従い、著作権・ライセンス・無保証・例外の告知と原文を保ち、対応する完全なソース（当該版のソースに Alpine の適用パッチ、ビルド・インストール用スクリプト等を含む）を §6 の方法で提供します。例えばダウンロード配布なら §6(d) に従い同等のアクセスを追加料金なしで提供します。改変時は変更と日付を明示し、該当する利用者製品にはインストール情報も必要です。ハッシュや APK の URL だけでは代用できません。
+- **独立モジュールとの結合物**：例外は告知のあるファイルについて、独立モジュールと結合した対象コードのすべてが適格なコンパイル過程（GCC と GPL 互換ソフトウェアのみ、または GCC に基づくものを使わない過程）で生成された場合に限り、独立モジュールの許諾と整合する条件での配布を認めます。今回はこの追加許諾による配布を行わず、単に動的リンクしたことを根拠に適格とも判断しません。
+
+### その他の採用物
+
+[ファイル一覧](../tests/gguf/packages.json) の両版の `llama-server`、`llama.cpp` 関連ライブラリ、GGML・CPU バックエンドと musl ローダーは MIT 表記です。内部利用可、コピーや重要部分の配布では著作権・許諾表示を保持します。`libcrypto.so.3` と `libssl.so.3`、下記の重みは [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) で内部利用可。再配布時にはライセンスを添え、変更ファイルを明示し、該当する帰属表示と NOTICE を保持します。
 
 ## GGUF の事前準備
 
