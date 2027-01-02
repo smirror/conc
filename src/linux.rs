@@ -136,6 +136,7 @@ fn launch(
             )?;
             observation.http = Some(http::Client::new(
                 port,
+                request.config.exchange.clone().unwrap_or_default(),
                 group.ok_or_else(|| io::Error::other("missing service group"))?,
             ));
         }

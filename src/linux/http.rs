@@ -1,7 +1,7 @@
 //! One bounded exchange in the launch supervisor, after joining its child's
 //! isolated network. No client socket or response is inherited by the target.
 use super::group::Group;
-use crate::scenario::service::Receipt;
+use crate::scenario::service::{http::Exchange, Receipt};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -9,11 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REQUEST: &[u8] = b"GET /index.html HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 const TICK: Duration = Duration::from_millis(5);
 const MAX: usize = 4096;
 
-fn valid(bytes: &[u8]) -> bool {
+fn valid(exchange: &Exchange, bytes: &[u8]) -> bool {
     let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
     };
@@ -37,17 +36,19 @@ fn valid(bytes: &[u8]) -> bool {
             return false;
         }
         if name.eq_ignore_ascii_case("Content-Length") {
-            if length || value.trim() != "3" {
+            if length || value.trim() != (bytes.len() - end - 4).to_string() {
                 return false;
             }
             length = true;
         }
     }
-    length && &bytes[end + 4..] == b"ok\n"
+    length && exchange.accepts(&bytes[end + 4..])
 }
 
 pub(super) struct Client<'a> {
     address: SocketAddr,
+    exchange: Exchange,
+    request: Vec<u8>,
     group: &'a Group,
     socket: Option<TcpStream>,
     sent: usize,
@@ -58,8 +59,10 @@ pub(super) struct Client<'a> {
 }
 
 impl<'a> Client<'a> {
-    pub fn new(port: u16, group: &'a Group) -> Self {
+    pub fn new(port: u16, exchange: Exchange, group: &'a Group) -> Self {
         Self {
+            request: exchange.request(),
+            exchange,
             address: (Ipv4Addr::LOCALHOST, port).into(),
             group,
             socket: None,
@@ -106,25 +109,25 @@ impl<'a> Client<'a> {
             return Ok(false);
         };
         if !self.receipt.requested {
-            match stream.write(&REQUEST[self.sent..]) {
+            match stream.write(&self.request[self.sent..]) {
                 Ok(0) => return Ok(true),
                 Ok(n) => self.sent += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                 Err(e) => return Err(e),
             }
-            self.receipt.requested = self.sent == REQUEST.len();
+            self.receipt.requested = self.sent == self.request.len();
             return Ok(false);
         }
         let mut buf = [0; MAX];
         match stream.read(&mut buf) {
             Ok(0) => {
                 self.socket.take();
-                self.receipt.response_valid = valid(&self.reply);
+                self.receipt.response_valid = valid(&self.exchange, &self.reply);
                 if !self.receipt.response_valid {
                     return Ok(true);
                 }
                 // A delayed final read or validation must not consume the hold.
-                self.hold = Some(hold_deadline());
+                self.hold = Some(hold_deadline(&self.exchange));
             }
             Ok(n) if self.reply.len() + n <= MAX => self.reply.extend_from_slice(&buf[..n]),
             Ok(_) => return Ok(true),
@@ -135,20 +138,23 @@ impl<'a> Client<'a> {
     }
 }
 
-fn hold_deadline() -> Instant {
-    Instant::now() + Duration::from_millis(80)
+fn hold_deadline(exchange: &Exchange) -> Instant {
+    Instant::now() + exchange.hold()
 }
 
 #[test]
 fn hold_does_not_include_time_spent_reading() {
     let validated = Instant::now();
-    assert!(hold_deadline().duration_since(validated) >= Duration::from_millis(80));
+    assert!(
+        hold_deadline(&Exchange::default()).duration_since(validated) >= Duration::from_millis(80)
+    );
 }
 
 #[test]
 fn response_requires_exact_framing_status_and_body() {
     let good = "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nok\n";
-    assert!(valid(good.as_bytes()));
+    let exchange = Exchange::default();
+    assert!(valid(&exchange, good.as_bytes()));
     for bad in [
         good.replace("200", "404"),
         good.replace("3", "4"),
@@ -157,6 +163,6 @@ fn response_requires_exact_framing_status_and_body() {
         good.replace("3", "3\r\nTransfer-Encoding: chunked"),
         format!("{good}x"),
     ] {
-        assert!(!valid(bad.as_bytes()));
+        assert!(!valid(&exchange, bad.as_bytes()));
     }
 }

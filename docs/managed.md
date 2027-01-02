@@ -61,7 +61,7 @@ terra check "$work/reports/v1" --profile lifecycle
 
 ## 通信と SRT
 
-通常の `busybox httpd` を対象にする場合は [オフライン HTTP サーバーの検証](offline-http.md) を参照。以下の接続先を設定する方式とは異なり、`offline-http` では `config.service` の代わりに `config.access.listen` で対象の待受ポートを明示し、対象からの発信は許可しない。
+通常の `busybox httpd` を対象にする場合は [オフライン HTTP サーバーの検証](offline-http.md)、別のサーバーの登録方法は [常駐実行の契約](resident.md) を参照。以下の接続先を設定する方式とは異なり、`offline-http` では `config.service` の代わりに `config.access.listen` で対象の待受ポートを明示し、対象からの発信は許可しない。
 
 `network` の両方の真偽値を必ず指定する。ここで外部とは**対象のネットワーク名前空間の外**であり、VM の外ではない。どの組み合わせでもホストの経路を引き継がず、VM に外部 NIC やデフォルト経路は作らない。
 

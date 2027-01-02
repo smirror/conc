@@ -215,8 +215,8 @@ pub(crate) struct Observation {
 
 impl Observation {
     pub(super) fn new(id: &str, case: &Value, report: Option<&Report>, result: &Value) -> Self {
-        let model_open = (case["lifecycle"] == "offline-llm").then(|| {
-            let model_id = crate::artifact::hex(&Sha256::digest(b"/input/model.bin"));
+        let model_open = crate::scenario::service::required_open(case).map(|path| {
+            let model_id = crate::artifact::hex(&Sha256::digest(path));
             report.is_some_and(|r| {
                 r.events.iter().any(|e| {
                     matches!(e, Event::File {
