@@ -124,6 +124,7 @@ pub(super) fn command(mut args: impl Iterator<Item = std::ffi::OsString>) -> io:
     });
     let mut saved = result.clone();
     saved["layer_dev"] = s.layer_dev.into();
+    saved["layer_id"] = serde_json::json!(s.layer_id);
     saved["layer_ino"] = s.layer_ino.into();
     let file = OpenOptions::new()
         .write(true)

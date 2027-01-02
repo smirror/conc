@@ -368,6 +368,11 @@ fn perform(request: &Request, retained: Option<super::Layer<'_>>) -> io::Result<
         destination,
         &mut owned,
         retained,
+        request
+            .selection
+            .as_ref()
+            .filter(|_| retained.is_none())
+            .map(|s| s.sha256.as_str()),
     );
 
     let root = owned.ok_or_else(|| io::Error::other("managed run: cannot prepare new report"))?;

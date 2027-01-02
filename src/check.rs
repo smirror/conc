@@ -257,6 +257,13 @@ pub(crate) fn evaluate(
 
 pub(crate) fn cli(verb: &str, mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     let root = PathBuf::from(args.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?);
+    if verb == "check" && root == Path::new("--scope") {
+        let path = args.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+        if args.next().is_some() {
+            return Err(invalid());
+        }
+        return crate::compare::scope::check(Path::new(&path));
+    }
     let options = Options::parse(args)?;
     let evidence = crate::journal::evidence(&root)?;
     if verb == "import" {

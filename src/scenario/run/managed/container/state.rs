@@ -19,6 +19,8 @@ pub(super) struct State {
     pub(super) rm: bool,
     pub(super) phase: String,
     pub(super) generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) layer_id: Option<String>,
     pub(super) layer_dev: u64,
     pub(super) layer_ino: u64,
     pub(super) report: PathBuf,

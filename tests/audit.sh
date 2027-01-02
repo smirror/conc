@@ -134,6 +134,17 @@ clean "$work/dns-different"
 grep -q '"stage":"enforce".*"outcome":"blocked"' "$work/denied.jsonl"
 grep -q '"stage":"execute".*"outcome":"not_run"' "$work/denied.jsonl"
 grep -q '"stage":"check".*"outcome":"not_run"' "$work/denied.jsonl"
+(
+rc=0; "$terra" check --scope "$work/dns-different" > "$work/scoped-block" || rc=$?
+[ "$rc" -eq 1 ]
+grep -qF '"status":"FAIL"' "$work/scoped-block"
+rc=0; "$terra" scenario compare --scope "$work/dns-different" "$work/missing-peer" > "$work/scoped-pair" || rc=$?
+[ "$rc" -eq 1 ]
+grep -qF '"known_failure_before":true' "$work/scoped-pair"
+grep -qF '"status":"FAIL"' "$work/scoped-pair"
+grep -qF '"regression":false' "$work/scoped-pair"
+echo 'audit: enforcement failure preserved'
+)
 # A denied command cannot also have a successful exec receipt.
 cp -a "$work/dns-different" "$work/contradiction"
 cp "$work/dns-ok/0001/execution.json" "$work/contradiction/0001/execution.json"

@@ -121,6 +121,11 @@ pub(super) fn new(mut request: Request, create_only: bool) -> io::Result<u8> {
         }
     };
 
+    let mut bytes = [0u8; 16];
+    let mut f = File::open("/dev/urandom")?;
+    io::Read::read_exact(&mut f, &mut bytes)?;
+    let layer_id = Some(crate::artifact::hex(&bytes));
+
     let selector = format!("{}@{}", sel_name, sha256);
 
     let root = state::root()?;
@@ -173,6 +178,7 @@ pub(super) fn new(mut request: Request, create_only: bool) -> io::Result<u8> {
         rm: request.rm,
         phase: "created".to_string(),
         generation: 0,
+        layer_id,
         layer_dev,
         layer_ino,
         report: request.destination.clone(),

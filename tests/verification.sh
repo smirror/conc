@@ -65,6 +65,10 @@ grep -q '"status":"PASS"' "$work/clean"
 "$terra" check "$reports/clean" > "$work/recheck"
 private "$work/clean" "$work/recheck"
 clean
+"$terra" container verify --clean --report "$reports/clean2" --scenario offline-http webenv web /input \
+    --addr 127.0.0.1 --port 18082 --no-listing > "$work/clean2"
+grep -q '"status":"PASS"' "$work/clean2"
+private "$work/clean2"
 echo 'run-live'
 "$terra" run --name web1 -d --scenario live-http webenv web /input \
     --addr 127.0.0.1 --port 18082 --no-listing > "$work/start"
@@ -83,9 +87,19 @@ private "$work/live"
 live_report=$(find "$reports" -maxdepth 2 -name 'live.json' | head -1)
 [ -n "$live_report" ]
 private "$live_report"
+first_live=$(dirname "$live_report")
 echo 'verify-live-count1'
 "$terra" container verify --live web1 --count 1 --timeout-ms 1500 > "$work/live1"
 grep -q '"status":"PASS"' "$work/live1"
+second_live=
+for f in "$reports"/live-*/live.json
+do
+  if [ "$(dirname "$f")" != "$first_live" ]
+  then
+    second_live=$(dirname "$f")
+  fi
+done
+[ -n "$second_live" ]
 pid2=$(cat "$cdir/web1/control/ready")
 [ "$pid2" = "$main_pid" ]
 self_netns=$(readlink /proc/self/ns/net)
@@ -160,6 +174,11 @@ for kind in timeout interrupt stop; do
   fi
   vrc=0; wait "$runner" || vrc=$?
   private "$work/sample"
+  if [ "$kind" = timeout ]
+  then
+    timed_live=$reports/$(sed -n 's/.*"report_name":"\(live-[a-f0-9]*\)".*/\1/p' "$work/sample")
+    [ -f "$timed_live/live.json" ]
+  fi
   [ "$vrc" -eq 1 ] || { echo "verifier rc $vrc not 1"; exit 1; }
   grep -q '"status":"UNKNOWN"' "$work/sample"
   grep -q '"owns_target":false' "$work/sample"
@@ -229,6 +248,7 @@ grep -q '"sent":1' "$work/badlive1"
 grep -q '"accepted":0' "$work/badlive1"
 grep -q '"socket_closed":true' "$work/badlive1"
 grep -q '"main_active_at_end":true' "$work/badlive1"
+bad_live=$reports/$(sed -n 's/.*"report_name":"\(live-[a-f0-9]*\)".*/\1/p' "$work/badlive1")
 
 echo 'verify-live-bad-2'
 rc=0; "$terra" container verify --live bad --count 2 \
@@ -247,4 +267,103 @@ clean
 private "$work/badlive1"
 private "$work/badlive2"
 private "$reports"/live-*/live.json
+unset TERA_ENVIRONMENTS
+_fp=$(find "$reports" -type f -exec sha256sum {} \; | sort | sha256sum)
+
+echo 'suite-check-scope'
+"$terra" check --scope "$first_live" > "$work/scope_first" 2>&1
+grep -q '"status":"PASS"' "$work/scope_first"
+grep -q '"role":"test_client"' "$work/scope_first"
+private "$work/scope_first"
+
+echo 'suite-compare-clean-clean2'
+rc_cc=0; "$terra" scenario compare --scope "$reports/clean" "$reports/clean2" > "$work/cmp_cc" 2>&1 || rc_cc=$?
+if [ "$rc_cc" = 0 ]; then grep -q '"comparison":"same"' "$work/cmp_cc"; else [ "$rc_cc" = 1 ]; grep -q '"comparison":"changed"' "$work/cmp_cc"; grep -oE '"effects_changed":\["[a-z0-9_",]+\]' "$work/cmp_cc"; fi
+grep -q '"regression":false' "$work/cmp_cc"
+grep -q '"comparable":true' "$work/cmp_cc"
+private "$work/cmp_cc"
+
+scoped() {
+  _scoped_rc=0
+  "$@" > "$work/scoped_out" 2>&1 || _scoped_rc=$?
+  [ "$_scoped_rc" -eq 1 ]
+  private "$work/scoped_out"
+}
+
+echo 'suite-compare-clean-badclean'
+"$terra" scenario compare --scope "$reports/clean" "$reports/clean" > "$work/self"
+grep -q '"comparison":"same"' "$work/self"
+scoped "$terra" check --scope "$bad_live"
+grep -q '"coverage":"partial"' "$work/scoped_out"
+grep -q '"status":"FAIL"' "$work/scoped_out"
+scoped "$terra" scenario compare --scope "$bad_live" "$timed_live"
+grep -q '"known_failure_before":true' "$work/scoped_out"
+grep -q '"comparison":"unknown"' "$work/scoped_out"
+grep -q '"regression":false' "$work/scoped_out"
+scoped "$terra" scenario compare --scope "$reports/clean" "$reports/badclean"
+grep -q '"comparison":"environment_changed"' "$work/scoped_out"
+grep -q '"known_failure_after":true' "$work/scoped_out"
+grep -q '"regression":false' "$work/scoped_out"
+scoped "$terra" scenario compare --scope "$reports/badclean" "$reports/badclean"
+grep -q '"comparison":"persistent_violation"' "$work/scoped_out"
+grep -q '"status":"FAIL"' "$work/scoped_out"
+scoped "$terra" scenario compare --scope "$reports/badclean" "$reports/missing"
+grep -q '"known_failure_before":true' "$work/scoped_out"
+grep -q '"status":"FAIL"' "$work/scoped_out"
+echo 'suite-compare-live1-live2'
+rc_ll=0; "$terra" scenario compare --scope "$first_live" "$second_live" > "$work/cmp_ll" 2>&1 || rc_ll=$?
+[ "$rc_ll" -eq 1 ]
+grep -q '"layer":"same"' "$work/cmp_ll"
+grep -q '"observation_window":"requests_only"' "$work/cmp_ll"
+grep -q '"comparison":"shared_history"' "$work/cmp_ll"
+grep -q '"comparable":false' "$work/cmp_ll"
+private "$work/cmp_ll"
+
+echo 'suite-compare-clean-live1'
+rc_cl=0; "$terra" scenario compare --scope "$reports/clean" "$first_live" > "$work/cmp_cl" 2>&1 || rc_cl=$?
+[ "$rc_cl" -eq 1 ]
+grep -q '"comparison":"window_changed"' "$work/cmp_cl"
+private "$work/cmp_cl"
+
+echo 'suite-compare-timed-missing'
+_missing="$reports/nonexistent-$(sha "$work/sample")"
+rc_tm=0; "$terra" scenario compare --scope "$timed_live" "$_missing" > "$work/cmp_tm" 2>&1 || rc_tm=$?
+[ "$rc_tm" -eq 1 ]
+grep -q '"comparison":"unknown"' "$work/cmp_tm"
+grep -q '"status":"UNKNOWN"' "$work/cmp_tm"
+private "$work/cmp_tm"
+
+echo 'suite-check-timeout'
+rc_to=0; "$terra" check --scope "$timed_live" > "$work/check_to" 2>&1 || rc_to=$?
+[ "$rc_to" -eq 1 ]
+grep -q '"status":"UNKNOWN"' "$work/check_to"
+private "$work/check_to"
+
+mkdir -p "$work/broken"
+sed 's/"accepted":3/"accepted":0/' "$first_live/live.json" >"$work/broken/live.json"
+scoped "$terra" check --scope "$work/broken"
+grep -qF '"status":"UNKNOWN"' "$work/scoped_out" || { echo 'FAIL: broken scope status'; exit 1; }
+
+mkdir -p "$work/mixed"
+cp "$first_live/live.json" "$work/mixed/live.json"
+: >"$work/mixed/run.json"
+scoped "$terra" check --scope "$work/mixed"
+grep -qF '"status":"UNKNOWN"' "$work/scoped_out" || { echo 'FAIL: mixed scope status'; exit 1; }
+
+mkdir "$work/symlinked"
+ln -s "$first_live/live.json" "$work/symlinked/live.json"
+scoped "$terra" check --scope "$work/symlinked"
+grep -qF '"status":"UNKNOWN"' "$work/scoped_out" || { echo 'FAIL: symlinked scope status'; exit 1; }
+
+scoped "$terra" check --scope "$reports/missing"
+grep -qF '"status":"UNKNOWN"' "$work/scoped_out" || { echo 'FAIL: missing scope status'; exit 1; }
+
+echo 'scope: invalid receipts refused'
+
+echo 'suite-fingerprint-stable'
+_fp2=$(find "$reports" -type f -exec sha256sum {} \; | sort | sha256sum)
+[ "$_fp" = "$_fp2" ]
+
+clean
+
 echo 'PASS'
