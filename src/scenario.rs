@@ -6,7 +6,7 @@ use std::{fs, io, path::Path};
 mod checks;
 #[cfg(target_os = "linux")]
 mod run;
-mod service;
+pub(crate) mod service;
 #[cfg(target_os = "linux")]
 pub use run::cli;
 #[cfg(target_os = "linux")]
@@ -69,6 +69,8 @@ struct Observation {
     oom_kill: Option<u64>,
     injected: bool,
     timed_out: bool,
+    #[serde(default, rename = "http")]
+    _http: Option<service::Receipt>,
 }
 
 pub(crate) fn verify_stop(evidence: &serde_json::Value, exit: u8) -> io::Result<()> {
@@ -222,19 +224,25 @@ impl Case {
         {
             return Err(invalid("offline-llm requires a single process without arguments and writes only under /out"));
         }
+        let http = matches!(self.lifecycle, Some(service::Protocol::Http));
+        if http != self.config.listen().is_some() {
+            return Err(invalid(
+                "offline-http requires an explicit private listen port",
+            ));
+        }
         if self.lifecycle.is_some()
             && (!self.audit
                 || !self.behavior
                 || !self.monitor
                 || self.termination.is_some()
-                || self.expect.exit != 0
+                || self.expect.exit != if http { 137 } else { 0 }
                 || self.expect.stdout.is_some()
                 || self.config.timeout_ms.is_none_or(|ms| ms > 10000)
                 || self.config.access.as_ref().is_none_or(|a| a.synthetic_peer)
                 || self.config.service.is_some()
                 || self.config.limits.controls().count() != 3)
         {
-            return Err(invalid("offline service requires bounded, audited, monitored execution without network grants"));
+            return Err(invalid("offline service requires bounded, audited, monitored execution without outbound grants"));
         }
         if self.behavior
             && (self.record.is_some()

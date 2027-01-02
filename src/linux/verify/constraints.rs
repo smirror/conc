@@ -178,6 +178,17 @@ pub(super) fn append(
                 result,
             ));
         }
+        if let Some(port) = profile.listen {
+            let measured = receipt
+                .and_then(|r| r.listen)
+                .map(|actual| (actual.to_string(), installed.to_owned()))
+                .ok_or_else(unknown);
+            rows.push(Observation::new(
+                "access.listen",
+                &port.to_string(),
+                measured,
+            ));
+        }
         if profile.synthetic_peer {
             let measured = receipt
                 .filter(|r| r.synthetic_peer)
@@ -250,5 +261,37 @@ fn missing_dns_answer_is_unknown_even_with_matching_http_evidence() {
         let http = check(key);
         assert_eq!(http.observed.as_deref(), Some(expected));
         assert_eq!(http.status, "match");
+    }
+}
+
+#[test]
+fn listen_evidence_is_separate_from_connect() {
+    let config = Config {
+        access: Some(crate::plan::Access {
+            listen: Some(9000),
+            ..Default::default()
+        }),
+        ..Config::default()
+    };
+    for listen in [None, Some(9000), Some(9001)] {
+        let receipt = Receipt {
+            listen,
+            ..Receipt::default()
+        };
+        let mut rows = Vec::new();
+        append(
+            &mut rows,
+            &config,
+            Path::new("/dev/null"),
+            Some(&receipt),
+            None,
+        );
+        let check = |key: &str| rows.iter().find(|row| row.property == key).unwrap();
+        assert_eq!(check("access.listen").requested, "9000");
+        assert_eq!(
+            check("access.listen").observed,
+            listen.map(|p| p.to_string())
+        );
+        assert_eq!(check("access.tcp").observed.as_deref(), Some("denied"));
     }
 }

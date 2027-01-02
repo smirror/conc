@@ -397,12 +397,14 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     cmd.stdin(Stdio::null())
         .stdout(File::create_new(&stdout)?)
         .stderr(File::create_new(&stderr)?);
-    let mut client = if let Some(protocol) = case.lifecycle {
-        cmd.stdin(Stdio::piped());
-        Some(supervise::Client::new(dir, protocol)?)
-    } else {
-        None
-    };
+    // The socket client runs inside the launch supervisor's private netns.
+    let mut client =
+        if let Some(protocol) = case.lifecycle.filter(|_| case.config.listen().is_none()) {
+            cmd.stdin(Stdio::piped());
+            Some(supervise::Client::new(dir, protocol)?)
+        } else {
+            None
+        };
     let outcome = supervise::execute(&mut cmd, &case.config, mode != "run", client.as_mut())?;
     let receipt = client.map(|c| c.finish(matches!(&outcome.status, Ok(0))));
     Ok((outcome, receipt))
@@ -457,6 +459,10 @@ fn inspect_result(
         if execution.reserved_status() {
             Execution::confirm_reserved_exit(&evidence)?;
             report["executed"] = true.into();
+        }
+        if case.config.listen().is_some() {
+            report["service"] = evidence["http"].clone();
+            matched &= service::verify(dir, &report, case.lifecycle)?;
         }
         if let Some(effect) = case.termination {
             matched &= effect.fired(&evidence, code as u8)?;

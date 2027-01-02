@@ -44,6 +44,29 @@ def stage_executables(root, messages):
     link.symlink_to('/terra')
 
 
+def stage_http(root):
+    # The VM's Alpine build omits httpd. Extract only Debian's unmodified
+    # static binary, never a maintainer script or an archive-supplied path.
+    url = 'https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_arm64.deb'
+    digest = 'c833be48abfa16bc19c4966ec93e289ff1ce5d2f1476cad3a57bd105378cd15c'
+    data = run('curl', '-q', '-fsS', '--max-time', '30', '--max-filesize', '2000000', url,
+               stdout=subprocess.PIPE).stdout
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError('unexpected HTTP server package')
+    with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+        path = Path(tmp) / 'server.deb'
+        path.write_bytes(data)
+        payload = run('ar', 'p', path, 'data.tar.xz', stdout=subprocess.PIPE).stdout
+    with tarfile.open(fileobj=io.BytesIO(payload), mode='r:xz') as tar:
+        binary = tar.extractfile('./usr/bin/busybox').read()
+        notice = tar.extractfile('./usr/share/doc/busybox-static/copyright').read()
+    if hashlib.sha256(binary).hexdigest() != '7d93682be37cf6ed46699f6fff546b80bf133cf8ec342c2d04bc23387f78bc34':
+        raise ValueError('unexpected HTTP server')
+    (root / 'http-busybox').write_bytes(binary)
+    (root / 'http-busybox').chmod(0o555)
+    (root / 'http-copyright').write_bytes(notice)
+
+
 def stage(root, suites, upstream):
     for directory in ['bin', 'proc', 'tmp', 'run', 'var', 'sys', 'dev', 'etc', 'tests', 'root']:
         (root / directory).mkdir(parents=True)
@@ -67,6 +90,8 @@ def stage(root, suites, upstream):
     if 'activity' in suites:
         run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',
             REPO / 'fixtures/activity_probe.rs', '-o', root / 'probe')
+    if 'http' in suites:
+        stage_http(root)
     if 'service' in suites:
         run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',
             REPO / 'fixtures/service_probe.rs', '-o', root / 'server')

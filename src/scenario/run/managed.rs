@@ -86,7 +86,7 @@ impl Settings {
             return Err(invalid());
         }
         let mut settings: Self = serde_json::from_slice(&bytes)?;
-        // Only the two explicit network switches select the topology. Never
+        // A listener uses only private loopback, never the peer topology. Never
         // inherit a host route, even when the off-loopback fixture is enabled.
         if raw["config"]["access"].get("synthetic_peer").is_some() {
             return Err(invalid());
@@ -94,7 +94,7 @@ impl Settings {
         let config = &mut settings.config;
         config.access.as_mut().ok_or_else(invalid)?.synthetic_peer = settings.network.external;
         if settings.format_version != 1
-            || settings.network.loopback != config.service.is_some()
+            || settings.network.loopback != (config.service.is_some() || config.listen().is_some())
             || config.limits.controls().count() != 3
             || config.limits.parent.is_some()
             || settings.base.starts_with(&settings.reports)
@@ -164,6 +164,7 @@ impl Request {
                     let item = value()?;
                     let name = item.to_str().ok_or_else(invalid)?;
                     lifecycle = Some(match name {
+                        "offline-http" => "offline-http",
                         "offline-service" => "offline-service",
                         "offline-llm" => "offline-llm",
                         _ => return Err(invalid()),
@@ -184,6 +185,10 @@ impl Request {
         }
         let checks = check::Options::parse(checks.into_iter())?;
         let settings = Settings::load()?;
+        let http = lifecycle == Some("offline-http");
+        if http != settings.config.listen().is_some() {
+            return Err(invalid());
+        }
         let alias = args.next().ok_or_else(invalid)?;
         let program = settings
             .programs
@@ -220,7 +225,7 @@ impl Request {
             .to_vec();
         }
         let case: Case = serde_json::from_value(
-            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior || lifecycle.is_some(),"lifecycle":lifecycle,"expect":{"exit":0}}),
+            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior || lifecycle.is_some(),"lifecycle":lifecycle,"expect":{"exit":if http {137} else {0}}}),
         )?;
         case.validate()?;
         let automatic = report.is_none();

@@ -129,6 +129,9 @@ fn verify_requests(config: &Config, audit: &Report) -> io::Result<()> {
         expected.insert("access.read", json!(profile.read).to_string());
         expected.insert("access.write", json!(profile.write).to_string());
         expected.insert("access.execute", json!(profile.execute).to_string());
+        if let Some(port) = profile.listen {
+            expected.insert("access.listen", port.to_string());
+        }
         if profile.synthetic_peer {
             expected.insert("access.peer", "HTTP 200 peer".into());
         }

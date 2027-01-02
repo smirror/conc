@@ -16,6 +16,7 @@ use std::{
 mod access;
 mod activity;
 mod group;
+mod http;
 mod mounts;
 mod network;
 mod preflight;
@@ -123,6 +124,22 @@ fn launch(
         startup::Handoff::ExecFailed => false,
     };
     let mut observation = supervise::Observation::start(&request, group, executed, pid);
+    if executed {
+        if let Some(port) = request.config.listen() {
+            // Dedicated single-use supervisor. Join only our audited child's
+            // network, never its PID namespace, tracing lineage or cgroup.
+            // SAFETY: clone3 supplied the still-owned pidfd for this launch.
+            use std::os::fd::AsRawFd;
+            check(
+                unsafe { libc::setns(pidfd.as_raw_fd(), libc::CLONE_NEWNET) } as _,
+                "join private service network",
+            )?;
+            observation.http = Some(http::Client::new(
+                port,
+                group.ok_or_else(|| io::Error::other("missing service group"))?,
+            ));
+        }
+    }
     let code = supervise::wait(pid, &pidfd, &signals, clock.deadline, &mut observation)?;
     // A returning execve still needs its direct 126/127 status, not a record.
     if executed {
@@ -133,6 +150,15 @@ fn launch(
 
 fn prepare(request: &Run) -> io::Result<Option<access::Mapping>> {
     request.config.validate_audit(request.audit.is_some())?;
+    if request.config.listen().is_some()
+        && (!request.client_stop
+            || request.config.limits.controls().count() != 3
+            || request.config.timeout_ms.is_none_or(|ms| ms > 10000))
+    {
+        return Err(io::Error::other(
+            "listen requires a bounded, traced service",
+        ));
+    }
     if request.client_stop
         && (request.behavior.is_none()
             || request.audit.is_none()

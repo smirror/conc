@@ -13,6 +13,8 @@ use std::{
 pub(super) enum Protocol {
     OfflineService,
     OfflineLlm,
+    #[serde(rename = "offline-http")]
+    Http,
 }
 
 impl Protocol {
@@ -20,6 +22,7 @@ impl Protocol {
     // lowercase hex digit. Each complete prediction must be in vocabulary.
     pub(super) fn response(self, stopped: bool) -> &'static [u8] {
         match (self, stopped) {
+            (Self::Http, _) => unreachable!("HTTP has no stdio transcript"),
             (Self::OfflineService, false) => b"READY\nOK\n",
             (Self::OfflineService, true) => b"READY\nOK\nSTOPPED\n",
             (Self::OfflineLlm, false) => b"READY\nINFER\n########################\n",
@@ -63,6 +66,8 @@ pub(crate) struct Receipt {
     pub waited: bool,
     pub stop_sent: bool,
     pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descendants: Option<bool>,
 }
 
 impl Receipt {
@@ -77,7 +82,8 @@ impl Receipt {
             self.stop_sent,
             self.stopped,
         ];
-        !stages.windows(2).any(|pair| !pair[0] && pair[1])
+        self.descendants.is_none()
+            && !stages.windows(2).any(|pair| !pair[0] && pair[1])
             && (!self.ready || output.starts_with(b"READY\n"))
             && (!self.response_valid
                 || output
@@ -93,6 +99,34 @@ impl Receipt {
 pub(super) fn verify(dir: &Path, result: &Value, protocol: Option<Protocol>) -> io::Result<bool> {
     match (protocol, result.get("service")) {
         (None, None) => Ok(true),
+        (Some(Protocol::Http), Some(saved)) => {
+            // The supervisor, not the workload, supplies the HTTP receipt.
+            // Verify the stop against the wait result, not just exit 137.
+            let stop: Value = crate::artifact::read_json(&dir.join("execution.json"))?;
+            let r: Receipt = serde_json::from_value(saved.clone())?;
+            let stages = [
+                r.ready,
+                r.requested,
+                r.response_valid,
+                r.waited,
+                r.stop_sent,
+                r.stopped,
+            ];
+            if stop["http"] != *saved
+                || serde_json::to_value(&r)? != *saved
+                || stages.windows(2).any(|pair| !pair[0] && pair[1])
+                || r.waited != r.descendants.is_some()
+                || (r.stopped
+                    && (result["exit"] != 137
+                        || stop["signal"] != 9
+                        || stop["timed_out"] != false
+                        || stop["injected"] != false
+                        || stop["oom_kill"] != 0))
+            {
+                return Err(invalid("contradictory HTTP evidence"));
+            }
+            Ok(r.stopped && r.descendants == Some(false))
+        }
         (Some(protocol), Some(saved)) => {
             let receipt: Receipt = serde_json::from_value(saved.clone())?;
             let mut output = Vec::new();
@@ -117,6 +151,7 @@ fn receipt_cannot_skip_wait_or_claim_a_different_response() {
         waited: true,
         stop_sent: true,
         stopped: true,
+        descendants: None,
     };
     let transcript = b"READY\nOK\nSTOPPED\n";
     let service = Protocol::OfflineService;

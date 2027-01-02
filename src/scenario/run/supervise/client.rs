@@ -107,6 +107,7 @@ impl Client {
             self.deadline = Instant::now()
                 + match self.protocol {
                     Protocol::OfflineService => LIMIT,
+                    Protocol::Http => unreachable!("HTTP does not use stdin"),
                     Protocol::OfflineLlm => Duration::from_secs(5),
                 };
         } else if complete && !r.response_valid {
