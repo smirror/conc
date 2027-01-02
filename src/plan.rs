@@ -12,7 +12,42 @@ pub(crate) struct Config {
     pub scratch_bytes: Option<u64>,
     pub timeout_ms: Option<u32>,
     pub service: Option<Service>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "exchange"
+    )]
+    pub exchange: Option<crate::scenario::service::http::Exchange>,
     pub access: Option<Access>,
+}
+
+fn exchange<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::scenario::service::http::Exchange>, D::Error> {
+    // Require named fields without losing duplicate-key diagnostics.
+    use crate::scenario::service::http::Exchange;
+    struct Named;
+    impl<'de> serde::de::Visitor<'de> for Named {
+        type Value = Exchange;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a named HTTP exchange")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Exchange, A::Error> {
+            Exchange::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Named).map(Some)
+}
+
+#[test]
+fn exchange_requires_named_fields() {
+    for bad in [
+        "null",
+        r#"["/a","abc"]"#,
+        r#"{"path":"/a","path":"/b","response_sha256":"abc"}"#,
+    ] {
+        assert!(serde_json::from_str::<Config>(&format!(r#"{{"exchange":{bad}}}"#)).is_err());
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -168,6 +203,16 @@ impl Config {
 
     pub(crate) fn validated(self) -> io::Result<Self> {
         let config = self;
+        if config
+            .exchange
+            .as_ref()
+            .is_some_and(|e| config.listen().is_none() || !e.valid())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid private exchange",
+            ));
+        }
         if config.scratch_bytes == Some(0)
             || config.timeout_ms == Some(0)
             || config.service.as_ref().is_some_and(|s| s.port == 0)

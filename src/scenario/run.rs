@@ -398,13 +398,14 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
         .stdout(File::create_new(&stdout)?)
         .stderr(File::create_new(&stderr)?);
     // The socket client runs inside the launch supervisor's private netns.
-    let mut client =
-        if let Some(protocol) = case.lifecycle.filter(|_| case.config.listen().is_none()) {
-            cmd.stdin(Stdio::piped());
-            Some(supervise::Client::new(dir, protocol)?)
-        } else {
-            None
-        };
+    let mut client = if let Some(service::Transport::Stdio(protocol)) =
+        case.lifecycle.map(service::Protocol::transport)
+    {
+        cmd.stdin(Stdio::piped());
+        Some(supervise::Client::new(dir, protocol)?)
+    } else {
+        None
+    };
     let outcome = supervise::execute(&mut cmd, &case.config, mode != "run", client.as_mut())?;
     let receipt = client.map(|c| c.finish(matches!(&outcome.status, Ok(0))));
     Ok((outcome, receipt))
@@ -542,16 +543,9 @@ fn run_report(
     // The trusted, immutable base must contain a known tensor layout. Apply
     // the same preflight to scenario suites and managed runs, before launch.
     for (case, origin) in suite.cases.iter().zip(&origins) {
-        if matches!(case.lifecycle, Some(service::Protocol::OfflineLlm))
-            && !matches!(
-                origin.model_digest(),
-                Some(
-                    "cd590644d963867a2b6e5a1107f51fad663c41d79c149fbecbbb1f95fa81f49a"
-                        | "9f65a1000e17d0bc167dd6332e0ce5119a0222a3d920cead5bce413bfab2ee7b"
-                )
-            )
-        {
-            return Err(invalid("offline-llm requires a pinned model"));
+        if let Some(contract) = case.lifecycle {
+            contract.validate_files(base)?;
+            contract.validate_origin(origin)?;
         }
     }
     defer_signals()?;

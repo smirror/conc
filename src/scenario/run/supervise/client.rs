@@ -1,22 +1,16 @@
 //! One synthetic exchange, advanced only by the supervisor's wait loop.
-use crate::scenario::service::{valid_prefix, Protocol, Receipt};
+use crate::scenario::service::{Receipt, Stdio};
 use std::{
     fs::File,
     io::{self, Write},
     os::{fd::AsRawFd, unix::fs::FileExt},
     path::Path,
     process::ChildStdin,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-const READY: &[u8] = b"READY\n";
-const REQUEST: &[u8] = b"REQUEST\n";
-const STOP: &[u8] = b"STOP\n";
-const LIMIT: Duration = Duration::from_secs(1);
-const HOLD: Duration = Duration::from_millis(80);
-
 pub(in crate::scenario::run) struct Client {
-    protocol: Protocol,
+    protocol: Stdio,
     stdout: File,
     receipt: Receipt,
     deadline: Instant,
@@ -34,7 +28,7 @@ fn consumed(stdin: &ChildStdin) -> bool {
 }
 
 impl Client {
-    pub(in crate::scenario::run) fn new(dir: &Path, protocol: Protocol) -> io::Result<Self> {
+    pub(in crate::scenario::run) fn new(dir: &Path, protocol: Stdio) -> io::Result<Self> {
         let stdout = File::open(dir.join("stdout"))?;
         if !stdout.metadata()?.is_file() {
             return Err(io::Error::other("expected regular client output"));
@@ -49,7 +43,7 @@ impl Client {
     }
 
     pub(super) fn start(&mut self) {
-        self.deadline = Instant::now() + LIMIT;
+        self.deadline = Instant::now() + self.protocol.ready_timeout;
     }
 
     // A partial line can span polls. Never read beyond the current stage,
@@ -57,7 +51,7 @@ impl Client {
     fn complete(&self, expected: &[u8]) -> io::Result<bool> {
         let mut buf = [0; 64];
         let n = self.stdout.read_at(&mut buf[..expected.len()], 0)?;
-        if !valid_prefix(expected, &buf[..n])
+        if !self.protocol.valid_prefix(expected, &buf[..n])
             || self.stdout.metadata()?.len() > expected.len() as u64
         {
             return Err(io::Error::other("unexpected client transcript"));
@@ -72,7 +66,7 @@ impl Client {
         } else if r.requested {
             self.protocol.response(false)
         } else {
-            READY
+            self.protocol.ready
         };
         let complete = self.complete(expected)?;
         let now = Instant::now();
@@ -85,9 +79,9 @@ impl Client {
             }
             if now >= self.deadline {
                 self.receipt.waited = true;
-                stdin.write_all(STOP)?;
+                stdin.write_all(self.protocol.stop)?;
                 self.receipt.stop_sent = true;
-                self.deadline = Instant::now() + LIMIT;
+                self.deadline = Instant::now() + self.protocol.stop_timeout;
             }
         } else if now >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -102,17 +96,12 @@ impl Client {
                 return Err(io::Error::last_os_error());
             }
             crate::trials::uninterrupted()?;
-            stdin.write_all(REQUEST)?;
+            stdin.write_all(self.protocol.request)?;
             self.receipt.requested = true;
-            self.deadline = Instant::now()
-                + match self.protocol {
-                    Protocol::OfflineService => LIMIT,
-                    Protocol::Http => unreachable!("HTTP does not use stdin"),
-                    Protocol::OfflineLlm => Duration::from_secs(5),
-                };
+            self.deadline = Instant::now() + self.protocol.response_timeout;
         } else if complete && !r.response_valid {
             self.receipt.response_valid = true;
-            self.deadline = now + HOLD;
+            self.deadline = now + self.protocol.hold;
         }
         Ok(())
     }

@@ -1,5 +1,7 @@
-//! Bounded verification of the synthetic stdio protocol. The verifier is not
-//! the workload; its requests never appear as target network operations.
+//! Resident scenarios select the exchange, required input and stop method.
+//! The runtime owns deadlines, isolation, observation, signalling and recovery.
+pub(crate) mod http;
+mod stdio;
 use super::invalid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,6 +9,7 @@ use std::{
     io::{self, Read},
     path::Path,
 };
+pub(super) use stdio::Stdio;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -17,44 +20,84 @@ pub(super) enum Protocol {
     Http,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Transport {
+    Stdio(Stdio),
+    Http,
+}
+
 impl Protocol {
-    // Templates bound both live reads and saved evidence. Each # is a
-    // lowercase hex digit. Each complete prediction must be in vocabulary.
-    pub(super) fn response(self, stopped: bool) -> &'static [u8] {
-        match (self, stopped) {
-            (Self::Http, _) => unreachable!("HTTP has no stdio transcript"),
-            (Self::OfflineService, false) => b"READY\nOK\n",
-            (Self::OfflineService, true) => b"READY\nOK\nSTOPPED\n",
-            (Self::OfflineLlm, false) => b"READY\nINFER\n########################\n",
-            (Self::OfflineLlm, true) => b"READY\nINFER\n########################\nSTOPPED\n",
+    pub(super) fn transport(self) -> Transport {
+        match self {
+            Self::OfflineService => Transport::Stdio(stdio::SERVICE),
+            Self::OfflineLlm => Transport::Stdio(stdio::INFERENCE),
+            Self::Http => Transport::Http,
         }
+    }
+
+    pub(super) fn socket(self) -> bool {
+        matches!(self.transport(), Transport::Http)
+    }
+
+    pub(super) fn expected_exit(self) -> u8 {
+        match self.transport() {
+            Transport::Http => 137,
+            Transport::Stdio(_) => 0,
+        }
+    }
+
+    pub(super) fn validate(self, case: &super::Case) -> io::Result<()> {
+        if self.requires_input()
+            && (case.command.len() != 1
+                || case.config.limits.pids != Some(1)
+                || case.config.access.as_ref().is_none_or(|a| {
+                    a.write.iter().any(|p| {
+                        !p.starts_with("/out")
+                            || p.components().any(|c| c == std::path::Component::ParentDir)
+                    })
+                }))
+        {
+            return Err(invalid("offline-llm requires a single process without arguments and writes only under /out"));
+        }
+        Ok(())
+    }
+
+    fn requires_input(self) -> bool {
+        matches!(self, Self::OfflineLlm)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn validate_files(self, base: &Path) -> io::Result<()> {
+        if self.requires_input() {
+            let size = crate::trusted::file(&base.join("input/model.bin"))?
+                .metadata()?
+                .len();
+            if !matches!(size, 60816028 | 167020572) {
+                return Err(invalid("unexpected registered input size"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_origin(self, origin: &crate::provenance::Origin) -> io::Result<()> {
+        if self.requires_input()
+            && !matches!(
+                origin.model_digest(),
+                Some(
+                    "cd590644d963867a2b6e5a1107f51fad663c41d79c149fbecbbb1f95fa81f49a"
+                        | "9f65a1000e17d0bc167dd6332e0ce5119a0222a3d920cead5bce413bfab2ee7b"
+                )
+            )
+        {
+            return Err(invalid("offline-llm requires a pinned model"));
+        }
+        Ok(())
     }
 }
 
-pub(super) fn valid_prefix(expected: &[u8], actual: &[u8]) -> bool {
-    let mut id = 0u32;
-    let mut digits = 0;
-    actual.len() <= expected.len()
-        && expected.iter().zip(actual).all(|(&want, &byte)| {
-            if want != b'#' {
-                return byte == want;
-            }
-            let digit = match byte {
-                b'0'..=b'9' => byte - b'0',
-                b'a'..=b'f' => byte - b'a' + 10,
-                _ => return false,
-            };
-            id = (id << 4) | u32::from(digit);
-            digits += 1;
-            if digits == 8 {
-                if id >= 32000 {
-                    return false;
-                }
-                id = 0;
-                digits = 0;
-            }
-            true
-        })
+pub(crate) fn required_open(case: &Value) -> Option<&'static [u8]> {
+    let protocol = Protocol::deserialize(&case["lifecycle"]).ok()?;
+    protocol.requires_input().then_some(b"/input/model.bin")
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -71,9 +114,7 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    fn consistent(&self, protocol: Protocol, output: &[u8], exit_ok: bool) -> bool {
-        let response = protocol.response(false);
-        let final_output = protocol.response(true);
+    fn ordered(&self) -> bool {
         let stages = [
             self.ready,
             self.requested,
@@ -82,30 +123,34 @@ impl Receipt {
             self.stop_sent,
             self.stopped,
         ];
+        !stages.windows(2).any(|pair| !pair[0] && pair[1])
+    }
+
+    fn consistent(&self, protocol: Stdio, output: &[u8], exit_ok: bool) -> bool {
+        let response = protocol.response(false);
+        let final_output = protocol.response(true);
         self.descendants.is_none()
-            && !stages.windows(2).any(|pair| !pair[0] && pair[1])
-            && (!self.ready || output.starts_with(b"READY\n"))
+            && self.ordered()
+            && (!self.ready || output.starts_with(protocol.ready))
             && (!self.response_valid
                 || output
                     .get(..response.len())
-                    .is_some_and(|s| valid_prefix(response, s)))
+                    .is_some_and(|s| protocol.valid_prefix(response, s)))
             && (!self.stopped
                 || (exit_ok
                     && output.len() == final_output.len()
-                    && valid_prefix(final_output, output)))
+                    && protocol.valid_prefix(final_output, output)))
     }
 }
 
 pub(super) fn verify(dir: &Path, result: &Value, protocol: Option<Protocol>) -> io::Result<bool> {
-    match (protocol, result.get("service")) {
+    match (protocol.map(Protocol::transport), result.get("service")) {
         (None, None) => Ok(true),
-        (Some(Protocol::Http), Some(saved)) => {
-            // The supervisor, not the workload, supplies the HTTP receipt.
-            // Verify the stop against the wait result, not just exit 137.
+        (Some(Transport::Http), Some(saved)) => {
             let stop: Value = crate::artifact::read_json(&dir.join("execution.json"))?;
             verify_http(saved, &stop, &result["exit"])
         }
-        (Some(protocol), Some(saved)) => {
+        (Some(Transport::Stdio(protocol)), Some(saved)) => {
             let receipt: Receipt = serde_json::from_value(saved.clone())?;
             let mut output = Vec::new();
             crate::artifact::input(&dir.join("stdout"))?
@@ -122,17 +167,9 @@ pub(super) fn verify(dir: &Path, result: &Value, protocol: Option<Protocol>) -> 
 
 fn verify_http(saved: &Value, stop: &Value, exit: &Value) -> io::Result<bool> {
     let r: Receipt = serde_json::from_value(saved.clone())?;
-    let stages = [
-        r.ready,
-        r.requested,
-        r.response_valid,
-        r.waited,
-        r.stop_sent,
-        r.stopped,
-    ];
     if stop["http"] != *saved
         || serde_json::to_value(&r)? != *saved
-        || stages.windows(2).any(|pair| !pair[0] && pair[1])
+        || !r.ordered()
         || r.waited != r.descendants.is_some()
         || (r.stopped
             && (*exit != 137
@@ -180,26 +217,11 @@ fn receipt_cannot_skip_wait_or_claim_a_different_response() {
         descendants: None,
     };
     let transcript = b"READY\nOK\nSTOPPED\n";
-    let service = Protocol::OfflineService;
+    let service = stdio::SERVICE;
     assert!(receipt.consistent(service, transcript, true));
     assert!(!receipt.consistent(service, transcript, false));
     assert!(!receipt.consistent(service, b"READY\nERROR\nSTOPPED\n", true));
-    assert!(!receipt.consistent(Protocol::OfflineLlm, transcript, true));
+    assert!(!receipt.consistent(stdio::INFERENCE, transcript, true));
     receipt.waited = false;
     assert!(!receipt.consistent(service, transcript, true));
-}
-
-#[test]
-fn inference_requires_three_in_range_predictions() {
-    let expected = Protocol::OfflineLlm.response(false);
-    let example = b"READY\nINFER\n0000000000007cff00000002\n";
-    assert_eq!(expected.len(), example.len());
-    for end in 0..=example.len() {
-        assert!(valid_prefix(expected, &example[..end]));
-    }
-    for bad in [b"00007d00", b"ffffffff", b"0000abcd", b"0000000G"] {
-        let mut bytes = *example;
-        bytes[28..36].copy_from_slice(bad);
-        assert!(!valid_prefix(expected, &bytes));
-    }
 }

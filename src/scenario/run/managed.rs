@@ -1,6 +1,6 @@
 //! Opt-in one-shot runs. The initial mapping belongs to the operator, not
 //! the working tree. All application execution goes through run_report.
-use super::{run_report, Case, Suite};
+use super::{run_report, service::Protocol, Case, Suite};
 use crate::{artifact, check, journal, plan::Config, trusted};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
@@ -163,12 +163,8 @@ impl Request {
                 Some("--scenario") if lifecycle.is_none() => {
                     let item = value()?;
                     let name = item.to_str().ok_or_else(invalid)?;
-                    lifecycle = Some(match name {
-                        "offline-http" => "offline-http",
-                        "offline-service" => "offline-service",
-                        "offline-llm" => "offline-llm",
-                        _ => return Err(invalid()),
-                    });
+                    lifecycle =
+                        Some(Protocol::deserialize(Value::from(name)).map_err(|_| invalid())?);
                 }
                 Some("--report") if report.is_none() => report = Some(PathBuf::from(value()?)),
                 Some("--profile" | "--skip" | "--plugin") => {
@@ -185,8 +181,7 @@ impl Request {
         }
         let checks = check::Options::parse(checks.into_iter())?;
         let settings = Settings::load()?;
-        let http = lifecycle == Some("offline-http");
-        if http != settings.config.listen().is_some() {
+        if lifecycle.is_some_and(Protocol::socket) != settings.config.listen().is_some() {
             return Err(invalid());
         }
         let alias = args.next().ok_or_else(invalid)?;
@@ -199,15 +194,8 @@ impl Request {
         for arg in args {
             command.push(arg.into_string().map_err(|_| invalid())?);
         }
-        if lifecycle == Some("offline-llm") {
-            // The pinned upstream loader assumes trusted tensor dimensions.
-            // Reject an unexpected file before even launching the service.
-            let path = settings.base.join("input/model.bin");
-            let size = trusted::file(&path)?.metadata()?.len();
-            // run_report checks the digest captured during provenance collection.
-            if !matches!(size, 60816028 | 167020572) {
-                return Err(invalid());
-            }
+        if let Some(contract) = lifecycle {
+            contract.validate_files(&settings.base)?;
         }
         if srt {
             // Test the real nested runtime before allowing any user command.
@@ -225,7 +213,7 @@ impl Request {
             .to_vec();
         }
         let case: Case = serde_json::from_value(
-            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior || lifecycle.is_some(),"lifecycle":lifecycle,"expect":{"exit":if http {137} else {0}}}),
+            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior || lifecycle.is_some(),"lifecycle":lifecycle,"expect":{"exit":lifecycle.map_or(0, Protocol::expected_exit)}}),
         )?;
         case.validate()?;
         let automatic = report.is_none();

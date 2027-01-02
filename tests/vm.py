@@ -67,6 +67,34 @@ def stage_http(root):
     (root / 'http-copyright').write_bytes(notice)
 
 
+def stage_resident(root):
+    # Local disposable VM only. Never install APKs or run package scripts.
+    url = 'https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64/'
+    packages = [
+        ('darkhttpd-1.16-r0.apk',  # ISC
+         '79c397c0e915502041a321ac924c1c9e6ca9e90482e4ad3279f77d056e778086',
+         'usr/bin/darkhttpd', 'c4bd6c796c6311de20405aa586460a5207e49e2365e05a2def23cce58a9c1e6c'),
+        ('musl-1.2.5-r14.apk',  # MIT
+         'de806fea5ac826f4afbdb66419b089bf449027efa11df442359d90d0f846df59',
+         'lib/ld-musl-aarch64.so.1', 'd7b76cb7dee8fc3cd0a92aeb4cbb1349bbe328ba6818f9ce12b3e3c7b3cfa0fc'),
+    ]
+    for name, digest, entry, expected in packages:
+        data = run('curl', '-q', '-fsS', '--max-time', '30', '--max-filesize', '2000000',
+                   url + name, stdout=subprocess.PIPE).stdout
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f'unexpected package: {name}')
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz', ignore_zeros=True) as apk:
+            member = apk.getmember(entry)
+            if not member.isfile():
+                raise ValueError(f'expected regular file: {entry}')
+            binary = apk.extractfile(member).read()
+        if hashlib.sha256(binary).hexdigest() != expected:
+            raise ValueError(f'unexpected binary: {entry}')
+        dest = root / Path(entry).name
+        dest.write_bytes(binary)
+        dest.chmod(0o555)
+
+
 def stage(root, suites, upstream):
     for directory in ['bin', 'proc', 'tmp', 'run', 'var', 'sys', 'dev', 'etc', 'tests', 'root']:
         (root / directory).mkdir(parents=True)
@@ -92,6 +120,8 @@ def stage(root, suites, upstream):
             REPO / 'fixtures/activity_probe.rs', '-o', root / 'probe')
     if 'http' in suites:
         stage_http(root)
+    if 'resident' in suites:
+        stage_resident(root)
     if 'service' in suites:
         run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',
             REPO / 'fixtures/service_probe.rs', '-o', root / 'server')

@@ -79,7 +79,9 @@ pub(crate) fn verify_stop(
     // Ordinary and injected stops retain their original closed schema.
     // Only the HTTP lifecycle carries an additional supervisor receipt.
     let mut ordinary;
-    let stop = if case["lifecycle"] == "offline-http" {
+    let stop = if service::Protocol::deserialize(&case["lifecycle"])
+        .is_ok_and(service::Protocol::socket)
+    {
         ordinary = evidence.clone();
         let receipt = ordinary
             .as_object_mut()
@@ -247,19 +249,10 @@ impl Case {
                 "expect.exit: 125..127 are reserved for runtime errors",
             ));
         }
-        if matches!(self.lifecycle, Some(service::Protocol::OfflineLlm))
-            && (self.command.len() != 1
-                || self.config.limits.pids != Some(1)
-                || self.config.access.as_ref().is_none_or(|a| {
-                    a.write.iter().any(|p| {
-                        !p.starts_with("/out")
-                            || p.components().any(|c| c == std::path::Component::ParentDir)
-                    })
-                }))
-        {
-            return Err(invalid("offline-llm requires a single process without arguments and writes only under /out"));
+        if let Some(contract) = self.lifecycle {
+            contract.validate(self)?;
         }
-        let http = matches!(self.lifecycle, Some(service::Protocol::Http));
+        let http = self.lifecycle.is_some_and(service::Protocol::socket);
         if http != self.config.listen().is_some() {
             return Err(invalid(
                 "offline-http requires an explicit private listen port",
@@ -270,7 +263,9 @@ impl Case {
                 || !self.behavior
                 || !self.monitor
                 || self.termination.is_some()
-                || self.expect.exit != if http { 137 } else { 0 }
+                || self
+                    .lifecycle
+                    .is_some_and(|p| self.expect.exit != p.expected_exit())
                 || self.expect.stdout.is_some()
                 || self.config.timeout_ms.is_none_or(|ms| ms > 10000)
                 || self.config.access.as_ref().is_none_or(|a| a.synthetic_peer)
@@ -592,6 +587,14 @@ pub(crate) fn verify_result(
     use serde_json::Value;
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
+    // Historical records without a model partition remain readable. A
+    // supplied model digest must agree with the same scenario pins as at launch.
+    if let (Some(contract), Some(origin)) = (
+        case.lifecycle,
+        origin.filter(|o| o.model_digest().is_some()),
+    ) {
+        contract.validate_origin(origin)?;
+    }
     if origin.is_some_and(|origin| !base.observe(&case.command[0], origin)) {
         return Err(invalid("inconsistent origin within report"));
     }
