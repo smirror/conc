@@ -1,5 +1,7 @@
 //! An independently versioned companion to scenario reports. Never print a
-//! stored JSON object directly. Only the fixed event projection is public.
+//! stored JSON object directly. Expose only validated, typed projections.
+mod activity;
+pub(crate) use activity::activity;
 mod model;
 mod roles;
 mod store;
@@ -30,6 +32,12 @@ struct Header {
 struct Receipt {
     trial_id: String,
     events_sha256: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "activity::digest_field"
+    )]
+    behavior_sha256: Option<String>,
     case_sha256: String,
     result_sha256: String,
     // Failed batches cannot use the usual summary digests for these files.
@@ -114,18 +122,25 @@ impl Header {
 }
 
 // A legacy summary can prove its own verdict, not journal identity or cleanup.
-fn legacy(root: &Path) -> io::Result<View> {
+fn legacy(
+    root: &Path,
+    collect: &mut impl FnMut(&str, Option<crate::behavior::Report>),
+) -> io::Result<View> {
     let mut rows = Vec::new();
     for (index, (case, result)) in crate::compare::journal_trials(root)?
         .into_iter()
         .enumerate()
     {
+        let id = format!("{:04}", index + 1);
+        let dir = root.join(&id);
         if failure_marker(&result)
-            || present(&root.join(format!("{:04}", index + 1)).join("events.json"))?
+            || present(&dir.join("events.json"))?
+            || case["behavior"] == true
+            || present(&dir.join("behavior.json"))?
         {
             return Err(invalid());
         }
-        let dir = root.join(format!("{:04}", index + 1));
+        collect(&id, None);
         rows.extend(events(&dir, None, index, &case, &result, Outcome::Unknown)?);
     }
     Ok(View {
@@ -137,11 +152,18 @@ fn legacy(root: &Path) -> io::Result<View> {
 }
 
 fn read(root: &Path) -> io::Result<View> {
+    read_with_activity(root, |_, _| {})
+}
+
+fn read_with_activity(
+    root: &Path,
+    mut collect: impl FnMut(&str, Option<crate::behavior::Report>),
+) -> io::Result<View> {
     if !root.symlink_metadata()?.is_dir() {
         return Err(invalid());
     }
     if !present(&root.join("run.json"))? && !present(&root.join("run-end.json"))? {
-        return legacy(root);
+        return legacy(root, &mut collect);
     }
     let header: Header = store::load(&root.join("run.json"))?;
     let end: End = store::load(&root.join("run-end.json"))?;
@@ -244,6 +266,11 @@ fn read(root: &Path) -> io::Result<View> {
         if saved != serde_json::to_value(&expected[..expected.len() - 1])? {
             return Err(invalid());
         }
+        let (hash, report) = activity::load(&dir, &case, &result)?;
+        if hash != receipt.behavior_sha256 {
+            return Err(invalid());
+        }
+        collect(&receipt.trial_id, report);
         rows.extend(expected);
     }
     Ok(View {
@@ -294,6 +321,7 @@ mod tests {
         let receipt = |n| Receipt {
             trial_id: format!("{n:04}"),
             events_sha256: "0".repeat(64),
+            behavior_sha256: None,
             case_sha256: "0".repeat(64),
             result_sha256: "0".repeat(64),
             matched: true,

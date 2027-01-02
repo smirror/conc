@@ -147,6 +147,7 @@ impl Request {
         let mut report = None;
         let mut checks = Vec::new();
         let mut srt = false;
+        let mut behavior = false;
         loop {
             let flag = args.next().ok_or_else(invalid)?;
             let mut value = || {
@@ -157,6 +158,7 @@ impl Request {
             match flag.to_str() {
                 Some("--") => break,
                 Some("--with-srt") if !srt => srt = true,
+                Some("--behavior") if !behavior => behavior = true,
                 Some("--report") if report.is_none() => report = Some(PathBuf::from(value()?)),
                 Some("--profile" | "--skip" | "--plugin") => {
                     checks.push(flag);
@@ -167,7 +169,7 @@ impl Request {
         }
         // An SRT prerequisite probe is not a target run. Never silently
         // acknowledge (or launch) user checks against the probe instead.
-        if srt && !checks.is_empty() {
+        if srt && (behavior || !checks.is_empty()) {
             return Err(invalid());
         }
         let checks = check::Options::parse(checks.into_iter())?;
@@ -198,7 +200,7 @@ impl Request {
             .to_vec();
         }
         let case: Case = serde_json::from_value(
-            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"expect":{"exit":0}}),
+            json!({"command":command,"config":settings.config,"audit":true,"monitor":true,"behavior":behavior,"expect":{"exit":0}}),
         )?;
         case.validate()?;
         let automatic = report.is_none();
@@ -309,6 +311,13 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                 Err(_) => "ERROR".into(),
             };
             result["policy"] = policy;
+        }
+        if request.suite.cases[0].behavior {
+            let activity = journal::activity(&root).map_err(|_| invalid())?;
+            result["behavior_coverage"] = activity["trials"][0]["coverage"].clone();
+            if activity["complete"] != true && result["status"] == "PASS" {
+                result["status"] = "UNKNOWN".into();
+            }
         }
         result["events"] = view["events"].clone();
     }

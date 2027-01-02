@@ -26,7 +26,12 @@ impl Journal {
 
     // The expectation verdict is sealed before branch discard. The cleanup
     // receipt is added separately and never revises that observation.
-    pub(crate) fn capture(&self, dir: &Path, case: &Value, result: &Value) -> io::Result<String> {
+    pub(crate) fn capture(
+        &self,
+        dir: &Path,
+        case: &Value,
+        result: &Value,
+    ) -> io::Result<(String, Option<String>)> {
         let index = self.trials.len();
         if dir.file_name().and_then(|s| s.to_str()) != Some(format!("{:04}", index + 1).as_str()) {
             return Err(invalid());
@@ -39,16 +44,24 @@ impl Journal {
             result,
             Outcome::Unknown,
         )?;
+        let (behavior_sha256, _) =
+            super::activity::load(dir, case, result).map_err(|_| invalid())?;
         rows.pop();
         let path = dir.join("events.json");
         store::save(&path, &rows)?;
-        digest(&path)
+        Ok((digest(&path)?, behavior_sha256))
     }
 
-    pub(crate) fn recovered(&mut self, events_sha256: String, cleanup_ok: bool, matched: bool) {
+    pub(crate) fn recovered(
+        &mut self,
+        (events_sha256, behavior_sha256): (String, Option<String>),
+        cleanup_ok: bool,
+        matched: bool,
+    ) {
         self.trials.push(Receipt {
             trial_id: format!("{:04}", self.trials.len() + 1),
             events_sha256,
+            behavior_sha256,
             cleanup_ok,
             matched,
             samples_sha256: None,

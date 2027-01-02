@@ -1,0 +1,191 @@
+//! Only typed, validated reports may cross the activity projection boundary.
+use super::{invalid, present, read_with_activity, store};
+use crate::behavior::{Action, Basis, Event, Family, Protocol, Report, ResultKind};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{io, path::Path};
+
+// Old receipts omit this field. An explicit null is not a seal.
+pub(super) fn digest_field<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+pub(super) fn load(
+    dir: &Path,
+    case: &Value,
+    result: &Value,
+) -> io::Result<(Option<String>, Option<Report>)> {
+    let path = dir.join("behavior.json");
+    let requested = case["behavior"] == true;
+    let unstarted = result["preparation_failed"] == true
+        || (case["audit"] == true
+            && result.get("audit").is_some()
+            && result["audit"]["outcome"] != "verified");
+    if !present(&path)? {
+        if requested && !unstarted && result.get("trial_error").is_none() {
+            return Err(invalid());
+        }
+        return Ok((None, None));
+    }
+    if !requested || unstarted {
+        return Err(invalid());
+    }
+    // Never reopen the path between validating the report and hashing it.
+    let bytes = store::load_bytes(&path, 2 * 1024 * 1024)?;
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid());
+    }
+    let report: Report = serde_json::from_slice(&bytes)?;
+    report.validate()?;
+    let mut root = 1;
+    for event in &report.events {
+        match event {
+            Event::Replaced { actor, by } if *actor == root => root = *by,
+            Event::Exit {
+                actor,
+                code,
+                signal,
+                ..
+            } if *actor == root && result.get("trial_error").is_none() => {
+                // An unconfirmed supervisor status is not a target exit. A failed
+                // inspection, on the other hand, still has a verified stop.
+                let execution;
+                let stop = if case["termination"].is_null() {
+                    execution = store::load::<Value>(&dir.join("execution.json"))?;
+                    crate::scenario::verify_stop(&execution, u8::deserialize(&result["exit"])?)?;
+                    &execution
+                } else {
+                    &result["termination"]
+                };
+                verify_exit(stop, &result["exit"], *code, *signal)?;
+            }
+            Event::Network { .. } => verify_network(&case["config"], event)?,
+            _ => {}
+        }
+    }
+    Ok((
+        Some(crate::artifact::hex(&Sha256::digest(&bytes))),
+        Some(report),
+    ))
+}
+
+fn verify_exit(stop: &Value, exit: &Value, code: Option<u8>, signal: Option<u8>) -> io::Result<()> {
+    // A deadline overrides the supervisor code with 124, even if the target
+    // raced the kill and exited voluntarily. The wait signal remains exact.
+    if stop["signal"] != json!(signal)
+        || (signal.is_none() && stop["timed_out"] != true && *exit != json!(code))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn verify_network(config: &Value, event: &Event) -> io::Result<()> {
+    let Event::Network {
+        action,
+        family,
+        protocol,
+        port,
+        outcome,
+        basis,
+        ..
+    } = *event
+    else {
+        return Ok(());
+    };
+    let access = &config["access"];
+    if access.is_null() {
+        return if basis.is_none() {
+            Ok(())
+        } else {
+            Err(invalid())
+        };
+    }
+    let service = config["service"]["port"].as_u64();
+    // The private peer's Landlock grant is port-wide, not address-specific.
+    let peer = (access["synthetic_peer"] == true).then_some(9001);
+    let granted = port.is_some_and(|p| Some(u64::from(p)) == service || Some(p) == peer);
+    let stream_allowed = (service.is_some() || peer.is_some()) && family == Family::Ipv4;
+    // Report::validate binds each denial basis to its action and protocol.
+    // A failed syscall alone is never proof of a policy refusal. Unknown
+    // protocol does not identify the socket type tested by seccomp.
+    let consistent = match basis {
+        Some(Basis::SocketFilter) => !(stream_allowed && protocol == Protocol::Tcp),
+        Some(Basis::TcpPort) => !granted,
+        // Access never grants TCP bind. A connect grant is irrelevant to it.
+        None if matches!(outcome, ResultKind::Ok | ResultKind::Pending) => match action {
+            Action::Socket => stream_allowed && protocol != Protocol::Udp,
+            Action::Connect if protocol == Protocol::Tcp && port.is_some() => granted,
+            Action::Bind if protocol == Protocol::Tcp => false,
+            _ => true,
+        },
+        _ => true,
+    };
+    if !consistent {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn activity(root: &Path) -> io::Result<Value> {
+    let mut trials = Vec::new();
+    let mut complete = true;
+    let view = read_with_activity(root, |trial_id, behavior| {
+        let coverage = match &behavior {
+            Some(report) if report.complete() => "complete",
+            Some(_) => "partial",
+            None => "unknown",
+        };
+        complete &= coverage == "complete";
+        trials.push(json!({"trial_id": trial_id, "coverage": coverage, "behavior": behavior}));
+    })
+    .map_err(|_| invalid())?;
+    let mut projection = json!({
+        "format_version": 1,
+        "run_id": view.run_id,
+        "complete": complete && view.complete && view.run_id.is_some(),
+    });
+    projection["trials"] = Value::Array(trials);
+    Ok(projection)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_status_distinguishes_exit_signal_and_deadline() {
+        let normal = json!({"signal": null, "timed_out": false});
+        let killed = json!({"signal": 9, "timed_out": false});
+        let timeout = json!({"signal": 9, "timed_out": true});
+        assert!(verify_exit(&normal, &json!(0), Some(42), None).is_err());
+        assert!(verify_exit(&normal, &json!(137), Some(137), None).is_ok());
+        assert!(verify_exit(&normal, &json!(137), None, Some(9)).is_err());
+        assert!(verify_exit(&killed, &json!(137), Some(137), None).is_err());
+        assert!(verify_exit(&killed, &json!(137), None, Some(9)).is_ok());
+        assert!(verify_exit(&timeout, &json!(124), None, Some(9)).is_ok());
+        assert!(verify_exit(&timeout, &json!(124), None, Some(15)).is_err());
+    }
+
+    #[test]
+    fn refusal_requires_access_and_an_ungranted_port() {
+        let config = json!({"access": {"synthetic_peer": true}, "service": {"port": 9000}});
+        let connect = |port, outcome, basis| Event::Network {
+            actor: 1,
+            action: Action::Connect,
+            family: Family::Ipv4,
+            protocol: Protocol::Tcp,
+            address: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            port: Some(port),
+            outcome,
+            basis,
+        };
+        let denied = |port| connect(port, ResultKind::Denied, Some(Basis::TcpPort));
+        assert!(verify_network(&config, &denied(9000)).is_err());
+        assert!(verify_network(&config, &denied(9001)).is_err());
+        assert!(verify_network(&config, &denied(9002)).is_ok());
+        assert!(verify_network(&json!({}), &denied(9002)).is_err());
+        assert!(verify_network(&config, &connect(9000, ResultKind::Failed, None)).is_ok());
+    }
+}

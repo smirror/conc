@@ -64,6 +64,9 @@ def stage(root, suites, upstream):
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
     if {'stream', 'replay'}.intersection(suites):
         shutil.copy(TESTS / 'stop-supervisor.inc', root / 'tests')
+    if 'activity' in suites:
+        run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',
+            REPO / 'fixtures/activity_probe.rs', '-o', root / 'probe')
     if 'termination' in suites:
         shutil.copy(REPO / 'examples/termination.json', root / 'tests')
     if 'audit' in suites:

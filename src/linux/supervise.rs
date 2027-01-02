@@ -60,6 +60,7 @@ pub(super) fn block_signals() -> io::Result<libc::sigset_t> {
 
 pub(super) struct Observation<'a> {
     samples: Option<sampling::Sampler<'a>>,
+    collector: Option<super::activity::Collector<'a>>,
     kill_at: Option<Instant>,
     injected: bool,
     timed_out: bool,
@@ -67,8 +68,15 @@ pub(super) struct Observation<'a> {
 }
 
 impl<'a> Observation<'a> {
-    pub(super) fn start(request: &'a Run, group: Option<&'a group::Group>, executed: bool) -> Self {
+    pub(super) fn start(
+        request: &'a Run,
+        group: Option<&'a group::Group>,
+        executed: bool,
+        pid: i32,
+    ) -> Self {
         Self {
+            collector: (executed && request.behavior.is_some())
+                .then(|| super::activity::Collector::new(pid, &request.config)),
             kill_at: request
                 .kill_after_ms
                 .filter(|_| executed)
@@ -85,6 +93,9 @@ impl<'a> Observation<'a> {
 
     // Only a confirmed exec and a terminal wait status permit publication.
     pub(super) fn finish(self, request: &Run, group: Option<&group::Group>) -> io::Result<()> {
+        if let (Some(collector), Some(path)) = (self.collector, &request.behavior) {
+            collector.finish(path)?;
+        }
         if let (Some(samples), Some(path)) = (self.samples, &request.samples) {
             samples.save(path)?;
         }
@@ -105,18 +116,32 @@ pub(super) fn wait(
     deadline: Option<Instant>,
     observation: &mut Observation<'_>,
 ) -> io::Result<u8> {
+    let mut killing = None;
     let status = loop {
-        let mut status = 0;
-        // SAFETY: pid identifies our only child and status is writable.
-        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        check(result as _, "waitpid")?;
-        if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
-            break status;
+        let mut more = false;
+        if let Some(collector) = &mut observation.collector {
+            let (status, pending) = collector.poll(pid)?;
+            if let Some(status) = status {
+                break status;
+            }
+            more = pending;
+        } else {
+            let mut status = 0;
+            // SAFETY: pid identifies our only child and status is writable.
+            let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            check(result as _, "waitpid")?;
+            if result == pid && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status)) {
+                break status;
+            }
         }
-        let mut injecting = false;
+        if expired(killing) {
+            return Err(io::Error::other("workload reap deadline exceeded"));
+        }
         let sample_at = observation.samples.as_mut().and_then(|s| s.tick(pid));
-        let wake = deadline
+        let wake = killing
+            .or(deadline)
             .into_iter()
+            .chain(more.then(Instant::now))
             .chain(observation.kill_at)
             .chain(sample_at)
             .min();
@@ -126,35 +151,36 @@ pub(super) fn wait(
                 tv_sec: duration.as_secs() as _,
                 tv_nsec: duration.subsec_nanos() as _,
             });
-        // SAFETY: signals is blocked, and the optional timeout remains live.
-        let mut signal = unsafe {
-            libc::sigtimedwait(
-                signals,
-                ptr::null_mut(),
-                remaining.as_ref().map_or(ptr::null(), ptr::from_ref),
-            )
-        };
-        if signal == libc::SIGCHLD {
-            continue;
-        }
-        if signal == -1 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) if wake.is_some() => {
-                    if expired(deadline) {
-                        observation.timed_out = true;
-                    } else if expired(observation.kill_at) {
-                        injecting = true;
-                    } else {
-                        continue;
-                    }
-                    observation.kill_at = None;
-                    signal = libc::SIGKILL;
-                }
-                _ => return Err(err),
+        // A pending SIGCHLD wins even when sigtimedwait's timeout is zero.
+        // Check both clocks before every wait, including under a flood of stops.
+        let mut injecting = false;
+        let signal = if killing.is_none() && (expired(deadline) || expired(observation.kill_at)) {
+            observation.timed_out = expired(deadline);
+            injecting = !observation.timed_out;
+            observation.kill_at = None;
+            libc::SIGKILL
+        } else {
+            // SAFETY: signals is blocked, and the optional timeout remains live.
+            let signal = unsafe {
+                libc::sigtimedwait(
+                    signals,
+                    ptr::null_mut(),
+                    remaining.as_ref().map_or(ptr::null(), ptr::from_ref),
+                )
+            };
+            if signal == libc::SIGCHLD {
+                continue;
             }
-        }
+            if signal == -1 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EAGAIN) if wake.is_some() => continue,
+                    _ => return Err(err),
+                }
+            }
+            signal
+        };
         // SAFETY: the pidfd remains owned throughout the call; no custom siginfo.
         let sent = unsafe {
             libc::syscall(
@@ -172,6 +198,11 @@ pub(super) fn wait(
             check(sent, "pidfd_send_signal")?;
         }
         if signal == libc::SIGKILL {
+            if observation.collector.is_some() {
+                // Reap ptrace stops of descendants as well as the leader.
+                killing = Some(Instant::now() + reap::BUDGET);
+                continue;
+            }
             break reap::after_kill(pid, observation.timed_out)?;
         }
     };
@@ -223,10 +254,10 @@ mod tests {
             kill_after_ms: Some(1),
             ..Run::default()
         };
-        let mut failed = Observation::start(&run, None, false);
+        let mut failed = Observation::start(&run, None, false, 1);
         assert!(failed.kill_at.is_none());
         assert_eq!(exit_code(126 << 8, &mut failed), 126);
-        let mut app = Observation::start(&run, None, true);
+        let mut app = Observation::start(&run, None, true, 1);
         assert!(app.kill_at.is_some());
         assert_eq!(exit_code(137 << 8, &mut app), 137);
         assert_eq!(app.signal, None);

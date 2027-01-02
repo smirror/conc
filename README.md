@@ -51,6 +51,7 @@ cargo build --locked
 | 目的 | ガイド |
 |---|---|
 | 初回設定後に `terra run -- …` で検証用コンテナを起動・回収する | [Linux VM 内での管理実行](docs/managed.md) |
+| 対象と子孫の通信試行、結果、拒否根拠を調べる | [`--behavior` と `terra behavior`](docs/behavior.md) |
 | 保存した記録の検査を選び直す、外部検査や違反報告を使う | [検査と外部記録](docs/checks.md) |
 | 起動・資源制限・権限を確認する | [実行と監査](docs/runtime.md) / [入力と出力の分離](docs/access.md) |
 | 通常系と障害系を並べて試す | [シナリオと期待値](docs/scenarios.md) / [Python・Node.js・Rust の実例](docs/apps.md) |

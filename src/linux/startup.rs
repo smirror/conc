@@ -91,6 +91,11 @@ impl Startup {
                 )?);
             }
             self.check_cancel()?;
+            // The only eligible task is our own child at the release gate.
+            // Trusted setup and its fixture workers precede the observation.
+            if request.behavior.is_some() {
+                super::activity::arm(pid)?;
+            }
             authorize(&mut parent, deadline)?;
             self.executed(&mut parent, pid, deadline)
         })();

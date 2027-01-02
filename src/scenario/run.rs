@@ -355,6 +355,9 @@ fn execute(
     if case.audit {
         cmd.arg("--audit").arg(dir.join("audit.json"));
     }
+    if case.behavior {
+        cmd.arg("--behavior").arg(dir.join("behavior.json"));
+    }
     if case.monitor {
         cmd.arg("--samples").arg(dir.join("samples.json"));
     }
