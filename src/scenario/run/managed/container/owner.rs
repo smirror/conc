@@ -16,12 +16,12 @@ pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::R
         .mode(0o700)
         .create(dir.join("control"))?;
 
+    let previous = (s.generation, s.phase.clone(), s.report.clone(), s.exit);
     // Increment generation with overflow check
     s.generation = s
         .generation
         .checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "generation counter overflow"))?;
-    let old_phase = s.phase.clone();
     s.phase = "starting".to_string();
     s.report = req.destination.clone();
     s.exit = None;
@@ -35,7 +35,7 @@ pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::R
         match pid {
             -1 => {
                 let fork_err = io::Error::last_os_error();
-                s.phase = old_phase;
+                (s.generation, s.phase, s.report, s.exit) = previous;
                 state::save(&dir, &s)?;
                 return Err(fork_err);
             }

@@ -135,7 +135,13 @@ pub(super) fn new(mut request: Request, create_only: bool) -> io::Result<u8> {
     }
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
 
-    let lock: File = state::lock(&dir)?.ok_or_else(invalid)?;
+    let lock: File = match state::lock(&dir) {
+        Ok(Some(file)) => file,
+        Ok(None) | Err(_) => {
+            fs::remove_dir(&dir)?;
+            return Err(invalid());
+        }
+    };
 
     crate::branch::create_overlay(&request.base, &dir.join("layer")).map_err(|err| {
         if let Err(_rm_err) = fs::remove_dir(&dir) {

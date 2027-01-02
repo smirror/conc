@@ -170,6 +170,32 @@ cp "$TERA_ENVIRONMENTS" "$nocomma_env"
 rc=0; TERA_ENVIRONMENTS="$nocomma_env" "$terra" run --name retry alpha demo true > "$work/badrun.out" 2>&1 || rc=$?
 test "$rc" != 0
 test ! -e "$nocomma_env.containers/retry"
+for n in 1 2 3 4 5 6 7 8; do "$terra" container status racer > /dev/null 2>&1 || :; done &
+reader_pid=$!
+create_rc=0
+"$terra" container create --name racer alpha demo true > /dev/null 2>&1 || create_rc=$?
+wait "$reader_pid"
+if [ "$create_rc" -eq 0 ]; then
+  "$terra" container rm racer > /dev/null 2>&1
+fi
+test ! -e "$cdir/racer"
+"$terra" container create --name racer alpha demo true > /dev/null 2>&1
+"$terra" container rm racer > /dev/null 2>&1
+# fork rollback test
+cg=/sys/fs/cgroup/terra-fork-$$
+mkdir "$cg"
+echo 1 > "$cg/pids.max"
+"$terra" run --name forkcase alpha demo true > "$work/forkcase" 2>&1
+before=$(sha256sum "$cdir/forkcase/state.json" | cut -d' ' -f1)
+rc=0; sh -c 'echo $$ > "$1/cgroup.procs" || exit 99; exec "$2" container start forkcase' sh "$cg" "$terra" > "$work/forkcase_start" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || { echo "FAIL: expected nonzero rc"; exit 1; }
+[ "$rc" -ne 99 ] || { echo "FAIL: cgroup join failed"; exit 1; }
+grep -q 'max [1-9]' "$cg/pids.events" || { echo "FAIL: no pids.events max hit"; exit 1; }
+after=$(sha256sum "$cdir/forkcase/state.json" | cut -d' ' -f1)
+[ "$before" = "$after" ] || { echo "FAIL: state.json changed after fork failure"; exit 1; }
+rmdir "$cg"
+"$terra" container rm forkcase > /dev/null 2>&1
+echo 'container: fork rollback OK'
 printf 'invalid\n' > "$base/v2/bin/busybox"
 chmod 755 "$base/v2/bin/busybox"
 bad=$(sha256of "$base/v2/bin/busybox")
