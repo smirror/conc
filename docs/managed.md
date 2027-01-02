@@ -38,6 +38,43 @@ JSON
 
 `TERA_MANAGED` は所有者が明示的に信頼した設定ファイルの絶対パス。設定と実行ファイルは実効ユーザー所有の通常ファイルでリンク不可。ベースと保存先は別の絶対パス、保存先は自分専用（0700）にする。設定は両方の外に置く。設定・ベース全体とその依存物は利用者が管理し、実行中に書き換えない。持ち込んだ作業ツリーをそのままベースや設定として使わない。例の BusyBox はシェルも起動できるので、引数を含め信頼した操作に限定する。未信頼コードの安全保証ではない。
 
+## 環境を登録して版を選ぶ（#46 ⑥）
+
+`terra run [OPTIONS] ENV PROGRAM [ARG ...]` では、環境とその中のプログラムを名前で指定する。単独の `--` は不要。`PROGRAM` 以後の UTF-8 引数は、空文字、空白、`--`、`--port` などもそのまま渡す。ホストの PATH は検索しない。下の例は上記と同じ専用 VM、ベース、保存先を使う。
+
+1. 出所、版、利用・再配布条件と配布元のダイジェストを確認した実行物・依存物と、信頼できる入力だけを配置する。次のハッシュ計算は、確認済みの内容を固定するためのもの。取得元の確認を代替しない。
+2. 環境ごとに新しい設定ファイルを作る。`pins` にはベース中の**全通常ファイル**の絶対ゲストパスと SHA-256 を登録する。ここでは実行物と入力の2件。読み取りは `/input`、書き込みは任意の `/out`、実行用ディレクトリは両者の外に限る。実行中は管理側でもベースと設定を変更しない。
+3. 管理者が上限と採用する設定の SHA-256 を登録し、`TERA_ENVIRONMENTS` に登録簿の絶対パスを指定する。設定・登録簿はベースと保存先の外に置き、上記の所有者と信頼条件を適用する。作業ディレクトリから自動検出しない。
+
+```sh
+program=$(sha256sum "$work/base/bin/busybox" | cut -c1-64)
+input=$(sha256sum "$work/base/input/value" | cut -c1-64)
+cat > "$work/demo-v1.json" <<JSON
+{"format_version":1,"base":"$work/base","reports":"$work/reports",
+ "programs":{"demo":"/bin/busybox"},
+ "pins":[{"path":"/bin/busybox","sha256":"$program"},{"path":"/input/value","sha256":"$input"}],
+ "network":{"external":false,"loopback":false},
+ "config":{"timeout_ms":3000,
+   "limits":{"memory_bytes":67108864,"pids":32,"cpu_quota_us":50000},
+   "access":{"read":["/input"],"write":["/out"],"execute":["/bin"]}}}
+JSON
+v1=$(sha256sum "$work/demo-v1.json" | cut -c1-64)
+export TERA_ENVIRONMENTS="$work/environments.json"
+cat > "$TERA_ENVIRONMENTS" <<JSON
+{"format_version":1,
+ "ceilings":{"cpu_quota_us":50000,"memory_bytes":67108864,"pids":32,"timeout_ms":5000,"scratch_bytes":1048576},
+ "environments":[{"name":"example","current":true,"path":"$work/demo-v1.json","sha256":"$v1"}]}
+JSON
+terra run example demo cat /input/value
+terra run --behavior "example@$v1" demo printf '%s\n' 'two words' '' -- --port
+```
+
+`example` は `current:true` の版、`example@` に続く小文字16進64桁は設定ファイルのバイト列を固定した版。更新時はベースと設定を別に用意し、同名の旧版は `current:false` として残し、新版のみ `true` にする。旧版は明示指定で使える。指定版がなければ最新版には切り替えない。結果 JSON の `environment_name` と `environment_sha256` で選択を確認する。名前は英数字で始まる ASCII 1〜64文字（以降は英数字、`.`、`_`、`-`）。同名同版の重複、同名の複数の現行版は不可。登録簿と各設定はそれぞれ最大64 KiB、登録数と各版のピンは各1〜64件、ベース探索は256項目、ファイル合計2 GiB まで。
+
+未登録、設定やファイルの不一致、必須項目の欠落、管理上限超過は起動・レポート作成前に終了値2で拒否する。`scratch_bytes` は指定時に照合する。名前付き実行では `external`・従来の合成 `service`・SRT は使わない。待受は既定拒否で、対応するシナリオと明示した隔離内の1ポートだけを許可する。ここでは従来の管理実行と同じく一時作業層で検証する。停止後の保持や再起動は後続の工程。
+
+`terra run ROOTFS … -- /command` と `terra run [OPTIONS] -- PROGRAM …` は従来どおり。後者は引き続き `TERA_MANAGED` を使う。再現試験は `python3 -B tests/vm.py environment managed`。環境を切り替えた後も旧版を選び、両方の旧構文、引数、起動前拒否、作業層の回収を確認する。
+
 ## 実行と再検査
 
 ```sh

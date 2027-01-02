@@ -56,6 +56,7 @@ const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/comman
        terra run --scenario offline-service --report NEW_REPORT -- PROGRAM [ARG ...]
        terra run --scenario offline-http --report NEW_REPORT -- PROGRAM [ARG ...]
        terra run --scenario offline-llm --report NEW_REPORT -- PROGRAM
+       terra run [OPTIONS] ENV PROGRAM [ARG ...]
        terra run [--report NEW_REPORT] [--behavior] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
        terra plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        terra verify ROOTFS --pid HOST_PID [--config FILE] [--json]
@@ -218,8 +219,10 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         ..Run::default()
     };
     #[cfg(target_os = "linux")]
+    let mut args = args.peekable();
+    #[cfg(target_os = "linux")]
     if verb == "run"
-        && matches!(
+        && (matches!(
             request.rootfs.to_str(),
             Some(
                 "--" | "--report"
@@ -230,7 +233,15 @@ fn cli(mut args: impl Iterator<Item = OsString>) -> io::Result<u8> {
                     | "--scenario"
                     | "--behavior"
             )
-        )
+        ) || (request
+            .rootfs
+            .as_os_str()
+            .as_encoded_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            && args
+                .peek()
+                .is_some_and(|a| !a.as_encoded_bytes().starts_with(b"-"))))
     {
         return scenario::managed(std::iter::once(request.rootfs.into_os_string()).chain(args));
     }

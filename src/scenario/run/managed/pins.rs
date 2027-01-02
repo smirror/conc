@@ -56,11 +56,13 @@ pub(super) fn verify(settings: &Settings, pins: &[Pin]) -> io::Result<()> {
             return Err(invalid());
         }
     }
-    let exchange = settings.config.exchange.as_ref().ok_or_else(invalid)?;
-    if !expected.contains_key(Path::new("/input/request.json"))
-        || !expected.contains_key(Path::new(exchange.required_file().ok_or_else(invalid)?))
-    {
-        return Err(invalid());
+    let exchange = settings.config.exchange.as_ref().filter(|e| e.is_post());
+    if let Some(exchange) = exchange {
+        if !expected.contains_key(Path::new("/input/request.json"))
+            || !expected.contains_key(Path::new(exchange.required_file().ok_or_else(invalid)?))
+        {
+            return Err(invalid());
+        }
     }
     for program in settings.programs.values() {
         let path = guest(program)?;
@@ -119,9 +121,14 @@ pub(super) fn verify(settings: &Settings, pins: &[Pin]) -> io::Result<()> {
             }
         }
     }
-    if !expected.is_empty() || !required.is_empty() || !exchange.valid() {
+    if !expected.is_empty() || !required.is_empty() {
         return Err(invalid());
     }
-    exchange.request(base).map_err(|_| invalid())?;
+    if let Some(exchange) = exchange {
+        if !exchange.valid() {
+            return Err(invalid());
+        }
+        exchange.request(base).map_err(|_| invalid())?;
+    }
     Ok(())
 }
