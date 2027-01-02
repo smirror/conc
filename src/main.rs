@@ -54,6 +54,7 @@ const USAGE: &str = "Usage: terra run ROOTFS [--config FILE] -- /absolute/comman
        terra run ROOTFS --config FILE --behavior NEW_FILE -- /absolute/command [ARG ...]
        terra run ROOTFS --config FILE --audit NEW_FILE -- /absolute/command [ARG ...]
        terra run --scenario offline-service --report NEW_REPORT -- PROGRAM [ARG ...]
+       terra run --scenario offline-llm --report NEW_REPORT -- PROGRAM
        terra run [--report NEW_REPORT] [--behavior] [--profile NAME] [--skip CHECK]... [--plugin SPEC] [--with-srt] -- PROGRAM [ARG ...]
        terra plan|explain ROOTFS [--config FILE] -- /absolute/command [ARG ...]
        terra verify ROOTFS --pid HOST_PID [--config FILE] [--json]

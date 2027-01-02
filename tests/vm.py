@@ -115,6 +115,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
     parser.add_argument('--srt-root', type=Path, help='trusted offline Linux SRT files for managed-srt only')
+    parser.add_argument('--llm-models', type=Path, help='trusted pinned weights for the dedicated llm VM only')
     parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
     parser.add_argument('--skip-branch-benchmark', action='store_true',
                         help='run functional branches checks without the copy/overlay benchmark')
@@ -122,9 +123,13 @@ def main():
     args = parser.parse_args()
     if ('managed-srt' in args.suites) != (args.srt_root is not None):
         parser.error('managed-srt requires --srt-root; no automatic installation')
+    if ('llm' in args.suites) != (args.llm_models is not None) or ('llm' in args.suites and args.suites != ['llm']):
+        parser.error('use llm alone with --llm-models')
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
         stage(d / 'iso', args.suites, args.upstream_defaults)
+        if args.llm_models is not None:
+            run(sys.executable, TESTS / 'inference/build.py', d / 'iso', args.llm_models, cwd=REPO)
         if args.srt_root is not None:
             stage_srt(d / 'iso', args.srt_root)
         skip = args.skip_branch_benchmark and 'branches' in args.suites

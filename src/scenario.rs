@@ -210,6 +210,18 @@ impl Case {
                 "expect.exit: 125..127 are reserved for runtime errors",
             ));
         }
+        if matches!(self.lifecycle, Some(service::Protocol::OfflineLlm))
+            && (self.command.len() != 1
+                || self.config.limits.pids != Some(1)
+                || self.config.access.as_ref().is_none_or(|a| {
+                    a.write.iter().any(|p| {
+                        !p.starts_with("/out")
+                            || p.components().any(|c| c == std::path::Component::ParentDir)
+                    })
+                }))
+        {
+            return Err(invalid("offline-llm requires a single process without arguments and writes only under /out"));
+        }
         if self.lifecycle.is_some()
             && (!self.audit
                 || !self.behavior

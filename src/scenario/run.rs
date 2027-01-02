@@ -397,9 +397,9 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     cmd.stdin(Stdio::null())
         .stdout(File::create_new(&stdout)?)
         .stderr(File::create_new(&stderr)?);
-    let mut client = if case.lifecycle.is_some() {
+    let mut client = if let Some(protocol) = case.lifecycle {
         cmd.stdin(Stdio::piped());
-        Some(supervise::Client::new(dir)?)
+        Some(supervise::Client::new(dir, protocol)?)
     } else {
         None
     };
@@ -533,6 +533,21 @@ fn run_report(
         suite.cases.iter().map(|c| c.command[0].as_str()),
         suite.cases.iter().any(|c| c.behavior),
     )?;
+    // The trusted, immutable base must contain a known tensor layout. Apply
+    // the same preflight to scenario suites and managed runs, before launch.
+    for (case, origin) in suite.cases.iter().zip(&origins) {
+        if matches!(case.lifecycle, Some(service::Protocol::OfflineLlm))
+            && !matches!(
+                origin.model_digest(),
+                Some(
+                    "cd590644d963867a2b6e5a1107f51fad663c41d79c149fbecbbb1f95fa81f49a"
+                        | "9f65a1000e17d0bc167dd6332e0ce5119a0222a3d920cead5bce413bfab2ee7b"
+                )
+            )
+        {
+            return Err(invalid("offline-llm requires a pinned model"));
+        }
+    }
     defer_signals()?;
     supervise::prepare()?;
     let out = owned.insert(new_report(base, destination)?);

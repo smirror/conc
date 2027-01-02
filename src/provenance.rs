@@ -37,6 +37,14 @@ enum Model {
 }
 
 impl Origin {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn model_digest(&self) -> Option<&str> {
+        match &self.behavior.as_ref()?.model {
+            Model::Regular { sha256 } => Some(sha256),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> bool {
         use crate::artifact::valid_digest;
         ![&self.os, &self.kernel, &self.architecture, &self.runtime]

@@ -12,6 +12,46 @@ use std::{
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Protocol {
     OfflineService,
+    OfflineLlm,
+}
+
+impl Protocol {
+    // Templates bound both live reads and saved evidence. Each # is a
+    // lowercase hex digit. Each complete prediction must be in vocabulary.
+    pub(super) fn response(self, stopped: bool) -> &'static [u8] {
+        match (self, stopped) {
+            (Self::OfflineService, false) => b"READY\nOK\n",
+            (Self::OfflineService, true) => b"READY\nOK\nSTOPPED\n",
+            (Self::OfflineLlm, false) => b"READY\nINFER\n########################\n",
+            (Self::OfflineLlm, true) => b"READY\nINFER\n########################\nSTOPPED\n",
+        }
+    }
+}
+
+pub(super) fn valid_prefix(expected: &[u8], actual: &[u8]) -> bool {
+    let mut id = 0u32;
+    let mut digits = 0;
+    actual.len() <= expected.len()
+        && expected.iter().zip(actual).all(|(&want, &byte)| {
+            if want != b'#' {
+                return byte == want;
+            }
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => return false,
+            };
+            id = (id << 4) | u32::from(digit);
+            digits += 1;
+            if digits == 8 {
+                if id >= 32000 {
+                    return false;
+                }
+                id = 0;
+                digits = 0;
+            }
+            true
+        })
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -26,7 +66,9 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    fn consistent(&self, output: &[u8], exit_ok: bool) -> bool {
+    fn consistent(&self, protocol: Protocol, output: &[u8], exit_ok: bool) -> bool {
+        let response = protocol.response(false);
+        let final_output = protocol.response(true);
         let stages = [
             self.ready,
             self.requested,
@@ -37,21 +79,27 @@ impl Receipt {
         ];
         !stages.windows(2).any(|pair| !pair[0] && pair[1])
             && (!self.ready || output.starts_with(b"READY\n"))
-            && (!self.response_valid || output.starts_with(b"READY\nOK\n"))
-            && (!self.stopped || (exit_ok && output == b"READY\nOK\nSTOPPED\n"))
+            && (!self.response_valid
+                || output
+                    .get(..response.len())
+                    .is_some_and(|s| valid_prefix(response, s)))
+            && (!self.stopped
+                || (exit_ok
+                    && output.len() == final_output.len()
+                    && valid_prefix(final_output, output)))
     }
 }
 
 pub(super) fn verify(dir: &Path, result: &Value, protocol: Option<Protocol>) -> io::Result<bool> {
     match (protocol, result.get("service")) {
         (None, None) => Ok(true),
-        (Some(Protocol::OfflineService), Some(saved)) => {
+        (Some(protocol), Some(saved)) => {
             let receipt: Receipt = serde_json::from_value(saved.clone())?;
             let mut output = Vec::new();
             crate::artifact::input(&dir.join("stdout"))?
                 .take(64)
                 .read_to_end(&mut output)?;
-            if !receipt.consistent(&output, result["exit"] == 0) {
+            if !receipt.consistent(protocol, &output, result["exit"] == 0) {
                 return Err(invalid("contradictory service evidence"));
             }
             Ok(receipt.stopped)
@@ -71,9 +119,26 @@ fn receipt_cannot_skip_wait_or_claim_a_different_response() {
         stopped: true,
     };
     let transcript = b"READY\nOK\nSTOPPED\n";
-    assert!(receipt.consistent(transcript, true));
-    assert!(!receipt.consistent(transcript, false));
-    assert!(!receipt.consistent(b"READY\nERROR\nSTOPPED\n", true));
+    let service = Protocol::OfflineService;
+    assert!(receipt.consistent(service, transcript, true));
+    assert!(!receipt.consistent(service, transcript, false));
+    assert!(!receipt.consistent(service, b"READY\nERROR\nSTOPPED\n", true));
+    assert!(!receipt.consistent(Protocol::OfflineLlm, transcript, true));
     receipt.waited = false;
-    assert!(!receipt.consistent(transcript, true));
+    assert!(!receipt.consistent(service, transcript, true));
+}
+
+#[test]
+fn inference_requires_three_in_range_predictions() {
+    let expected = Protocol::OfflineLlm.response(false);
+    let example = b"READY\nINFER\n0000000000007cff00000002\n";
+    assert_eq!(expected.len(), example.len());
+    for end in 0..=example.len() {
+        assert!(valid_prefix(expected, &example[..end]));
+    }
+    for bad in [b"00007d00", b"ffffffff", b"0000abcd", b"0000000G"] {
+        let mut bytes = *example;
+        bytes[28..36].copy_from_slice(bad);
+        assert!(!valid_prefix(expected, &bytes));
+    }
 }
