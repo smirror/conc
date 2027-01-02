@@ -57,7 +57,11 @@ pub(super) fn load(
                 let execution;
                 let stop = if case["termination"].is_null() {
                     execution = store::load::<Value>(&dir.join("execution.json"))?;
-                    crate::scenario::verify_stop(&execution, u8::deserialize(&result["exit"])?)?;
+                    crate::scenario::verify_stop(
+                        case,
+                        &execution,
+                        u8::deserialize(&result["exit"])?,
+                    )?;
                     &execution
                 } else {
                     &result["termination"]

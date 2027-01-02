@@ -69,12 +69,28 @@ struct Observation {
     oom_kill: Option<u64>,
     injected: bool,
     timed_out: bool,
-    #[serde(default, rename = "http")]
-    _http: Option<service::Receipt>,
 }
 
-pub(crate) fn verify_stop(evidence: &serde_json::Value, exit: u8) -> io::Result<()> {
-    if Observation::verified(evidence, exit)?.injected {
+pub(crate) fn verify_stop(
+    case: &serde_json::Value,
+    evidence: &serde_json::Value,
+    exit: u8,
+) -> io::Result<()> {
+    // Ordinary and injected stops retain their original closed schema.
+    // Only the HTTP lifecycle carries an additional supervisor receipt.
+    let mut ordinary;
+    let stop = if case["lifecycle"] == "offline-http" {
+        ordinary = evidence.clone();
+        let receipt = ordinary
+            .as_object_mut()
+            .and_then(|fields| fields.remove("http"))
+            .ok_or_else(|| invalid("missing HTTP receipt"))?;
+        service::Receipt::deserialize(receipt)?;
+        &ordinary
+    } else {
+        evidence
+    };
+    if Observation::verified(stop, exit)?.injected {
         return Err(invalid("unexpected injection on an ordinary command"));
     }
     Ok(())
@@ -96,6 +112,25 @@ impl Observation {
         }
         Ok(observed)
     }
+}
+
+#[test]
+fn stop_readback_requires_the_selected_transport() {
+    use serde_json::json;
+    let mut stop = json!({"signal":9,"injected":false,"timed_out":false,"oom_kill":0});
+    let http = json!({"lifecycle":"offline-http"});
+    assert!(verify_stop(&http, &stop, 137).is_err());
+    stop["http"] = json!(service::Receipt::default());
+    assert!(verify_stop(&http, &stop, 137).is_ok());
+    for case in [
+        json!({}),
+        json!({"lifecycle":"offline-service"}),
+        json!({"lifecycle":"offline-llm"}),
+    ] {
+        assert!(verify_stop(&case, &stop, 137).is_err());
+    }
+    stop["injected"] = true.into();
+    assert!(Termination::Kill { after_ms: 1 }.fired(&stop, 137).is_err());
 }
 
 impl Termination {

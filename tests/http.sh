@@ -119,6 +119,13 @@ run_case() {
         return
     fi
     grep -q '"client_role":"test_client"' "$out"
+    case $phase in
+        wrong-port|wrong-response|timeout|descendant)
+            rc=0
+            "$terra" check "$report" --profile lifecycle > "$work/recheck" || rc=$?
+            [ "$rc" = 1 ]
+            grep -q '"status":"FAIL"' "$work/recheck" ;;
+    esac
     sed -n 's/.*"service":{\([^{}]*\)}.*/\1,/p' "$out" > "$work/fields"
     bind='"kind":"network" "actor":1 "action":"bind" "family":"ipv4" "protocol":"tcp" "address":"127.0.0.1"'
     case $phase in
@@ -161,8 +168,7 @@ run_case() {
             rc=0
             "$terra" check "$report" --profile strict > "$work/strict" || rc=$?
             [ "$rc" = 1 ]
-            grep -q '"check":"exit-zero"' "$work/strict"
-            grep -q '"status":"FAIL"' "$work/strict"
+            sed 's/\[{[^]]*}\]/[]/g' "$work/strict" | tr '}' '\n' | grep '"check":"exit-zero"' | grep -q '"status":"FAIL"'
             clean ;;
     esac
 }

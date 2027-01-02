@@ -123,7 +123,8 @@ impl<'a> Client<'a> {
                 if !self.receipt.response_valid {
                     return Ok(true);
                 }
-                self.hold = Some(now + Duration::from_millis(80));
+                // A delayed final read or validation must not consume the hold.
+                self.hold = Some(hold_deadline());
             }
             Ok(n) if self.reply.len() + n <= MAX => self.reply.extend_from_slice(&buf[..n]),
             Ok(_) => return Ok(true),
@@ -132,6 +133,16 @@ impl<'a> Client<'a> {
         }
         Ok(false)
     }
+}
+
+fn hold_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(80)
+}
+
+#[test]
+fn hold_does_not_include_time_spent_reading() {
+    let validated = Instant::now();
+    assert!(hold_deadline().duration_since(validated) >= Duration::from_millis(80));
 }
 
 #[test]

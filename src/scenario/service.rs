@@ -103,29 +103,7 @@ pub(super) fn verify(dir: &Path, result: &Value, protocol: Option<Protocol>) -> 
             // The supervisor, not the workload, supplies the HTTP receipt.
             // Verify the stop against the wait result, not just exit 137.
             let stop: Value = crate::artifact::read_json(&dir.join("execution.json"))?;
-            let r: Receipt = serde_json::from_value(saved.clone())?;
-            let stages = [
-                r.ready,
-                r.requested,
-                r.response_valid,
-                r.waited,
-                r.stop_sent,
-                r.stopped,
-            ];
-            if stop["http"] != *saved
-                || serde_json::to_value(&r)? != *saved
-                || stages.windows(2).any(|pair| !pair[0] && pair[1])
-                || r.waited != r.descendants.is_some()
-                || (r.stopped
-                    && (result["exit"] != 137
-                        || stop["signal"] != 9
-                        || stop["timed_out"] != false
-                        || stop["injected"] != false
-                        || stop["oom_kill"] != 0))
-            {
-                return Err(invalid("contradictory HTTP evidence"));
-            }
-            Ok(r.stopped && r.descendants == Some(false))
+            verify_http(saved, &stop, &result["exit"])
         }
         (Some(protocol), Some(saved)) => {
             let receipt: Receipt = serde_json::from_value(saved.clone())?;
@@ -140,6 +118,54 @@ pub(super) fn verify(dir: &Path, result: &Value, protocol: Option<Protocol>) -> 
         }
         _ => Err(invalid("unexpected or missing service evidence")),
     }
+}
+
+fn verify_http(saved: &Value, stop: &Value, exit: &Value) -> io::Result<bool> {
+    let r: Receipt = serde_json::from_value(saved.clone())?;
+    let stages = [
+        r.ready,
+        r.requested,
+        r.response_valid,
+        r.waited,
+        r.stop_sent,
+        r.stopped,
+    ];
+    if stop["http"] != *saved
+        || serde_json::to_value(&r)? != *saved
+        || stages.windows(2).any(|pair| !pair[0] && pair[1])
+        || r.waited != r.descendants.is_some()
+        || (r.stopped
+            && (*exit != 137
+                || stop["signal"] != 9
+                || stop["timed_out"] != false
+                || stop["injected"] != false
+                || stop["oom_kill"] != 0))
+    {
+        return Err(invalid("contradictory HTTP evidence"));
+    }
+    Ok(r.stopped && r.descendants == Some(false))
+}
+
+#[test]
+fn http_requires_a_confirmed_stop_after_the_exchange() {
+    use serde_json::json;
+    let receipt = json!({"ready":true,"requested":true,"response_valid":true,"waited":true,
+        "stop_sent":true,"stopped":true,"descendants":false});
+    let stop = json!({"http":receipt,"signal":9,"timed_out":false,"injected":false,"oom_kill":0});
+    assert!(verify_http(&receipt, &stop, &json!(137)).unwrap());
+    for (key, value) in [
+        ("signal", json!(null)),
+        ("oom_kill", json!(1)),
+        ("timed_out", json!(true)),
+    ] {
+        let mut bad = stop.clone();
+        bad[key] = value;
+        assert!(verify_http(&receipt, &bad, &json!(137)).is_err());
+    }
+    let mut bad = stop;
+    bad["http"]["requested"] = false.into();
+    assert!(verify_http(&receipt, &bad, &json!(137)).is_err());
+    assert!(verify_http(&bad["http"], &bad, &json!(137)).is_err());
 }
 
 #[test]
