@@ -394,9 +394,21 @@ fn execute(work: &Path, dir: &Path, case: &Case, replay: Option<&Path>) -> io::R
     }
     let stdout = dir.join("stdout");
     let stderr = dir.join("stderr");
+    // A JSON service may echo the request or response to either stream.
+    // Keep the sealed artifact layout but never spool those streams to disk.
+    let capture = |path: &Path| -> io::Result<Stdio> {
+        let file = File::create_new(path)?;
+        Ok(
+            if case.config.exchange.as_ref().is_some_and(|e| e.is_post()) {
+                Stdio::null()
+            } else {
+                file.into()
+            },
+        )
+    };
     cmd.stdin(Stdio::null())
-        .stdout(File::create_new(&stdout)?)
-        .stderr(File::create_new(&stderr)?);
+        .stdout(capture(&stdout)?)
+        .stderr(capture(&stderr)?);
     // The socket client runs inside the launch supervisor's private netns.
     let mut client = if let Some(service::Transport::Stdio(protocol)) =
         case.lifecycle.map(service::Protocol::transport)

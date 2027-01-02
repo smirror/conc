@@ -1,5 +1,6 @@
 //! Resident scenarios select the exchange, required input and stop method.
 //! The runtime owns deadlines, isolation, observation, signalling and recovery.
+mod assertions;
 pub(crate) mod http;
 mod stdio;
 use super::invalid;
@@ -95,9 +96,14 @@ impl Protocol {
     }
 }
 
-pub(crate) fn required_open(case: &Value) -> Option<&'static [u8]> {
+pub(crate) fn required_open(case: &Value) -> Option<&[u8]> {
     let protocol = Protocol::deserialize(&case["lifecycle"]).ok()?;
-    protocol.requires_input().then_some(b"/input/model.bin")
+    if protocol.requires_input() {
+        return Some(b"/input/model.bin");
+    }
+    case["config"]["exchange"]["require_open"]
+        .as_str()
+        .map(str::as_bytes)
 }
 
 #[derive(Default, Serialize, Deserialize)]

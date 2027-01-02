@@ -113,6 +113,9 @@ def stage(root, suites, upstream):
     stage_executables(root, result.stdout.splitlines())
     for suite in suites:
         shutil.copy(TESTS / f'{suite}.sh', root / 'tests')
+    if 'gguf' in suites:
+        run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',
+            REPO / 'fixtures/resident_control.rs', '-o', root / 'control')
     if {'stream', 'replay'}.intersection(suites):
         shutil.copy(TESTS / 'stop-supervisor.inc', root / 'tests')
     if 'activity' in suites:
@@ -171,6 +174,8 @@ def main():
     parser.add_argument('--upstream-defaults', action='store_true', help='use the upstream runtime-tools bundle defaults instead of the BusyBox profile')
     parser.add_argument('--srt-root', type=Path, help='trusted offline Linux SRT files for managed-srt only')
     parser.add_argument('--llm-models', type=Path, help='trusted pinned weights for the dedicated llm VM only')
+    parser.add_argument('--gguf-inputs', type=Path, nargs=2, metavar=('PACKAGES', 'MODELS'),
+                        help='trusted local package and GGUF directories for the gguf VM only')
     parser.add_argument('--kernel', default='/Applications/Docker.app/Contents/Resources/linuxkit/kernel')
     parser.add_argument('--skip-branch-benchmark', action='store_true',
                         help='run functional branches checks without the copy/overlay benchmark')
@@ -180,9 +185,13 @@ def main():
         parser.error('managed-srt requires --srt-root; no automatic installation')
     if ('llm' in args.suites) != (args.llm_models is not None) or ('llm' in args.suites and args.suites != ['llm']):
         parser.error('use llm alone with --llm-models')
+    if ('gguf' in args.suites) != (args.gguf_inputs is not None) or ('gguf' in args.suites and args.suites != ['gguf']):
+        parser.error('use gguf alone with --gguf-inputs PACKAGES MODELS')
     with tempfile.TemporaryDirectory(prefix='conc-vm-') as tmp:
         d = Path(tmp)
         stage(d / 'iso', args.suites, args.upstream_defaults)
+        if args.gguf_inputs is not None:
+            run(sys.executable, '-B', TESTS / 'gguf/stage.py', d / 'iso', *args.gguf_inputs, cwd=REPO)
         if args.llm_models is not None:
             run(sys.executable, TESTS / 'inference/build.py', d / 'iso', args.llm_models, cwd=REPO)
         if args.srt_root is not None:

@@ -126,6 +126,49 @@ fn configuration_errors_are_not_runtime_failures() {
 }
 
 #[test]
+fn standalone_http_specs_cannot_register_a_post() {
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!("tera-http-spec-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let tmp = Scratch(root);
+    let file = tmp.0.join("suite.json");
+    let spec = file.to_str().unwrap();
+    let mut suite = json!({"count":1,"parallel":1,"cases":[{
+        "command":["/bin/service"], "expect":{"exit":137}, "lifecycle":"offline-http",
+        "monitor":true, "audit":true, "behavior":true,
+        "config":{"timeout_ms":2000,"limits":{"memory_bytes":67108864,"pids":12,"cpu_quota_us":100000},
+            "access":{"read":["/input"],"execute":["/bin"],"listen":18084},
+            "exchange":{"path":"/result","response_sha256":"0".repeat(64)}}
+    }]});
+    std::fs::write(&file, suite.to_string()).unwrap();
+    let get = terra(&["scenario", "check", spec]);
+    assert!(get.status.success(), "{get:?}");
+    suite["cases"][0]["config"]["exchange"] = json!({
+        "path":"/query", "ready_path":"/ready", "require_open":"/input/data",
+        "post_sha256":"0".repeat(64), "assertions":[{"kind":"nonempty","field":"result"}]
+    });
+    std::fs::write(&file, suite.to_string()).unwrap();
+    let mut results = vec![terra(&["scenario", "check", spec])];
+    if cfg!(target_os = "linux") {
+        results.push(terra(&[
+            "scenario",
+            "test",
+            tmp.0.to_str().unwrap(),
+            spec,
+            spec,
+        ]));
+    }
+    for result in results {
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("POST requires a managed input manifest"),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn check_only_validates_spec() {
     use serde_json::{json, Value};
     use std::fs;

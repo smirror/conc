@@ -685,6 +685,13 @@ impl Suite {
             }
             case.validate()
                 .map_err(|e| invalid(&format!("cases[{i}].{e}")))?;
+            // Standalone specs cannot supply the operator's file manifest.
+            // This restriction is shared by check and test, not saved readers.
+            if case.config.exchange.as_ref().is_some_and(|e| e.is_post()) {
+                return Err(invalid(&format!(
+                    "cases[{i}].POST requires a managed input manifest"
+                )));
+            }
         }
         Ok(suite)
     }

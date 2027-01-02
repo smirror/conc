@@ -1,0 +1,156 @@
+{
+  "common": {
+    "libcrypto3-3.5.10-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libcrypto3-3.5.10-r0.apk",
+      "size": 2288432,
+      "sha256": "172bdb52009b6a31aa341ded41618a9c57bbceab1ecbebe8b37b499bdf37a136",
+      "license": "Apache-2.0",
+      "commit": "50ad5d792191f346db948d0ca6614c561e3d3b4b",
+      "files": [
+        "usr/lib/libcrypto.so.3"
+      ]
+    },
+    "libgcc-16.2.0-r2.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libgcc-16.2.0-r2.apk",
+      "size": 66334,
+      "sha256": "39a2c34fd37af2703ded09a468bb79dd80aed90510d50231db2f636a707616bf",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "commit": "7d42a70b0b61e50aa2e418aee9469b2c32bf177c",
+      "files": [
+        "usr/lib/libgcc_s.so.1"
+      ]
+    },
+    "libgomp-16.2.0-r2.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libgomp-16.2.0-r2.apk",
+      "size": 153379,
+      "sha256": "53d406caffbe772b2f740b82762343de9583f3ee8b0688409f0311581286825a",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "commit": "7d42a70b0b61e50aa2e418aee9469b2c32bf177c",
+      "files": [
+        "usr/lib/libgomp.so.1.0.0"
+      ]
+    },
+    "libssl3-3.5.10-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libssl3-3.5.10-r0.apk",
+      "size": 374395,
+      "sha256": "0fa42f6ef3d9e9a8c2ce248dc7a781d0bfd8eadd0619b1342e55c629739d0753",
+      "license": "Apache-2.0",
+      "commit": "50ad5d792191f346db948d0ca6614c561e3d3b4b",
+      "files": [
+        "usr/lib/libssl.so.3"
+      ]
+    },
+    "libstdc++-16.2.0-r2.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/libstdc++-16.2.0-r2.apk",
+      "size": 991820,
+      "sha256": "be412dce7c108cefbd66b7d7af6092bcd2a6e394b988437b2cf3d19202fc07c9",
+      "license": "GPL-2.0-or-later AND LGPL-2.1-or-later",
+      "commit": "7d42a70b0b61e50aa2e418aee9469b2c32bf177c",
+      "files": [
+        "usr/lib/libstdc++.so.6.0.36"
+      ]
+    },
+    "musl-1.2.6-r9.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/main/aarch64/musl-1.2.6-r9.apk",
+      "size": 417716,
+      "sha256": "fe6646d4cb53add3afecf45a589c3683b57fc224eaa9e08698386b9ceb610954",
+      "license": "MIT",
+      "commit": "ccb458ad8ef022e1cd50118b528a0ead77cab79e",
+      "files": [
+        "lib/ld-musl-aarch64.so.1"
+      ]
+    }
+  },
+  "a": {
+    "llama-server-0.0.9564-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/community/aarch64/llama-server-0.0.9564-r0.apk",
+      "size": 7104,
+      "sha256": "6d88daf5278cacdbbb5ae1a8a3114b8c2d76d497b08b613e628fea5859c29f9f",
+      "license": "MIT",
+      "commit": "53390bedffeef221c4fe4e8a80a7306379b086f9",
+      "files": [
+        "usr/bin/llama-server"
+      ]
+    },
+    "llama.cpp-0.0.9564-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/community/aarch64/llama.cpp-0.0.9564-r0.apk",
+      "size": 5086225,
+      "sha256": "3248a11f92feea5025f0f3641640f5ed4ed0ab4286700023d94891c555709141",
+      "license": "MIT",
+      "commit": "53390bedffeef221c4fe4e8a80a7306379b086f9",
+      "files": [
+        "usr/lib/libllama-server-impl.so"
+      ]
+    },
+    "llama.cpp-cpu-0.0.9564-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/community/aarch64/llama.cpp-cpu-0.0.9564-r0.apk",
+      "size": 3099048,
+      "sha256": "b89920d7bd37b6a497b0ad155c58aab67c0144aae69c05958ce7cc0bef9531f8",
+      "license": "MIT",
+      "commit": "53390bedffeef221c4fe4e8a80a7306379b086f9",
+      "files": [
+        "usr/lib/llama.cpp/libggml-cpu-armv8.0_1.so"
+      ]
+    },
+    "llama.cpp-libs-0.0.9564-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/community/aarch64/llama.cpp-libs-0.0.9564-r0.apk",
+      "size": 3817849,
+      "sha256": "92590c714b84632ac977126cd206f36f12ef3578cf7ea59ce2d80de7ddbd020c",
+      "license": "MIT",
+      "commit": "53390bedffeef221c4fe4e8a80a7306379b086f9",
+      "files": [
+        "usr/lib/libllama-common.so.0.0.9564",
+        "usr/lib/llama.cpp/libggml-base.so.0.14.0",
+        "usr/lib/llama.cpp/libggml.so.0.14.0",
+        "usr/lib/llama.cpp/libllama.so.0.0.9564",
+        "usr/lib/llama.cpp/libmtmd.so.0.0.9564"
+      ]
+    }
+  },
+  "b": {
+    "libggml-1.3.0-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/community/aarch64/libggml-1.3.0-r0.apk",
+      "size": 526931,
+      "sha256": "40d8c16ff106ab7d4e4aa523fa0ecd321fb7a338ce255b2cc2479c16405df303",
+      "license": "MIT",
+      "commit": "6e95d6bd42cc708ab8c78fb72f2dcad812285805",
+      "files": [
+        "usr/lib/libggml-base.so.1.3.0",
+        "usr/lib/libggml.so.1.3.0"
+      ]
+    },
+    "libggml-cpu-1.3.0-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/community/aarch64/libggml-cpu-1.3.0-r0.apk",
+      "size": 3445395,
+      "sha256": "b5d6de9bd066283176eac47ba81de1280a3458cc757f3a9f5a1792732ce5112b",
+      "license": "MIT",
+      "commit": "6e95d6bd42cc708ab8c78fb72f2dcad812285805",
+      "files": [
+        "usr/lib/libggml-cpu-armv8.0_1.so"
+      ]
+    },
+    "llama-server-1.2.0-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/community/aarch64/llama-server-1.2.0-r0.apk",
+      "size": 7134,
+      "sha256": "ab733b4f8572ab12b98293587727801df3ed27aea7ba6ca2754801e1bc3a434c",
+      "license": "MIT",
+      "commit": "fb32d5baa04330d316a2b5ca723c651e92c3fc5a",
+      "files": [
+        "usr/bin/llama-server"
+      ]
+    },
+    "llama.cpp-libs-1.2.0-r0.apk": {
+      "url": "https://dl-cdn.alpinelinux.org/alpine/edge/community/aarch64/llama.cpp-libs-1.2.0-r0.apk",
+      "size": 10829414,
+      "sha256": "8eb1ffcca32df82109b34c581658384984c9538242aed260b549eb5613d45036",
+      "license": "MIT",
+      "commit": "fb32d5baa04330d316a2b5ca723c651e92c3fc5a",
+      "files": [
+        "usr/lib/libllama-common.so.1.2.0",
+        "usr/lib/libllama-server-impl.so",
+        "usr/lib/llama.cpp/libllama.so.1.2.0",
+        "usr/lib/llama.cpp/libmtmd.so.1.2.0"
+      ]
+    }
+  }
+}
