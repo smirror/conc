@@ -285,6 +285,32 @@ rmdir "$base/cache"
 # Even the configured executable and managed settings are unavailable offline.
 mv "$base" "$work/offline"
 mv "$TERA_MANAGED" "$work/offline-settings"
+saved_check() (
+    report=$reports/$1
+    expected=$2 status=$3
+    shift 3
+    for profile in standard strict lifecycle; do
+        snapshot > "$work/before"
+        code=0
+        "$terra" check "$report" --profile "$profile" "$@" > "$view" 2>> "$work/err" || code=$?
+        snapshot > "$work/after"
+        cmp "$work/before" "$work/after"
+        [ "$code" = "$expected" ]
+        # Strip nested checks and findings before matching the overall verdict.
+        awk '{sub(/^\{/, ""); sub(/\}$/, ""); while (gsub(/\{[^{}]*\}/, "")) {} print}' "$view" |
+            grep -q "\"status\":\"$status\""
+    done
+)
+saved_check baseline 0 PASS
+saved_check legacy 0 PASS
+saved_check partial 1 UNKNOWN
+saved_check loss 1 UNKNOWN
+id=$(sed -n 's/.*"run_id":"\([0-9a-f]*\)".*/\1/p' "$reports/partial/run.json")
+cat > "$work/srt" <<JSON
+{"format_version":1,"source":"srt","run_id":"$id","records":[
+ {"ordinal":1,"source":"srt","run_id":"$id","trial_id":"0001","event":{"line":"denied","timestamp":1}}]}
+JSON
+saved_check partial 1 FAIL --srt "$work/srt"
 compare_behavior first again 0 same
 compare_behavior persistent persistent 1 persistent_violation
 compare_behavior "$ten" "$eleven" 1 regression

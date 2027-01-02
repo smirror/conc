@@ -1,7 +1,7 @@
 //! An independently versioned companion to scenario reports. Never print a
 //! stored JSON object directly. Expose only validated, typed projections.
 mod activity;
-pub(crate) use activity::activity;
+pub(crate) use activity::{activity, Observation};
 mod model;
 mod roles;
 mod store;
@@ -124,7 +124,7 @@ impl Header {
 // A legacy summary can prove its own verdict, not journal identity or cleanup.
 fn legacy(
     root: &Path,
-    collect: &mut impl FnMut(&str, Option<crate::behavior::Report>, &Value),
+    collect: &mut impl FnMut(&str, &Value, Option<crate::behavior::Report>, &Value),
 ) -> io::Result<View> {
     let mut rows = Vec::new();
     for (index, (case, result)) in crate::compare::journal_trials(root)?
@@ -140,7 +140,7 @@ fn legacy(
         {
             return Err(invalid());
         }
-        collect(&id, None, &result);
+        collect(&id, &case, None, &result);
         rows.extend(events(&dir, None, index, &case, &result, Outcome::Unknown)?);
     }
     Ok(View {
@@ -152,7 +152,7 @@ fn legacy(
 }
 
 fn read(root: &Path) -> io::Result<View> {
-    read_with_activity(root, |_, _, _| {})
+    read_with_activity(root, |_, _, _, _| {})
 }
 
 // Hash exactly the input consumed by serde, including trailing whitespace.
@@ -176,7 +176,7 @@ fn sealed_result<T: serde::de::DeserializeOwned>(path: &Path, expected: &str) ->
 
 fn read_with_activity(
     root: &Path,
-    mut collect: impl FnMut(&str, Option<crate::behavior::Report>, &Value),
+    mut collect: impl FnMut(&str, &Value, Option<crate::behavior::Report>, &Value),
 ) -> io::Result<View> {
     if !root.symlink_metadata()?.is_dir() {
         return Err(invalid());
@@ -307,7 +307,7 @@ fn read_with_activity(
         if hash != receipt.behavior_sha256 {
             return Err(invalid());
         }
-        collect(&receipt.trial_id, report, &result);
+        collect(&receipt.trial_id, &case, report, &result);
         rows.extend(expected);
     }
     Ok(View {
@@ -318,14 +318,31 @@ fn read_with_activity(
     })
 }
 
-// Only the same verified, allowlisted projection as `inspect` can reach a
-// checker. Do not give it the report tree or deserialize a second wire format.
-pub(crate) fn evidence(root: &Path) -> io::Result<Value> {
-    serde_json::to_value(read(root).map_err(|_| invalid())?).map_err(|_| invalid())
+// Keep the allowlisted inspect view separate from the internal requirements.
+// Both come from one verified read; plugins never see the activity stream.
+pub(crate) struct Evidence {
+    pub view: Value,
+    pub observations: Vec<Observation>,
+}
+
+pub(crate) fn evidence(root: &Path) -> io::Result<Evidence> {
+    let mut observations = Vec::new();
+    let view = read_with_activity(root, |id, case, report, result| {
+        if case["behavior"] == true {
+            observations.push(Observation::new(id, case, report.as_ref(), result));
+        }
+    })
+    .map_err(|_| invalid())?;
+    Ok(Evidence {
+        view: serde_json::to_value(view).map_err(|_| invalid())?,
+        observations,
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use evidence as test_view;
+pub(crate) fn test_view(root: &Path) -> io::Result<Value> {
+    Ok(evidence(root)?.view)
+}
 
 pub(crate) fn cli(root: &Path, jsonl: bool) -> io::Result<u8> {
     // Validate the whole report before emitting even the first JSONL line.

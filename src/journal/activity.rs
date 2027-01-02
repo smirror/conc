@@ -1,7 +1,7 @@
 //! Only typed, validated reports may cross the activity projection boundary.
 mod delta;
 use super::{invalid, present, read_with_activity, store};
-use crate::behavior::{Action, Basis, Event, Family, Protocol, Report, ResultKind};
+use crate::behavior::{Action, Basis, Event, Family, FileAction, Protocol, Report, ResultKind};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -182,26 +182,83 @@ fn verify_network(config: &Value, event: &Event) -> io::Result<()> {
     Ok(())
 }
 
+fn coverage(report: Option<&Report>, result: &Value) -> (&'static str, Option<Vec<Value>>) {
+    let Some(report) = report else {
+        return ("unknown", None);
+    };
+    let changes = if report.version() == 2
+        && result.get("inspection_error").is_none()
+        && result.get("trial_error").is_none()
+    {
+        delta::project(result)
+    } else {
+        None
+    };
+    let complete = report.complete() && (report.version() == 1 || changes.is_some());
+    (if complete { "complete" } else { "partial" }, changes)
+}
+
+pub(crate) struct Observation {
+    pub trial_id: String,
+    pub coverage: &'static str,
+    pub model_open: Option<bool>,
+    pub service: Option<Value>,
+}
+
+impl Observation {
+    pub(super) fn new(id: &str, case: &Value, report: Option<&Report>, result: &Value) -> Self {
+        let model_open = (case["lifecycle"] == "offline-llm").then(|| {
+            let model_id = crate::artifact::hex(&Sha256::digest(b"/input/model.bin"));
+            report.is_some_and(|r| {
+                r.events.iter().any(|e| {
+                    matches!(e, Event::File {
+                        actor: 1, action: FileAction::Read,
+                        path_id: Some(path), outcome: ResultKind::Ok,
+                    } if *path == model_id)
+                })
+            })
+        });
+        Self {
+            trial_id: id.to_owned(),
+            coverage: coverage(report, result).0,
+            model_open,
+            service: (!case["lifecycle"].is_null()).then(|| result["service"].clone()),
+        }
+    }
+}
+
+#[test]
+fn model_open_requires_the_registered_input_and_target() {
+    let case = json!({"lifecycle":"offline-llm"});
+    let id = crate::artifact::hex(&Sha256::digest(b"/input/model.bin"));
+    let mut report: Report = serde_json::from_value(json!({"format_version":1,
+        "events":[],"gaps":[]}))
+    .unwrap();
+    for (actor, path, outcome, expected) in [
+        (2, &id, ResultKind::Ok, false),
+        (1, &id, ResultKind::Denied, false),
+        (1, &"0".repeat(64), ResultKind::Ok, false),
+        (1, &id, ResultKind::Ok, true),
+    ] {
+        report.events = vec![Event::File {
+            actor,
+            action: FileAction::Read,
+            path_id: Some(path.clone()),
+            outcome,
+        }];
+        let obs = Observation::new("0001", &case, Some(&report), &Value::Null);
+        assert_eq!(obs.model_open, Some(expected));
+    }
+}
+
 pub(crate) fn activity(root: &Path) -> io::Result<Value> {
     let mut trials = Vec::new();
     let mut complete = true;
-    let view = read_with_activity(root, |trial_id, behavior, result| {
+    let view = read_with_activity(root, |trial_id, _, behavior, result| {
         let v2 = behavior
             .as_ref()
             .is_some_and(|report| report.version() == 2);
-        let final_changes = if v2
-            && result.get("inspection_error").is_none()
-            && result.get("trial_error").is_none()
-        {
-            delta::project(result)
-        } else {
-            None
-        };
-        let coverage = match &behavior {
-            Some(report) if report.complete() && (!v2 || final_changes.is_some()) => "complete",
-            Some(_) => "partial",
-            None => "unknown",
-        };
+        let (coverage, final_changes) = coverage(behavior.as_ref(), result);
         complete &= coverage == "complete";
         let mut trial = json!({
             "trial_id": trial_id, "coverage": coverage, "behavior": behavior,

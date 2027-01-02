@@ -12,13 +12,15 @@ terra check report --profile strict --skip samples --skip exit-zero
 
 全プロファイルで `complete`（記録の完結）、`execution`（`execute`）、`cleanup`（`cleanup`）は必須。括弧内の英字はジャーナルの `stage` を示す。
 
+`--behavior`、ケースの `"behavior":true`、または `offline-*` シナリオで観測を要求した試行があれば、`behavior` も必須になる。`findings` に含めるのはその試行だけで、同じレポート内でも観測を要求していない試行は対象外。`standard`・`strict`・`lifecycle` のいずれでも、実行時と同じ[観測の合格条件](behavior.md#観測の合格条件)を適用し、`--skip behavior` は指定できない。
+
 | `--profile` | 必須項目に加える検査 |
 | --- | --- |
 | `lifecycle` | なし |
 | `standard`（既定） | `expectations`（`check`） |
 | `strict` | `expectations` に加え、`audit`（`enforce`）、`samples`（`observe`）、`exit-zero`（`stop` の終了値が 0） |
 
-`--skip` で除外できるのは、選んだプロファイルの追加項目だけ。除外した項目は `excluded` と `checks` に残り、判定は `SKIPPED`、理由は `explicit_exclusion` になる。必須項目、対象外の名前、同じ名前の重複指定は受け付けない。
+`--skip` で除外できるのは、選んだプロファイルの追加項目だけ。`strict` の `samples` は従来どおり `observe` 段階の検査で、除外しても `behavior` の合格条件は変わらない。除外した項目は `excluded` と `checks` に残り、判定は `SKIPPED`、理由は `explicit_exclusion` になる。必須項目、対象外の名前、同じ名前の重複指定は受け付けない。
 
 各段階の `findings` は試行 ID とイベント番号ごとに残る。`ok` は原則 `PASS`、`failed`・`blocked`・`timeout`・`killed` は `FAIL`。`error` は `ERROR` だが、後片付けでは `FAIL` とする。記録が未完なら `complete` は `UNKNOWN`。該当イベントがない場合や、`exit-zero` で終了値を確認できない場合も `UNKNOWN` になる。
 

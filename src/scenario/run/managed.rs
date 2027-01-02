@@ -292,11 +292,12 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
         result["subject"] = "srt_preflight".into();
         result["target_started"] = false.into();
     }
-    let Ok(view) = journal::evidence(&root) else {
+    let Ok(evidence) = journal::evidence(&root) else {
         result["error"] = "unverified_report".into();
         println!("{result}");
         return Ok(1);
     };
+    let view = &evidence.view;
     result["run_id"] = view["run_id"].clone();
     result["complete"] = view["complete"].clone();
     if view["events"].as_array().is_some_and(|events| {
@@ -324,7 +325,7 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     } else {
         // Do not start a new checker supervisor while recovery is pending.
         if result.get("recovery_required").is_none() {
-            let policy = check::evaluate(&root, &view, &request.checks)?;
+            let policy = check::evaluate(&root, &evidence, &request.checks)?;
             result["status"] = match run {
                 Ok((_, true)) => policy["status"].clone(),
                 Ok((_, false)) => "FAIL".into(),
@@ -332,40 +333,14 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
             };
             result["policy"] = policy;
         }
-        if request.suite.cases[0].behavior {
-            let activity = journal::activity(&root).map_err(|_| invalid())?;
-            result["behavior_coverage"] = activity["trials"][0]["coverage"].clone();
-            if request.suite.cases[0].lifecycle.is_some() {
+        if let Some(observation) = evidence.observations.first() {
+            result["behavior_coverage"] = observation.coverage.into();
+            if let Some(service) = &observation.service {
                 result["client_role"] = "test_client".into();
-                result["service"] = activity["trials"][0]["service"].clone();
-                if matches!(
-                    request.suite.cases[0].lifecycle,
-                    Some(crate::scenario::service::Protocol::OfflineLlm)
-                ) {
-                    use sha2::{Digest, Sha256};
-                    let model_id = artifact::hex(&Sha256::digest(b"/input/model.bin"));
-                    let opened = activity["trials"][0]["behavior"]["events"]
-                        .as_array()
-                        .is_some_and(|events| {
-                            events.iter().any(|event| {
-                                event["actor"] == 1
-                                    && event["kind"] == "file"
-                                    && event["path_id"] == model_id
-                                    && event["action"] == "read"
-                                    && event["outcome"] == "ok"
-                            })
-                        });
-                    result["model_open_observed"] = opened.into();
-                    if !opened && result["status"] == "PASS" {
-                        result["status"] = "UNKNOWN".into();
-                    }
-                }
-                if result["service"]["stopped"] != true && result["status"] == "PASS" {
-                    result["status"] = "FAIL".into();
-                }
+                result["service"] = service.clone();
             }
-            if activity["complete"] != true && result["status"] == "PASS" {
-                result["status"] = "UNKNOWN".into();
+            if let Some(opened) = observation.model_open {
+                result["model_open_observed"] = opened.into();
             }
         }
         result["events"] = view["events"].clone();
