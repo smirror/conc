@@ -8,7 +8,12 @@ use super::{
     state::{self, State},
 };
 
-pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::Result<u8> {
+pub(super) fn run(mut req: Request, dir: PathBuf, mut s: State, lock: File) -> io::Result<u8> {
+    let settings = super::super::Settings::load(req.selection.as_ref())?;
+    if settings.base != req.base {
+        return Err(super::super::invalid());
+    }
+    super::super::pins::retained(&settings, &dir.join("layer/merged"))?;
     remove::clear_control(&dir)?;
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -59,7 +64,7 @@ pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::R
                         libc::close(fd);
                     }
                 }
-                let code = foreground(&req, &dir, &mut s, lock).unwrap_or(1);
+                let code = foreground(&mut req, &dir, &mut s, lock).unwrap_or(1);
 
                 // SAFETY: _exit is always safe; we must never return to the parent CLI.
                 unsafe { libc::_exit(code as libc::c_int) };
@@ -73,12 +78,41 @@ pub(super) fn run(req: Request, dir: PathBuf, mut s: State, lock: File) -> io::R
     }
 
     // Foreground (non-detached) path — no new session
-    foreground(&req, &dir, &mut s, lock)
+    foreground(&mut req, &dir, &mut s, lock)
 }
 
-fn foreground(req: &Request, dir: &std::path::Path, s: &mut State, lock: File) -> io::Result<u8> {
+fn foreground(
+    req: &mut Request,
+    dir: &std::path::Path,
+    s: &mut State,
+    lock: File,
+) -> io::Result<u8> {
     let layer_path = dir.join("layer");
-    let result = perform(req, Some(&layer_path));
+    let control = dir.join("control");
+    let limits = &mut req.suite.cases[0].config.limits;
+    let budget = crate::linux::Budget::create(limits)?;
+    super::gate::publish(&control, &budget, s)?;
+    limits.parent = Some(budget.path().to_path_buf());
+    let result = perform(
+        req,
+        Some(crate::scenario::run::Layer {
+            layer: &layer_path,
+            extra: false,
+            generation: s.generation,
+            selector: &s.selector,
+            layer_dev: s.layer_dev,
+            layer_ino: s.layer_ino,
+        }),
+    );
+    let released = match super::gate::drain(dir, s, &control) {
+        Ok(()) => budget
+            .close()
+            .and_then(|_| std::fs::remove_file(control.join("budget"))),
+        Err(error) => {
+            budget.retain();
+            Err(error)
+        }
+    };
 
     let (code, mut result) = match result {
         Ok(c) => c,
@@ -120,7 +154,7 @@ fn foreground(req: &Request, dir: &std::path::Path, s: &mut State, lock: File) -
     })()
     .unwrap_or(false);
 
-    if !confirmed {
+    if !confirmed || released.is_err() {
         result["status"] = serde_json::json!("ERROR");
         if result.get("recovery_required").is_none() {
             result["recovery_required"] = serde_json::json!({"resource": "container"});

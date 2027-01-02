@@ -74,12 +74,25 @@ impl Startup {
         request: &Run,
         pid: libc::pid_t,
         clock: &Clock,
+        watch: Option<&super::watch::Watch>,
     ) -> io::Result<Handoff> {
         let deadline = clock.deadline;
         let mut evidence = None;
+        let mut released = false;
         let result = (|| {
             let setup_end = clock.setup_end(request.audit.is_some());
-            let receipt = read_receipt(&mut parent, &mut self, setup_end)?;
+            let lifecycle = match watch {
+                None => None,
+                Some(w) => Some((
+                    w,
+                    request
+                        .control
+                        .as_deref()
+                        .and_then(std::path::Path::parent)
+                        .ok_or_else(|| io::Error::other("missing container"))?,
+                )),
+            };
+            let receipt = read_receipt(&mut parent, &mut self, setup_end, lifecycle)?;
             verify_phase(pid, true)?;
             if let Some(path) = &request.audit {
                 evidence = Some(verify::audit(
@@ -96,6 +109,20 @@ impl Startup {
             if request.behavior.is_some() {
                 super::activity::arm(pid)?;
             }
+            if let Some(watch) = watch {
+                let extra = request
+                    .control
+                    .as_deref()
+                    .ok_or_else(|| io::Error::other("missing control"))?;
+                let control = extra
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing parent"))?;
+                if control.join("stop").try_exists()? || watch.ended() {
+                    return Err(io::Error::other("container stopping"));
+                }
+                self.check_cancel()?;
+            }
+            released = true;
             authorize(&mut parent, deadline)?;
             self.executed(&mut parent, pid, deadline)
         })();
@@ -110,14 +137,21 @@ impl Startup {
                 } else {
                     "startup"
                 };
+                let reaped = reap::stop(pid);
+                let confirmed = reaped.is_ok();
                 let (code, diagnostic) = reap::startup_failure(
                     err,
                     self.cancelled,
                     timed_out.then_some(phase),
                     pid,
-                    reap::stop(pid),
+                    reaped,
                     evidence,
                 );
+                if !released && confirmed && watch.is_some() {
+                    if let Some(extra) = &request.control {
+                        super::watch::aborted(extra)?;
+                    }
+                }
                 if let Some(code) = code {
                     eprintln!("terra: {diagnostic}");
                     return Ok(Handoff::Stopped(code));
@@ -127,7 +161,12 @@ impl Startup {
         }
     }
 
-    fn wait(&mut self, gate: &UnixStream, deadline: Option<Instant>) -> io::Result<()> {
+    fn wait(
+        &mut self,
+        gate: &UnixStream,
+        deadline: Option<Instant>,
+        lifecycle: Option<(&super::watch::Watch, &std::path::Path)>,
+    ) -> io::Result<()> {
         let poll = |fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
@@ -141,6 +180,18 @@ impl Startup {
                 let left = end.saturating_duration_since(Instant::now());
                 left.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
             });
+            let ms = if let Some((watch, control)) = lifecycle {
+                if watch.ended() || control.join("stop").try_exists()? {
+                    return Err(io::Error::other("container stopping"));
+                }
+                if ms < 0 {
+                    20
+                } else {
+                    ms.min(20)
+                }
+            } else {
+                ms
+            };
             // SAFETY: both polled fds remain open and the array has two entries.
             let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
             if n == 0 && expired(deadline) {
@@ -202,13 +253,13 @@ impl Startup {
         pid: libc::pid_t,
         deadline: Option<Instant>,
     ) -> io::Result<bool> {
-        self.wait(gate, deadline)?;
+        self.wait(gate, deadline, None)?;
         let mut ack = [0];
         gate.read_exact(&mut ack)?;
         if ack != *b"+" {
             return Err(io::Error::other("missing launch acknowledgement"));
         }
-        self.wait(gate, deadline)?;
+        self.wait(gate, deadline, None)?;
         match gate.read(&mut ack)? {
             0 => verify_phase(pid, false).map(|()| true),
             1 if ack == *b"!" => Ok(false),
@@ -273,11 +324,12 @@ fn read_receipt(
     stream: &mut UnixStream,
     startup: &mut Startup,
     deadline: Option<Instant>,
+    lifecycle: Option<(&super::watch::Watch, &std::path::Path)>,
 ) -> io::Result<Option<access::Receipt>> {
     let mut data = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        startup.wait(stream, deadline)?;
+        startup.wait(stream, deadline, lifecycle)?;
         match stream.read(&mut chunk) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
@@ -361,7 +413,7 @@ fn resolve_queued_gate_before_startup_failure() -> io::Result<()> {
             }
             let deadline = expired.then(Instant::now);
             let result = if bytes.is_empty() {
-                read_receipt(&mut parent, &mut startup, deadline).map(|_| false)
+                read_receipt(&mut parent, &mut startup, deadline, None).map(|_| false)
             } else {
                 startup.executed(&mut parent, task, deadline)
             };

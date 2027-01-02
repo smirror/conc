@@ -296,6 +296,10 @@ pub(crate) fn activity(root: &Path) -> io::Result<Value> {
             "trial_id": trial_id, "coverage": coverage, "behavior": behavior,
             "final_changes": final_changes,
         });
+        if result.get("container_execution").is_some() {
+            trial["changes_scope"] = "shared_layer_snapshot".into();
+            trial["change_attribution"] = "unknown".into();
+        }
         if v2
             && result.get("service").is_some()
             && result.get("trial_error").is_none()

@@ -3,7 +3,8 @@
 mod container;
 mod pins;
 mod registry;
-pub(crate) use container::container;
+pub(super) use container::reserve;
+pub(crate) use container::{container, exec};
 
 use super::{run_report, service::Protocol, Case, Suite};
 use crate::{artifact, check, journal, plan::Config, trusted};
@@ -339,7 +340,7 @@ pub(crate) fn managed(args: impl Iterator<Item = OsString>) -> io::Result<u8> {
     Ok(code)
 }
 
-fn perform(request: &Request, retained: Option<&std::path::Path>) -> io::Result<(u8, Value)> {
+fn perform(request: &Request, retained: Option<super::Layer<'_>>) -> io::Result<(u8, Value)> {
     let destination = request.destination.to_str().ok_or_else(invalid)?;
     let mut owned = None;
     let run = run_report(
@@ -394,6 +395,11 @@ fn perform(request: &Request, retained: Option<&std::path::Path>) -> io::Result<
     let view = &evidence.view;
     result["run_id"] = view["run_id"].clone();
     result["complete"] = view["complete"].clone();
+    if let Some(layer) = retained {
+        result["execution_role"] = json!(if layer.extra { "exec" } else { "main" });
+        result["generation"] = json!(layer.generation);
+        result["changes_scope"] = json!("shared_layer_snapshot");
+    }
     if view["events"].as_array().is_some_and(|events| {
         events
             .iter()

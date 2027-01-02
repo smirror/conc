@@ -225,9 +225,14 @@ fn read_with_activity(
                     changes: Value,
                     #[serde(default)]
                     service: Value,
+                    #[serde(default)]
+                    container_execution: Value,
                 }
                 let sealed: Diff = sealed_result(&result_path, &receipt.result_sha256)?;
-                if sealed.changes != pair.1["changes"] || sealed.service != pair.1["service"] {
+                if sealed.changes != pair.1["changes"]
+                    || sealed.service != pair.1["service"]
+                    || sealed.container_execution != pair.1["container_execution"]
+                {
                     return Err(invalid());
                 }
             } else if receipt.result_sha256 != digest(&result_path)? {

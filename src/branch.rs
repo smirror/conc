@@ -160,7 +160,7 @@ fn create(base: &OsStr, arg: &OsStr, copy: bool) -> io::Result<PathBuf> {
             None
         } else {
             for name in ["upper", "work", "merged"] {
-                fs::create_dir(dir.join(name))?;
+                fs::DirBuilder::new().mode(0o755).create(dir.join(name))?;
             }
             let mountpoint = directory(&merged)?;
             mount(&base, &dir)?;

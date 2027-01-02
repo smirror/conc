@@ -8,7 +8,7 @@ use crate::trials::{defer_signals, uninterrupted};
 #[cfg(test)]
 mod confirmation;
 mod managed;
-pub(crate) use managed::{container, managed};
+pub(crate) use managed::{container, exec, managed};
 mod supervise;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -38,7 +38,15 @@ fn new_report(base: &Path, out: &str) -> io::Result<PathBuf> {
     Ok(dest)
 }
 fn save(path: PathBuf, v: &impl Serialize) -> io::Result<()> {
-    Ok(serde_json::to_writer(File::create_new(path)?, v)?)
+    use std::os::unix::fs::OpenOptionsExt;
+    Ok(serde_json::to_writer(
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?,
+        v,
+    )?)
 }
 fn report_dir(report: &str, id: &str) -> io::Result<PathBuf> {
     if id.len() != 4 || !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -68,17 +76,27 @@ impl Pending {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Layer<'a> {
+    layer: &'a Path,
+    extra: bool,
+    generation: u64,
+    selector: &'a str,
+    layer_dev: u64,
+    layer_ino: u64,
+}
+
 fn launch(
     base: &Path,
     dir: &Path,
     case: &Case,
     replay: Option<&Path>,
-    retained: Option<&Path>,
+    retained: Option<Layer<'_>>,
 ) -> io::Result<Pending> {
     save(dir.join("case.json"), case)?;
     save(dir.join("config.json"), &case.config)?;
     let work = retained
-        .map(|r| r.to_path_buf())
+        .map(|r| r.layer.to_path_buf())
         .unwrap_or_else(|| dir.join(".branch"));
     if retained.is_some() {
         crate::branch::verify_overlay(base, &work)?;
@@ -121,10 +139,10 @@ fn finish(
     replay: Option<&Path>,
     sweep: &io::Result<bool>,
     journal: Option<&mut Journal>,
-    retained: Option<&Path>,
+    retained: Option<Layer<'_>>,
 ) -> io::Result<bool> {
     let work = retained
-        .map(|r| r.to_path_buf())
+        .map(|r| r.layer.to_path_buf())
         .unwrap_or_else(|| dir.join(".branch"));
     let mut cleanup_errors = Vec::new();
     let mut cgroup = None;
@@ -157,6 +175,9 @@ fn finish(
         Ok(report) => report,
         Err(err) => json!({"trial_error":err.to_string()}),
     };
+    if let Some(layer) = retained {
+        report["container_execution"] = json!({"role": if layer.extra {"exec"} else {"main"}, "generation": layer.generation, "selector": layer.selector, "layer_dev": layer.layer_dev, "layer_ino": layer.layer_ino, "changes_scope": "shared_layer_snapshot"});
+    }
     if !prepared {
         report["preparation_failed"] = true.into();
     }
@@ -377,7 +398,7 @@ fn execute(
     dir: &Path,
     case: &Case,
     replay: Option<&Path>,
-    retained: Option<&Path>,
+    retained: Option<Layer<'_>>,
 ) -> io::Result<Attempt> {
     let mut cmd = Command::new("/proc/self/exe");
     let mode = match (case.record.is_some(), replay) {
@@ -395,11 +416,14 @@ fn execute(
     if case.lifecycle.is_some() || retained.is_some() {
         cmd.arg("--client-stop");
     }
-    if retained.is_some() {
-        let control = work
+    if let Some(layer) = retained {
+        let mut control = work
             .parent()
             .ok_or_else(|| invalid("missing container"))?
             .join("control");
+        if layer.extra {
+            control.push("extra");
+        }
         cmd.arg("--container-control").arg(control);
     }
     if case.behavior {
@@ -586,7 +610,7 @@ fn run_report(
     suite: &Suite,
     destination: &str,
     owned: &mut Option<PathBuf>,
-    retained: Option<&Path>,
+    retained: Option<Layer<'_>>,
 ) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
     if retained.is_some() && total != 1 {
@@ -639,7 +663,7 @@ fn run_suite(
     out: &Path,
     origins: &[crate::provenance::Origin],
     journal: &mut Journal,
-    retained: Option<&Path>,
+    retained: Option<Layer<'_>>,
 ) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
     let started = Instant::now();
@@ -660,6 +684,10 @@ fn run_suite(
                         fs::create_dir(&dir)?
                     };
                     let start = started.elapsed().as_micros();
+                    if let Some(layer) = retained.filter(|layer| layer.extra) {
+                        uninterrupted()?;
+                        managed::reserve(layer.layer)?;
+                    }
                     let trial = launch(base, &dir, case, None, retained)?;
                     Ok((trial, dir, id, i, start, started.elapsed().as_micros()))
                 };
@@ -706,7 +734,9 @@ fn run_suite(
             }));
         }
         let batch = batch.into_iter().collect::<io::Result<Vec<_>>>()?;
-        uninterrupted()?;
+        if !retained.is_some_and(|r| r.extra) {
+            uninterrupted()?;
+        }
         ok &= batch.iter().all(|row| row.trial.matched);
         results.extend(batch);
     }

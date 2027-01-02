@@ -15,6 +15,8 @@ use std::{
 
 mod access;
 mod activity;
+mod budget;
+pub(crate) use budget::Budget;
 mod execution;
 mod group;
 mod http;
@@ -28,6 +30,7 @@ mod service;
 mod startup;
 mod supervise;
 mod verify;
+mod watch;
 pub(crate) use record::execute;
 pub(crate) use verify::verify;
 
@@ -54,6 +57,15 @@ fn launch(
     recorder_group: Option<&group::Group>,
 ) -> io::Result<u8> {
     let mapping = prepare(&request)?;
+    let watch = match watch::Watch::open(request.control.as_deref()) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(extra) = request.control.as_deref().filter(|p| p.ends_with("extra")) {
+                watch::aborted(extra)?;
+            }
+            return Err(e);
+        }
+    };
     // Resolve the registered input in the prepared root before any target
     // exists. A request error must not strand a running service.
     let http = request
@@ -66,6 +78,12 @@ fn launch(
                 .map(|bytes| (port, exchange, bytes))
         })
         .transpose()?;
+    if watch.as_ref().is_some_and(watch::Watch::ended) {
+        if let Some(extra) = request.control.as_deref().filter(|p| p.ends_with("extra")) {
+            watch::aborted(extra)?;
+        }
+        return Err(io::Error::other("container no longer running"));
+    }
     let signals = supervise::block_signals()?;
     // Every regular launch needs a positive handoff, not just audited runs.
     // OCI has its own create/start protocol and separate exec status socket.
@@ -100,10 +118,15 @@ fn launch(
     let clock = supervise::Clock::start(request.config.timeout_ms);
     // SAFETY: args and the pidfd output slot are live for the duration of the syscall.
     let pid = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) };
-    check(
+    if let Err(error) = check(
         pid,
         "clone3 (requires Linux namespace support and CAP_SYS_ADMIN)",
-    )?;
+    ) {
+        if let Some(extra) = request.control.as_deref().filter(|p| p.ends_with("extra")) {
+            watch::aborted(extra)?;
+        }
+        return Err(error);
+    }
     if pid == 0 {
         drop(startup);
         // Own the gate through the error diagnostic. EOF must not let the
@@ -131,13 +154,17 @@ fn launch(
     }
     let (parent, child) = gate.unwrap();
     drop(child);
-    let executed = match startup.unwrap().confirm(parent, &request, pid, &clock)? {
+    let executed = match startup
+        .unwrap()
+        .confirm(parent, &request, pid, &clock, watch.as_ref())?
+    {
         startup::Handoff::Stopped(code) => return Ok(code),
         startup::Handoff::Executed => true,
         startup::Handoff::ExecFailed => false,
     };
     let exec = execution::Execution::new(pid, pidfd);
     let mut observation = supervise::Observation::start(&request, group, executed, pid);
+    observation.watch = watch;
     if executed {
         if let Some((port, exchange, bytes)) = http {
             // Dedicated single-use supervisor. Join only our audited child's
@@ -180,13 +207,17 @@ fn prepare(request: &Run) -> io::Result<Option<access::Mapping>> {
         if canonical_control.starts_with(&canonical_rootfs) {
             return Err(io::Error::other("control path must be outside rootfs"));
         }
-        let parent = canonical_control
-            .parent()
-            .ok_or_else(|| io::Error::other("control path has no parent"))?;
         let merged = request.rootfs.canonicalize()?;
-        if canonical_control.file_name() != Some(std::ffi::OsStr::new("control"))
-            || parent.join("layer/merged") != merged
+        let root = merged
+            .parent()
+            .and_then(|v| v.parent())
+            .ok_or_else(|| io::Error::other("invalid control path"))?;
+        if canonical_control != root.join("control")
+            && canonical_control != root.join("control/extra")
         {
+            return Err(io::Error::other("invalid control path"));
+        }
+        if root.join("layer/merged") != merged {
             return Err(io::Error::other("invalid control path"));
         }
         let meta = std::fs::metadata(&canonical_control)?;
