@@ -67,6 +67,9 @@ def stage(root, suites, upstream):
     if 'activity' in suites:
         run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',
             REPO / 'fixtures/activity_probe.rs', '-o', root / 'probe')
+    if 'service' in suites:
+        run('rustc', '--edition=2021', '--target', TARGET, '-Clinker=rust-lld',
+            REPO / 'fixtures/service_probe.rs', '-o', root / 'server')
     if 'termination' in suites:
         shutil.copy(REPO / 'examples/termination.json', root / 'tests')
     if 'audit' in suites:

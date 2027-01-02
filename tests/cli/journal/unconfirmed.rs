@@ -68,6 +68,9 @@ fn diagnostic(termination: bool, variant: &str) -> Report {
         "application_exit" => result["application_exit"] = 0.into(),
         "termination" => result["termination"] = stop,
         "executed" => result["executed"] = true.into(),
+        "service" => {
+            result["service"] = json!({"ready":true,"requested":true,"response_valid":true,"waited":true,"stop_sent":true,"stopped":true})
+        }
         _ => unreachable!(),
     }
     // A supervisor status never becomes a target exit.
@@ -110,6 +113,7 @@ fn unconfirmed_execution_requires_absent_stop_receipts() {
             ("application_exit", 2),
             ("termination", 2),
             ("executed", 2),
+            ("service", 2),
         ] {
             if termination && variant == "record" {
                 continue; // Recording and termination are mutually exclusive.

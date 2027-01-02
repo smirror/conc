@@ -23,10 +23,13 @@ fn reserved_exit_confirmation_depends_on_kill_injection() -> io::Result<()> {
         File::create_new(dir.join("stdout"))?;
         File::create_new(dir.join("stderr"))?;
         // No branch descriptor: even a confirmed exit cannot pass inspection.
-        let pending = Pending::Prepared(Ok(supervise::Outcome {
-            status: Ok(127),
-            recovery: Ok(None),
-        }));
+        let pending = Pending::Prepared(Ok((
+            supervise::Outcome {
+                status: Ok(127),
+                recovery: Ok(None),
+            },
+            None,
+        )));
         finish(pending, &dir, &case, None, &Ok(false), Some(&mut journal)).unwrap_err();
         journal.finish(&root, None)?;
         let report = load(&dir)?;

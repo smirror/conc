@@ -133,6 +133,24 @@ fn launch(
 
 fn prepare(request: &Run) -> io::Result<Option<access::Mapping>> {
     request.config.validate_audit(request.audit.is_some())?;
+    if request.client_stop
+        && (request.behavior.is_none()
+            || request.audit.is_none()
+            || request.observe.is_none()
+            || request.samples.is_none()
+            || request.kill_after_ms.is_some()
+            || request.config.service.is_some()
+            || request
+                .config
+                .access
+                .as_ref()
+                .is_none_or(|a| a.synthetic_peer))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "client stop requires an offline, audited and monitored service",
+        ));
+    }
     if request.behavior.is_some()
         && (request.config.timeout_ms.is_none()
             || (request.config.access.is_none() && request.config.service.is_none()))

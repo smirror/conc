@@ -223,9 +223,11 @@ fn read_with_activity(
                 struct Diff {
                     #[serde(default)]
                     changes: Value,
+                    #[serde(default)]
+                    service: Value,
                 }
                 let sealed: Diff = sealed_result(&result_path, &receipt.result_sha256)?;
-                if sealed.changes != pair.1["changes"] {
+                if sealed.changes != pair.1["changes"] || sealed.service != pair.1["service"] {
                     return Err(invalid());
                 }
             } else if receipt.result_sha256 != digest(&result_path)? {

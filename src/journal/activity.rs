@@ -203,10 +203,20 @@ pub(crate) fn activity(root: &Path) -> io::Result<Value> {
             None => "unknown",
         };
         complete &= coverage == "complete";
-        trials.push(json!({
+        let mut trial = json!({
             "trial_id": trial_id, "coverage": coverage, "behavior": behavior,
             "final_changes": final_changes,
-        }));
+        });
+        if v2
+            && result.get("service").is_some()
+            && result.get("trial_error").is_none()
+            && result.get("inspection_error").is_none()
+        {
+            // Service proof was type-checked by scenario::verify_result.
+            trial["service"] = result["service"].clone();
+            trial["client_role"] = "test_client".into();
+        }
+        trials.push(trial);
     })
     .map_err(|_| invalid())?;
     let mut projection = json!({
