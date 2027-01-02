@@ -1,12 +1,10 @@
 //! Regular runs have one PID-1 supervisor. It blocks signals before clone,
 //! forwards only after startup hands off, and owns waitpid through forced stop.
 //! The recorder, when present, independently guards against supervisor failure.
-use super::{check, expired, group, reap, sampling};
+use super::{check, execution::Execution, expired, group, reap, sampling};
 use crate::Run;
 use std::{
-    fs, io,
-    os::fd::{AsRawFd, OwnedFd},
-    ptr,
+    fs, io, ptr,
     time::{Duration, Instant},
 };
 
@@ -121,12 +119,12 @@ impl<'a> Observation<'a> {
 }
 
 pub(super) fn wait(
-    pid: libc::pid_t,
-    pidfd: &OwnedFd,
+    exec: Execution,
     signals: &libc::sigset_t,
     deadline: Option<Instant>,
     observation: &mut Observation<'_>,
 ) -> io::Result<u8> {
+    let pid = exec.pid();
     let mut killing = None;
     let status = loop {
         let mut more = false;
@@ -154,7 +152,7 @@ pub(super) fn wait(
             && observation
                 .http
                 .as_mut()
-                .is_some_and(|client| client.poll(pid).unwrap_or(true));
+                .is_some_and(|client| client.poll(exec.pid()).unwrap_or(true));
         let wake = killing
             .or(deadline)
             .into_iter()
@@ -215,26 +213,14 @@ pub(super) fn wait(
         } else {
             signal
         };
-        // SAFETY: the pidfd remains owned throughout the call; no custom siginfo.
-        let sent = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                signal,
-                ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        };
-        if client_stop && sent == 0 && !observation.timed_out {
+        let sent = exec.signal(signal)?;
+        if client_stop && sent && !observation.timed_out {
             if let Some(client) = &mut observation.http {
                 client.receipt.stop_sent = client.receipt.waited;
             }
         }
-        if injecting && sent == 0 {
+        if injecting && sent {
             observation.injected = true;
-        }
-        if sent == -1 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-            check(sent, "pidfd_send_signal")?;
         }
         if signal == libc::SIGKILL {
             if observation.collector.is_some() {
@@ -242,7 +228,7 @@ pub(super) fn wait(
                 killing = Some(Instant::now() + reap::BUDGET);
                 continue;
             }
-            break reap::after_kill(pid, observation.timed_out)?;
+            break exec.after_kill(observation.timed_out)?;
         }
     };
     Ok(exit_code(status, observation))
