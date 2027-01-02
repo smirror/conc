@@ -79,7 +79,6 @@ impl Protocol {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn validate_origin(self, origin: &crate::provenance::Origin) -> io::Result<()> {
         if self.requires_input()
             && !matches!(

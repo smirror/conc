@@ -587,6 +587,14 @@ pub(crate) fn verify_result(
     use serde_json::Value;
     let case: Case = serde_json::from_value(spec.clone())?;
     case.validate()?;
+    // Historical records without a model partition remain readable. A
+    // supplied model digest must agree with the same scenario pins as at launch.
+    if let (Some(contract), Some(origin)) = (
+        case.lifecycle,
+        origin.filter(|o| o.model_digest().is_some()),
+    ) {
+        contract.validate_origin(origin)?;
+    }
     if origin.is_some_and(|origin| !base.observe(&case.command[0], origin)) {
         return Err(invalid("inconsistent origin within report"));
     }

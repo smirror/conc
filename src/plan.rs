@@ -24,7 +24,30 @@ pub(crate) struct Config {
 fn exchange<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<crate::scenario::service::http::Exchange>, D::Error> {
-    crate::scenario::service::http::Exchange::deserialize(d).map(Some)
+    // Require named fields without losing duplicate-key diagnostics.
+    use crate::scenario::service::http::Exchange;
+    struct Named;
+    impl<'de> serde::de::Visitor<'de> for Named {
+        type Value = Exchange;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a named HTTP exchange")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Exchange, A::Error> {
+            Exchange::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Named).map(Some)
+}
+
+#[test]
+fn exchange_requires_named_fields() {
+    for bad in [
+        "null",
+        r#"["/a","abc"]"#,
+        r#"{"path":"/a","path":"/b","response_sha256":"abc"}"#,
+    ] {
+        assert!(serde_json::from_str::<Config>(&format!(r#"{{"exchange":{bad}}}"#)).is_err());
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
