@@ -509,8 +509,11 @@ fn run_report(
     owned: &mut Option<PathBuf>,
 ) -> io::Result<(Value, bool)> {
     let total = suite.count * suite.cases.len();
-    let origins =
-        crate::provenance::origins(base, suite.cases.iter().map(|c| c.command[0].as_str()))?;
+    let origins = crate::provenance::origins(
+        base,
+        suite.cases.iter().map(|c| c.command[0].as_str()),
+        suite.cases.iter().any(|c| c.behavior),
+    )?;
     defer_signals()?;
     supervise::prepare()?;
     let out = owned.insert(new_report(base, destination)?);

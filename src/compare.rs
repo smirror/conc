@@ -1,5 +1,6 @@
 //! Offline comparison of completed `scenario test` reports. Never run a command
 //! from a report, or resolve any path described by the workload itself.
+mod behavior;
 mod formats;
 pub(crate) mod limits;
 
@@ -199,16 +200,18 @@ fn difference(id: &str, old: &Entry, new: &Entry) -> Option<Value> {
 
 pub(super) fn cli(args: &[String]) -> io::Result<u8> {
     let (before, after, regressions_only, strict) = match args {
+        [flag, a, b] if flag == "--behavior" => {
+            return behavior::cli(Path::new(a), Path::new(b))
+                .map_err(|_| invalid("invalid saved behavior comparison"));
+        }
         [a, b] if !a.starts_with("--") => (a, b, false, false),
         [flag, a, b] if flag == "--regressions-only" => (a, b, true, false),
         [flag, gate, a, b] if flag == "--regressions-only" && gate == "--same-inputs" => {
             (a, b, true, true)
         }
-        _ => {
-            return Err(invalid(
-                "terra scenario compare [--regressions-only [--same-inputs]] BEFORE AFTER",
-            ))
-        }
+        _ => return Err(invalid(
+            "terra scenario compare [--behavior | --regressions-only [--same-inputs]] BEFORE AFTER",
+        )),
     };
     let read =
         |root: &Path| read_report(root).map_err(|e| invalid(&format!("{}: {e}", root.display())));

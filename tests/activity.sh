@@ -52,7 +52,7 @@ event() {
         END { exit !found }' "$work/events"
 }
 managed() {
-    report=$reports/$1
+    report=$reports/${3:-$1}
     code=0
     "$terra" run --behavior --report "$report" -- demo "$1" private-argv > "$work/result" 2>> "$work/err" || code=$?
     [ "$code" = "${2:-0}" ]
@@ -200,6 +200,112 @@ events "$work/timeout.json"
 [ "$(grep -c '"kind":"spawn"' "$work/events")" -ge 4 ]
 grep -q '"signal":9' "$work/timeout.json"
 [ -z "$(find /sys/fs/cgroup -name 'conc-*')" ]
+
+# Independent captures: same command, service and base, not the same samples.
+capture() {
+    managed "compare-$1" "${3:-0}" "$2"
+    [ "$(number sample_count)" -ge 2 ]
+}
+capture http first
+capture http again
+capture child persistent
+capture relative partial 1
+capture quiet baseline
+"$terra" run --report "$reports/legacy" -- demo compare-quiet private-argv > "$work/result" 2>> "$work/err"
+printf %s private-extra > "$base/input/private-extra"
+capture quiet input-change
+rm "$base/input/private-extra"
+printf %s private-seed > "$base/out/private-seed"
+capture quiet seed-change
+rm "$base/out/private-seed"
+# Identity controls, not inference: change only a synthetic model input, then
+# only the regular executable (ELF permits non-loaded trailing bytes).
+printf %s synthetic-v1 > "$base/input/model.bin"
+capture quiet model-one
+printf %s synthetic-v2 > "$base/input/model.bin"
+capture quiet model-two
+rm "$base/input/model.bin"
+mv "$base/bin/probe" "$work/original-probe"
+cp "$work/original-probe" "$base/bin/probe"
+printf %s synthetic-build >> "$base/bin/probe"
+capture quiet app-change
+mv "$work/original-probe" "$base/bin/probe"
+
+# Witness both destinations without changing argv, inputs or saved evidence.
+ten= eleven=
+for i in $(seq 1 16); do
+    capture destination "dest-$i"
+    [ "$(grep -c '"action":"connect"' "$work/events")" = 1 ]
+    denied='"kind":"network" "action":"connect" "protocol":"tcp" "port":9001 "outcome":"denied" "basis":"tcp_port"'
+    if event "$denied" '"address":"192.0.2.10"'; then
+        ten=dest-$i
+    else
+        event "$denied" '"address":"192.0.2.11"'
+        eleven=dest-$i
+    fi
+    if [ -n "$ten" ] && [ -n "$eleven" ]; then break; fi
+done
+[ -n "$ten" ] && [ -n "$eleven" ] || exit 1
+
+snapshot_pair() (
+    report=$reports/$1; snapshot
+    report=$reports/$2; snapshot
+)
+compare_behavior() {
+    snapshot_pair "$1" "$2" > "$work/before"
+    code=0
+    "$terra" scenario compare --behavior "$reports/$1" "$reports/$2" > "$view" 2>> "$work/err" || code=$?
+    snapshot_pair "$1" "$2" > "$work/after"
+    cmp "$work/before" "$work/after"
+    [ "$code" = "$3" ]
+    if [ "$code" = 2 ]; then [ ! -s "$view" ]; return; fi
+    if grep -Eiq 'private-|conc\.test|/bin/probe|pid|payload|GET /' "$view"; then exit 1; fi
+    grep -q '"trials":\[{.*"status":"'"$4"'"' "$view"
+    if [ "$4" = environment_changed ]; then
+        grep -Eq '"fields":\[[^]]*"'"$5"'"' "$view"
+    fi
+}
+# Changing B's grants must not repartition the exact same base for A.
+mkdir "$base/cache"
+pair() {
+    cat > "$work/pair" <<JSON
+{"count":1,"parallel":1,"cases":[
+ {"name":"A","command":["/bin/probe","compare-quiet"],"behavior":true,"monitor":true,"audit":true,
+ "config":{"timeout_ms":5000,"limits":{"memory_bytes":67108864,"pids":32,"cpu_quota_us":50000},"access":{"read":["/input"],"write":["/out"],"execute":["/bin"]}},"expect":{"exit":0}},
+ {"name":"B","command":["/bin/probe","compare-quiet"],"behavior":true,"monitor":true,"audit":true,
+ "config":{"timeout_ms":5000,"limits":{"memory_bytes":67108864,"pids":32,"cpu_quota_us":50000},"access":{"read":["/input"],"write":[$2],"execute":["/bin"]}},"expect":{"exit":0}}]}
+JSON
+    "$terra" scenario test "$base" "$work/pair" "$reports/$1" > "$work/result" 2>> "$work/err"
+}
+pair pair-a '"/out"'
+pair pair-b '"/out","/cache"'
+compare_behavior pair-a pair-b 1 same
+grep -q '"status":"environment_changed"' "$view"
+rmdir "$base/cache"
+# Even the configured executable and managed settings are unavailable offline.
+mv "$base" "$work/offline"
+mv "$TERA_MANAGED" "$work/offline-settings"
+compare_behavior first again 0 same
+compare_behavior persistent persistent 1 persistent_violation
+compare_behavior "$ten" "$eleven" 1 regression
+compare_behavior partial partial 1 unknown
+compare_behavior baseline legacy 1 unknown
+compare_behavior baseline first 1 environment_changed argv
+compare_behavior baseline input-change 1 environment_changed inputs
+compare_behavior baseline seed-change 1 environment_changed initial_state
+compare_behavior model-one model-two 1 environment_changed model
+grep -q '"fields":\["model"\]' "$view"
+compare_behavior baseline app-change 1 environment_changed application
+grep -q '"fields":\["application"\]' "$view"
+data=$reports/again/0001/behavior.json
+cp "$data" "$work/untouched"
+printf ' ' >> "$data"
+compare_behavior first again 2
+cp "$work/untouched" "$data"
+compare_behavior first again 0 same
+mv "$work/offline-settings" "$TERA_MANAGED"
+mv "$work/offline" "$base"
+echo 'activity: offline behavior comparison, denied destination and preconditions: OK'
 
 # Kill only the supervisor we own after the target has passed its release
 # gate. No final trace is not a complete empty trace. No helper may survive.

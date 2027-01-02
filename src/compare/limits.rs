@@ -222,6 +222,24 @@ fn inspect(root: &Path, report: &Report) -> io::Result<Vec<Check>> {
     Ok(checks)
 }
 
+// Per-trial companion to the existing all-or-nothing strict gate. None
+// denotes insufficient evidence, not agreement with the requested limits.
+pub(super) fn conditions(
+    root: &Path,
+    report: &Report,
+) -> io::Result<BTreeMap<String, Option<bool>>> {
+    let mut conditions = BTreeMap::new();
+    for check in inspect(root, report)? {
+        let entry = conditions.entry(check.id).or_insert(Some(true));
+        match check.outcome {
+            Outcome::Different => *entry = Some(false),
+            Outcome::Unknown if *entry == Some(true) => *entry = None,
+            _ => (),
+        }
+    }
+    Ok(conditions)
+}
+
 pub(super) fn require_consistent(root: &Path, report: &Report) -> io::Result<()> {
     if inspect(root, report)
         .map_err(|e| invalid(&e.to_string()))?

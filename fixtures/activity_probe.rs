@@ -155,7 +155,16 @@ fn flood() {
 }
 
 fn main() {
-    match std::env::args().nth(1).unwrap().as_str() {
+    let mode = std::env::args().nth(1).unwrap();
+    let mode = match mode.strip_prefix("compare-") {
+        Some(mode) => {
+            // Allow distinct resource samples even for otherwise short probes.
+            thread::sleep(Duration::from_millis(70));
+            mode
+        }
+        None => mode.as_str(),
+    };
+    match mode {
         "quiet" => println!("private-output"),
         "files" => files(),
         "relative" => {
@@ -208,6 +217,17 @@ fn main() {
         }
         "private-child" => {
             let err = TcpStream::connect("192.0.2.2:9001").unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
+        "destination" => {
+            unsafe extern "C" {
+                fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize;
+            }
+            let mut byte = 0u8;
+            // SAFETY: one writable byte. Vary only the denied TEST-NET address.
+            assert_eq!(unsafe { getrandom(&mut byte, 1, 0) }, 1);
+            let addr = std::net::Ipv4Addr::new(192, 0, 2, 10 + (byte & 1));
+            let err = TcpStream::connect((addr, 9001)).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         }
         "restricted" => {
