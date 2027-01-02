@@ -257,6 +257,7 @@ rc=0; wait "$pid" || rc=$?
 "$terra" container rm early > "$work/earlyrm"
 echo 'exec: early cancellation checked'
 
+for interrupt in caller whole; do
 "$terra" run -d --name frozen alpha demo sleep 2 > "$work/frozen"
 main_pid=$(cat "$cdir/frozen/control/ready")
 leaf=$(cut -d: -f3 /proc/"$main_pid"/cgroup)
@@ -286,21 +287,49 @@ done
 [ -n "$extra" ]
 [ -d "$cdir/frozen/control/extra" ]
 [ ! -e "$cdir/frozen/control/extra/ready" ]
-echo 'exec: frozen: pre-exec reached'
-kill -TERM "$pid"; rc=0; wait "$pid" || rc=$?
-echo 0 > "$parent/cgroup.freeze"
+echo 'exec: frozen: pre-exec reached (interrupt='"$interrupt"')'
+if [ "$interrupt" = whole ]; then
+    "${terra}" container stop frozen > "$work/frozenstop"
+else
+    kill -TERM "$pid"
+fi
+rc=0; wait "$pid" || rc=$?
+if [ "$interrupt" = caller ]; then
+    echo 0 > "$parent/cgroup.freeze"
+    [ -d "/proc/$main_pid" ]
+fi
 echo 'exec: frozen: rc='"$rc"
 [ "$rc" -ne 0 ]
-[ -d "/proc/$main_pid" ]
 [ ! -e "$cdir/frozen/layer/merged/out/wrong" ]
 [ ! -e "$extra" ]
 [ ! -e "$cdir/frozen/control/extra" ]
 grep -qF '"target_started":false' "$work/earlyreply"
 echo 'exec: frozen: cancellation verified'
-"$terra" exec frozen demo true > "$work/frozenok"
-"$terra" container stop frozen > "$work/frozenstop"
+if [ "$interrupt" = caller ]; then
+    "$terra" exec frozen demo true > "$work/frozenok"
+    "$terra" container stop frozen > "$work/frozenstop"
+fi
 "$terra" container rm frozen > "$work/frozenrm"
-echo 'exec: frozen: startup interruption with frozen cgroup checked'
+echo 'exec: frozen: startup interruption with frozen cgroup checked (interrupt='"$interrupt"')'
+done
+
+echo 'exec: pids: hold fixture'
+mksettings v2 "$reports" 1 > "$work/beta.json"
+sb_sha=$(sha256of "$work/beta.json")
+mkregistry false true > "$registry"
+echo 'exec: pids: start limited'
+"$terra" run -d --name limited beta demo sleep 2 > "$work/limited"
+echo 'exec: pids: try exec'
+rc=0; "$terra" exec limited demo true > "$work/limitreply" 2> "$work/limiterr" || rc=$?
+[ "$rc" -eq 1 ]
+grep -qF '"target_started":false' "$work/limitreply"
+[ ! -e "$cdir/limited/control/extra" ]
+main_pid=$(cat "$cdir/limited/control/ready")
+[ -d "/proc/$main_pid" ]
+"$terra" container stop limited > "$work/limitedstop"
+"$terra" container rm limited > "$work/limitedrm"
+for d in /sys/fs/cgroup/conc-*; do [ ! -e "$d" ]; done
+echo 'exec: pids: pid-limit exec rejection checked'
 
 # The intentionally retained layer and cgroup are reclaimed with this disposable VM.
 trap - EXIT

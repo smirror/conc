@@ -118,10 +118,15 @@ fn launch(
     let clock = supervise::Clock::start(request.config.timeout_ms);
     // SAFETY: args and the pidfd output slot are live for the duration of the syscall.
     let pid = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) };
-    check(
+    if let Err(error) = check(
         pid,
         "clone3 (requires Linux namespace support and CAP_SYS_ADMIN)",
-    )?;
+    ) {
+        if let Some(extra) = request.control.as_deref().filter(|p| p.ends_with("extra")) {
+            watch::aborted(extra)?;
+        }
+        return Err(error);
+    }
     if pid == 0 {
         drop(startup);
         // Own the gate through the error diagnostic. EOF must not let the
