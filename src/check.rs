@@ -175,7 +175,11 @@ fn observation_check(observations: &[crate::journal::Observation]) -> Value {
             if let Some(found) = descendants {
                 row["descendants"] = found.into();
             }
+            if let Some(count) = obs.network_denials {
+                row["observed_network_denials"] = count.into();
+            }
             row["status"] = match stopped {
+                _ if obs.network_denials.is_some_and(|count| count > 0) => "FAIL",
                 _ if descendants == Some(true) => "FAIL",
                 Some(Some(false)) => "FAIL",
                 Some(None) => "UNKNOWN",
@@ -201,6 +205,7 @@ fn observation_requirements_apply_to_each_trial() {
         coverage: "complete",
         model_open: Some(open),
         listen_bound: None,
+        network_denials: None,
         service: Some(json!({"stopped":true})),
     });
     let row = observation_check(&obs);

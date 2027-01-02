@@ -1,5 +1,7 @@
 //! Opt-in one-shot runs. The initial mapping belongs to the operator, not
 //! the working tree. All application execution goes through run_report.
+mod pins;
+
 use super::{run_report, service::Protocol, Case, Suite};
 use crate::{artifact, check, journal, plan::Config, trusted};
 use serde::{Deserialize, Deserializer};
@@ -22,6 +24,7 @@ struct Settings {
     reports: PathBuf,
     #[serde(deserialize_with = "programs")]
     programs: BTreeMap<String, String>,
+    pins: Option<Vec<pins::Pin>>,
     config: Config,
     network: Network,
 }
@@ -79,7 +82,13 @@ impl Settings {
             return Err(invalid());
         }
         let raw: Value = serde_json::from_slice(&bytes)?;
-        if !raw["network"].is_object()
+        // Derived struct deserializers also accept positional arrays. Require
+        // named pins, and distinguish an absent manifest from explicit null.
+        if raw.get("pins").is_some_and(|value| {
+            !value.as_array().is_some_and(|pins| {
+                (1..=64).contains(&pins.len()) && pins.iter().all(Value::is_object)
+            })
+        }) || !raw["network"].is_object()
             || !raw["config"]["access"].is_object()
             || !raw["config"]["limits"].is_object()
         {
@@ -113,6 +122,12 @@ impl Settings {
         }
         if settings.reports.metadata()?.mode() & 0o077 != 0 {
             return Err(invalid());
+        }
+        if config.exchange.as_ref().is_some_and(|e| e.is_post()) != settings.pins.is_some() {
+            return Err(invalid());
+        }
+        if let Some(pins) = &settings.pins {
+            pins::verify(&settings, pins)?;
         }
         Ok(settings)
     }
@@ -181,7 +196,9 @@ impl Request {
         }
         let checks = check::Options::parse(checks.into_iter())?;
         let settings = Settings::load()?;
-        if lifecycle.is_some_and(Protocol::socket) != settings.config.listen().is_some() {
+        if lifecycle.is_some_and(Protocol::socket) != settings.config.listen().is_some()
+            || (settings.pins.is_some() && !matches!(lifecycle, Some(Protocol::Http)))
+        {
             return Err(invalid());
         }
         let alias = args.next().ok_or_else(invalid)?;

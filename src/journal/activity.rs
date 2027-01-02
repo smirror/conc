@@ -210,6 +210,7 @@ pub(crate) struct Observation {
     pub coverage: &'static str,
     pub model_open: Option<bool>,
     pub listen_bound: Option<bool>,
+    pub network_denials: Option<usize>,
     pub service: Option<Value>,
 }
 
@@ -233,6 +234,23 @@ impl Observation {
         });
         Self {
             trial_id: id.to_owned(),
+            network_denials: case["config"]["exchange"]
+                .get("post_sha256")
+                .and(report)
+                .map(|r| {
+                    r.events
+                        .iter()
+                        .filter(|event| {
+                            matches!(
+                                event,
+                                Event::Network {
+                                    outcome: ResultKind::Denied,
+                                    ..
+                                }
+                            )
+                        })
+                        .count()
+                }),
             listen_bound,
             coverage: coverage(report, result).0,
             model_open,

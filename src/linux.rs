@@ -53,6 +53,18 @@ fn launch(
     recorder_group: Option<&group::Group>,
 ) -> io::Result<u8> {
     let mapping = prepare(&request)?;
+    // Resolve the registered input in the prepared root before any target
+    // exists. A request error must not strand a running service.
+    let http = request
+        .config
+        .listen()
+        .map(|port| {
+            let exchange = request.config.exchange.clone().unwrap_or_default();
+            exchange
+                .request(std::path::Path::new("."))
+                .map(|bytes| (port, exchange, bytes))
+        })
+        .transpose()?;
     let signals = supervise::block_signals()?;
     // Every regular launch needs a positive handoff, not just audited runs.
     // OCI has its own create/start protocol and separate exec status socket.
@@ -125,7 +137,7 @@ fn launch(
     };
     let mut observation = supervise::Observation::start(&request, group, executed, pid);
     if executed {
-        if let Some(port) = request.config.listen() {
+        if let Some((port, exchange, bytes)) = http {
             // Dedicated single-use supervisor. Join only our audited child's
             // network, never its PID namespace, tracing lineage or cgroup.
             // SAFETY: clone3 supplied the still-owned pidfd for this launch.
@@ -136,7 +148,8 @@ fn launch(
             )?;
             observation.http = Some(http::Client::new(
                 port,
-                request.config.exchange.clone().unwrap_or_default(),
+                exchange,
+                bytes,
                 group.ok_or_else(|| io::Error::other("missing service group"))?,
             ));
         }
